@@ -1,0 +1,99 @@
+//! Reject duplicate keys at every level, including the model's JSON string.
+//! Reading straight into serde_json::Value would silently keep the last value.
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+use std::fmt;
+
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Unique)
+    }
+}
+
+struct Unique;
+
+impl<'de> Visitor<'de> for Unique {
+    type Value = Strict;
+    fn expecting(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        fmt.write_str("JSON with unique keys")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+        let mut out = Map::new();
+        while let Some((key, Strict(value))) = map.next_entry::<String, Strict>()? {
+            if out.insert(key, value).is_some() {
+                return Err(A::Error::custom("duplicate key"));
+            }
+        }
+        Ok(Strict(Value::Object(out)))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Strict(value)) = seq.next_element()? {
+            out.push(value);
+        }
+        Ok(Strict(Value::Array(out)))
+    }
+    fn visit_unit<E>(self) -> Result<Strict, E> {
+        Ok(Strict(Value::Null))
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Strict, E> {
+        Ok(Strict(v.into()))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Strict, E> {
+        Ok(Strict(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Strict, E> {
+        Ok(Strict(v.into()))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Strict, E> {
+        Ok(Strict(v.into()))
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Strict, E> {
+        Ok(Strict(v.into()))
+    }
+}
+
+pub fn parse(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<Strict>(bytes).ok().map(|s| s.0)
+}
+
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+pub fn content(bytes: &[u8]) -> Option<Value> {
+    let envelope = parse(bytes)?;
+    let entry = envelope["choices"].as_array()?.first()?;
+    let message = &entry["message"];
+    if !(entry["finish_reason"].is_null() || entry["finish_reason"] == "stop")
+        || ["tool_calls", "function_call", "refusal"]
+            .iter()
+            .any(|k| !empty(&message[*k]))
+    {
+        return None;
+    }
+    let raw = message["content"].as_str()?.trim();
+    let fence = "\x60\x60\x60";
+    let data = if let Some(inner) = raw.strip_prefix(fence) {
+        let inner = inner.strip_suffix(fence)?;
+        if inner
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+        {
+            &inner[4..]
+        } else {
+            inner
+        }
+    } else {
+        raw
+    };
+    parse(data.trim().as_bytes())
+}

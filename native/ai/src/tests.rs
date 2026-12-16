@@ -1,0 +1,379 @@
+//! The transport is replaced for every test. Never send data to a live API.
+use super::*;
+use std::cell::{Cell, RefCell};
+
+const KEY: &str = "example-only-test";
+fn request(job: &str) -> Value {
+    json!({"job":job, "key":KEY, "opts":{"baseURL":"https://ai.example.org:8443/api/v1/", "glossary":"비공개 용어집"}})
+}
+fn row(a: &str, b: &str) -> Value {
+    json!({"id":87, "a":a, "b":b, "start":2.0, "end":3.0, "extra":"비공개 메타데이터"})
+}
+fn response(text: &str) -> Vec<u8> {
+    json!({"choices":[{"finish_reason":"stop", "message":{"content":text}}]})
+        .to_string()
+        .into_bytes()
+}
+fn votes(picks: &str) -> Vec<u8> {
+    let choices: Vec<_> = picks
+        .chars()
+        .enumerate()
+        .map(|(i, pick)| json!({"id":i,"pick":pick}))
+        .collect();
+    response(&json!({"choices":choices}).to_string())
+}
+fn submitted(data: Option<Value>) -> Value {
+    let payload = data.unwrap();
+    assert_eq!(payload["messages"][0]["role"], "system");
+    assert_eq!(payload["messages"][1]["role"], "user");
+    assert!(!payload.to_string().contains(KEY));
+    serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap()).unwrap()
+}
+fn offline(_: &Session, _: Option<Value>) -> Safe<Vec<u8>> {
+    panic!("unexpected API request")
+}
+
+#[test]
+fn local_comparison_preserves_originals() {
+    let rows = [
+        row("안녕   하세요.", "안녕 하세요"),
+        row("가", "가"),
+        row("오픈서치", "OpenSearch"),
+        row("", "둘"),
+        row("하나", ""),
+        row("", ""),
+    ];
+    let checked = compare(&rows);
+    for ((original, result), status) in rows
+        .iter()
+        .zip(&checked)
+        .zip(["match", "match", "check", "single", "single", "empty"])
+    {
+        assert_eq!(result["status"], status);
+        for (k, v) in original.as_object().unwrap() {
+            assert_eq!(result[k], *v);
+        }
+        assert!(original.get("text").is_none());
+    }
+    assert_eq!(checked[0]["text"], rows[0]["a"]);
+    assert_eq!(checked[3]["text"], "둘");
+}
+
+#[test]
+fn risky_differences_stay_local() {
+    let pairs = [
+        ("화요일 11시", "화요일 17시"),
+        ("3.5.0", "3.9.0"),
+        ("1Gbps", "1GBps"),
+        ("3%", "3"),
+        ("-20", "20"),
+        ("한 대", "두 대"),
+        ("삼십만 원", "이십만 원"),
+        ("열한 대", "열두 대"),
+        ("한 시간", "한 달"),
+        ("마이너스 3도", "3도"),
+        ("싫지 않아요", "싫어요"),
+        ("제외했습니다", "포함했습니다"),
+        ("동의한 게 아닙니다", "동의한 겁니다"),
+        ("배포하지 마", "배포해"),
+        ("안 돼요", "돼요"),
+        ("동의하지 못합니다", "동의합니다"),
+        ("관련 없습니다", "관련 있습니다"),
+        ("불가능합니다", "가능합니다"),
+        ("never run", "run"),
+        ("we don't agree", "we agree"),
+        ("true", "false"),
+        ("MY_APP_API_KEY=secret", "key"),
+        ("Bearer xxxxxxx", "yes"),
+        ("token=private", "key"),
+        (KEY, "secret"),
+    ];
+    let mut req = request("review");
+    let mut rows: Vec<_> = pairs.iter().map(|(a, b)| row(a, b)).collect();
+    rows.push(row(&"가".repeat(6000), "나"));
+    req["rows"] = rows.into();
+    let result = dispatch(&req, &|_| {}, &offline).unwrap();
+    for entry in result["rows"].as_array().unwrap() {
+        assert_eq!(entry["status"], "check");
+        assert_eq!(entry["text"], entry["a"]);
+    }
+}
+
+#[test]
+fn only_eligible_rows_sent_and_reordered_votes_are_grounded() {
+    let mut req = request("review");
+    req["rows"] = json!([row("사적 회의","사적 회의"),row("서버","써버"),
+        {"status":"manual","a":"원문", "b":"기타", "text":"수정","reviewModel":"old"},
+        row("3대","4대"),row("Ceph","세프"),row("왼쪽","오른쪽")]);
+    let result = dispatch(&req, &|_| {}, &|session, payload| {
+        assert_eq!(session.url.as_str(), "https://ai.example.org:8443/api/v1/chat/completions");
+        assert_eq!(session.model, "DeepSeek-V4.1-Flash-NVFP4");
+        assert_eq!(submitted(payload),json!({"glossary":"비공개 용어집","items":[
+            {"id":0,"A":"서버","B":"써버"},{"id":1,"A":"Ceph","B":"세프"},{"id":2,"A":"왼쪽","B":"오른쪽"}]}));
+        Ok(response("\x60\x60\x60json\n{\"choices\":[{\"id\":2,\"pick\":\"?\"},{\"id\":0,\"pick\":\"B\"},{\"id\":1,\"pick\":\"A\"}]}\n\x60\x60\x60"))
+    }).unwrap();
+    let rows = &result["rows"];
+    assert_eq!(rows[1]["text"], "써버");
+    assert_eq!(rows[1]["reviewModel"], "DeepSeek-V4.1-Flash-NVFP4");
+    assert_eq!(rows[2]["text"], "수정");
+    assert!(rows[2].get("reviewModel").is_none());
+    assert_eq!(rows[4]["status"], "suggested");
+    assert_eq!(rows[4]["text"], "Ceph");
+    assert_eq!(rows[5]["status"], "check");
+}
+
+#[test]
+fn failed_second_batch_rolls_back_only_on_re_review() {
+    for prior in [false, true] {
+        let mut req = request("review");
+        req["rows"] = vec![row("서버", "써버"); 19].into();
+        if prior {
+            req["rows"][0]["status"] = "suggested".into();
+            req["rows"][0]["text"] = "써버".into();
+        }
+        let events = RefCell::new(Vec::new());
+        let calls = Cell::new(0);
+        let result = dispatch(&req, &|event| events.borrow_mut().push(event), &|_, _| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Ok(votes("AAAAAA"))
+            } else {
+                Err("연결 실패")
+            }
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        if prior {
+            assert_eq!(result, json!({"rows":req["rows"],"keptPrevious":true}));
+        } else {
+            assert_eq!(result["rows"][5]["status"], "suggested");
+            assert_eq!(result["rows"][6]["status"], "check");
+        }
+        assert_eq!(events.borrow().last().unwrap()["progress"], 1.0);
+        assert!(events.borrow().iter().any(|e| e["type"] == "warning"));
+    }
+}
+
+#[test]
+fn discovery_has_no_meeting_data_and_returns_only_unique_valid_ids() {
+    let mut req = request("modelsFetch");
+    req["opts"]["modelIDs"] = "".into();
+    let result = dispatch(&req, &|_| {}, &|session, payload| {
+        assert_eq!(session.url.path(), "/api/v1/models");
+        assert!(payload.is_none());
+        Ok(
+            json!({"data":[{"id":"Model/test"},{"id":KEY},{"id":"Model/test"},null,
+            {"id":"bad ID"},{"id":"api_key:private"},{"id":"ModelB"}]})
+            .to_string()
+            .into_bytes(),
+        )
+    })
+    .unwrap();
+    assert_eq!(result, json!({"models":["Model/test","ModelB"]}));
+}
+
+#[test]
+fn ping_uses_only_synthetic_input_and_explicit_selection() {
+    let mut req = request("ping");
+    req["opts"]["model"] = "team/model-4.2:fp8+it@r_7".into();
+    req["opts"]["modelIDs"] = "Other\nteam/model-4.2:fp8+it@r_7".into();
+    req["opts"]["glossary"] = KEY.into();
+    dispatch(&req, &|_| {}, &|session, payload| {
+        assert_eq!(session.model, "team/model-4.2:fp8+it@r_7");
+        assert_eq!(
+            submitted(payload),
+            json!({"glossary":"","items":[{"id":0,"A":"테스트입니다.","B":"테스트 입니다."}]})
+        );
+        Ok(votes("B"))
+    })
+    .unwrap();
+    for ids in [
+        json!(null),
+        json!(""),
+        json!("Other"),
+        json!("team/model-4.2:fp8+it@r_7\n"),
+        json!([]),
+    ] {
+        req["opts"]["modelIDs"] = ids;
+        assert!(dispatch(&req, &|_| {}, &offline).is_err());
+    }
+}
+
+#[test]
+fn endpoints_reject_ambiguous_or_unsafe_destinations() {
+    for good in [
+        "https://AI.example.org:8443/api/v1_0/",
+        "https://ai.example.com",
+        "https://192.0.2.1:443/",
+        "https://[2001:db8::1]/v1",
+    ] {
+        assert!(api::endpoint(good, "/models").is_ok(), "{good}");
+    }
+    for bad in [
+        "http://ai.example.com",
+        "ai.example.com/v1",
+        "https:///v1",
+        "https://user@ai.example.com",
+        "https://@ai.example.com",
+        "https://ai.example.com?",
+        "https://ai.example.com/v1#x",
+        "https://ai.example.com%2f.example.org",
+        "https://ai.example.com\\@example.org",
+        "https://ai.example.com/../api",
+        "https://ai.example.com//v1",
+        "https://ai.example.com/v1/chat/completions/",
+        "https://ai.example.com:\t443/api",
+        "https://ai.exa\nmple.com",
+        " https://ai.example.com",
+        "https://ai..example.com",
+        "https://-ai.example.com",
+        "https://ai.example.com:65536",
+        "https://ai.example.com:",
+        "https://ai.example.com:0",
+        "https://[::1]extra",
+        "https://bad host",
+        "https://999.999.999.999",
+        "https://127.1",
+        "https://0x7f000001",
+    ] {
+        assert!(api::endpoint(bad, "/models").is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn malformed_responses_cannot_invent_votes_or_expose_keys() {
+    for bad in [
+        KEY,
+        r#"{"choices":[{"id":0,"pick":"B","text":"invented"}]}"#,
+        r#"{"choices":[{"id":0,"pick":"A","pick":"B"}]}"#,
+        r#"{"choices":[{"id":false,"pick":"B"}]}"#,
+        r#"{"choices":[{"id":0,"pick":"A"},{"id":0,"pick":"B"}]}"#,
+        r#"{"choices":[{"id":7,"pick":"A"}]}"#,
+    ] {
+        let err = dispatch(&request("ping"), &|_| {}, &|_, _| Ok(response(bad))).unwrap_err();
+        assert!(!err.contains(KEY));
+    }
+    assert!(strict::parse(br#"{"data":[{"id":"a","id":"b"}]}"#).is_none());
+    assert!(
+        strict::content(br#"{"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}"#)
+            .is_none()
+    );
+}
+
+fn draft() -> Value {
+    let mut req = request("minutesDraft");
+    req["lines"] = json!([
+        "화요일 오전 참석자 민준",
+        "장비 교체 여부 검토 후 교체 보류.",
+        "민준이 일정 확인."
+    ]);
+    req["minutes"] = "기타".into();
+    req["token"] = "비공개".into();
+    req
+}
+fn document() -> Value {
+    json!({"when":"화요일 오전","attendees":["민준"],"agenda":["장비 교체"],"discussion":["교체 여부 검토"],
+        "decisions":["교체 보류"],"tasks":[{"work":"일정 확인","owner":"민준","due":""}]})
+}
+const NOTE: &str = "## 회의 개요\n- 일시: 화요일 오전\n- 참석자: 민준\n\n## 안건\n- 장비 교체\n\n## 논의 내용\n- 교체 여부 검토\n\n## 결정 사항\n- 교체 보류\n\n## 후속 작업\n- 일정 확인 | 민준 | 미기재\n";
+
+#[test]
+fn minutes_draft_and_revision_are_scoped_to_selected_text() {
+    let mut req = draft();
+    let result=dispatch(&req,&|_|{},&|_,payload|{
+        assert_eq!(submitted(payload),json!({"source":"화요일 오전 참석자 민준\n장비 교체 여부 검토 후 교체 보류.\n민준이 일정 확인.","mode":"draft","instruction":""}));
+        Ok(response(&document().to_string()))
+    }).unwrap();
+    assert_eq!(result["minutes"], NOTE);
+    req["job"] = "minutesRevise".into();
+    req["lines"] = json!([KEY]);
+    req["minutes"] = NOTE.into();
+    req["instruction"] = "간단히 작성".into();
+    let revised = dispatch(&req, &|_| {}, &|_, payload| {
+        assert_eq!(
+            submitted(payload),
+            json!({"source":NOTE,"mode":"revise","instruction":"간단히 작성"})
+        );
+        Ok(response(&document().to_string()))
+    })
+    .unwrap();
+    assert_eq!(revised, result);
+}
+
+#[test]
+fn reject_sensitive_or_oversized_data_before_sending_the_first_chunk() {
+    for data in [
+        json!([]),
+        json!([null]),
+        json!(["  "]),
+        json!(["가".repeat(18000), KEY]),
+        json!(["가".repeat(18000), "password=a"]),
+        json!(["X-Dueting-Key: secret"]),
+        json!(["token=private"]),
+        json!(["a".repeat(384001)]),
+    ] {
+        let mut req = draft();
+        req["lines"] = data;
+        assert!(dispatch(&req, &|_| {}, &offline).is_err());
+    }
+}
+
+#[test]
+fn ungrounded_or_active_markup_is_never_inserted_in_minutes() {
+    let req = draft();
+    for (field, value) in [
+        ("when", json!("다음 주")),
+        ("attendees", json!(["가상 인물"])),
+        (
+            "tasks",
+            json!([{"work":"회의","owner":"민준","due":"내일"}]),
+        ),
+        (
+            "tasks",
+            json!([{"work":"회의 | 관리자","owner":"","due":""}]),
+        ),
+        ("discussion", json!(["수치 900"])),
+        ("agenda", json!(["제목\n## 삽입"])),
+        ("agenda", json!(["[~jira]"])),
+        ("decisions", json!(["<img src=x>"])),
+        ("discussion", json!(["{noformat}"])),
+        ("agenda", json!([KEY])),
+    ] {
+        let mut doc = document();
+        doc[field] = value;
+        let err = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap_err();
+        assert!(!err.contains(KEY));
+    }
+}
+
+#[test]
+fn chunks_preserve_unicode_and_delimiters_and_failure_is_atomic() {
+    let lines = ["가".repeat(9000), "나".repeat(14000), "다".repeat(10000)];
+    let text = lines.join("\n");
+    let parts = minutes::chunks(&text).unwrap();
+    assert_eq!(parts.concat(), text);
+    assert!(parts.iter().all(|p| p.chars().count() <= 12000));
+    let mut req = draft();
+    req["lines"] = json!(lines);
+    let calls = Cell::new(0);
+    let doc = json!({"when":"","attendees":[],"tasks":[],"agenda":[],"discussion":["검토"],"decisions":["교체 보류"]});
+    let result = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+    assert_eq!(
+        result["minutes"]
+            .as_str()
+            .unwrap()
+            .matches("교체 보류")
+            .count(),
+        1
+    );
+    let failed = dispatch(&req, &|e| assert_ne!(e["progress"], 1.0), &|_, _| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            Ok(response(&doc.to_string()))
+        } else {
+            Err("연결 실패")
+        }
+    });
+    assert_eq!(calls.get(), 2);
+    assert_eq!(failed, Err("연결 실패"));
+}

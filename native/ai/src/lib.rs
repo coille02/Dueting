@@ -1,0 +1,47 @@
+//! Local comparison and opt-in AI jobs. No persistence, playback or publishing.
+#![forbid(unsafe_code)]
+
+mod api;
+mod minutes;
+mod review;
+mod strict;
+
+use api::Session;
+use serde_json::{json, Value};
+
+pub use review::compare;
+
+// Only fixed, displayable errors cross the boundary. Provider replies, URLs,
+// headers and underlying transport errors can contain credentials or transcripts.
+type Safe<T> = Result<T, &'static str>;
+type Emit<'a> = dyn Fn(Value) + 'a;
+type Transport<'a> = dyn Fn(&Session, Option<Value>) -> Safe<Vec<u8>> + 'a;
+
+/// Run on a blocking worker. Only "review" may transmit ASR disagreements.
+/// "minutesDraft" and "minutesRevise" transmit the explicitly selected text.
+pub fn run(request: &Value, emit: &dyn Fn(Value)) -> Result<Value, String> {
+    dispatch(request, emit, &api::https).map_err(str::to_owned)
+}
+
+fn dispatch(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
+    match request["job"].as_str() {
+        Some("modelsFetch") => Session::open(request, send)?.models(),
+        Some("ping") => {
+            let session = Session::open(request, send)?;
+            review::ping(&session)?;
+            Ok(json!({}))
+        }
+        Some("review") => review::run(request, emit, send),
+        Some("minutesDraft" | "minutesRevise") => minutes::run(request, emit, send),
+        _ => Err("요청한 작업을 찾을 수 없습니다."),
+    }
+}
+
+fn progress(emit: &Emit, label: &str, i: usize, n: usize) {
+    emit(
+        json!({"type":"progress", "stage":format!("{label} {}/{n}", i+1), "progress": i as f64 / n as f64}),
+    );
+}
+
+#[cfg(test)]
+mod tests;

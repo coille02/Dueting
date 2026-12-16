@@ -1,0 +1,282 @@
+//! Controller for opt-in model discovery, review and editable proposals.
+use super::*;
+use sha2::{Digest, Sha256};
+
+const MODELS: [&str; 3] = [
+    "DeepSeek-V4.1-Flash-NVFP4",
+    "GLM-5.3-NVFP4",
+    "GLM-5.3-Flash-NVFP4",
+];
+
+pub fn defaults() -> Value {
+    json!({
+        "language":"ko", "quality":"high", "models":"", "caFile":"", "baseURL":"",
+        "model":MODELS[0], "modelIDs":MODELS.join("\n"), "glossary":""
+    })
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 200
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/+@-".contains(&b))
+}
+
+// Environment credentials are never a fallback for a different server.
+fn environment_key(url: &str) -> Option<String> {
+    if url.is_empty() || validate_url(&std::env::var("DUETING_BASE_URL").ok()?).ok()? != url {
+        return None;
+    }
+    let key = std::env::var("DUETING_API_KEY").ok()?.trim().to_owned();
+    (!key.is_empty()).then_some(key)
+}
+
+fn account(url: &str) -> String {
+    format!("llm:{:x}", Sha256::digest(url))
+}
+
+impl Controller {
+    pub fn key_source(&self) -> String {
+        let url = s(&self.opts, "baseURL");
+        if environment_key(url).is_some() {
+            "환경 변수".into()
+        } else if !url.is_empty() && platform::secret(&account(url)).is_some_and(|v| !v.is_empty())
+        {
+            "키체인".into()
+        } else {
+            String::new()
+        }
+    }
+
+    fn remember_profile(&mut self) {
+        let url = s(&self.opts, "baseURL");
+        self.profiles[url] = json!({
+            "list": self.opts["modelIDs"], "active": self.opts["model"], "caFile":self.opts["caFile"]
+        });
+    }
+
+    pub fn select_profile(&mut self) {
+        let saved = &self.profiles[s(&self.opts, "baseURL")];
+        let list = saved["list"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| MODELS.join("\n"));
+        let requested = saved["active"]
+            .as_str()
+            .unwrap_or_else(|| s(&self.opts, "model"));
+        let active = if list.lines().any(|id| id == requested) {
+            requested
+        } else {
+            list.lines().next().unwrap_or_default()
+        };
+        self.opts["model"] = active.into();
+        self.opts["modelIDs"] = list.into();
+        self.opts["caFile"] = s(saved, "caFile").into();
+    }
+
+    fn model_settings(&mut self, m: &Value) -> Res<()> {
+        let value = s(m, "value");
+        let mut ids: Vec<_> = s(&self.opts, "modelIDs")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let registered = ids.iter().any(|id| id == value);
+        match s(m, "action") {
+            "opt" if s(m, "key") == "baseURL" => {
+                let url = validate_url(value.trim())?;
+                if url.to_ascii_lowercase().contains("/chat/completions") {
+                    return Err("기본 URL을 입력하세요. /chat/completions는 앱이 붙입니다.".into());
+                }
+                if url != s(&self.opts, "baseURL") {
+                    self.remember_profile();
+                    self.opts["baseURL"] = url.into();
+                    self.select_profile();
+                }
+            }
+            "opt" if s(m, "key") == "model" => {
+                if !registered {
+                    return Err("등록된 사내 모델을 선택하세요.".into());
+                }
+                self.opts["model"] = value.into();
+            }
+            "modelAdd" => {
+                if !valid_id(value) || registered || ids.len() >= 500 {
+                    return Err("추가할 모델 ID와 중복 여부를 확인하세요.".into());
+                }
+                ids.push(value.to_owned());
+                self.opts["model"] = value.into();
+                self.opts["modelIDs"] = ids.join("\n").into();
+            }
+            "modelRemove" => {
+                ids.retain(|id| id != value);
+                if self.opts["model"] == value {
+                    self.opts["model"] = ids.first().cloned().unwrap_or_default().into();
+                }
+                self.opts["modelIDs"] = ids.join("\n").into();
+            }
+            "modelReset" => {
+                if !platform::confirm(
+                    "초기 모델 3개로 복원할까요?",
+                    "이 서버의 사용자 지정 목록이 교체됩니다.",
+                ) {
+                    return Ok(());
+                }
+                self.opts["model"] = MODELS[0].into();
+                self.opts["modelIDs"] = MODELS.join("\n").into();
+            }
+            _ => return Err("모델 설정을 확인하세요.".into()),
+        }
+        self.remember_profile();
+        self.save_settings()
+    }
+
+    pub fn ai_action(&mut self, m: &Value) -> Res<()> {
+        let job = s(m, "action");
+        if matches!(job, "opt" | "modelAdd" | "modelRemove" | "modelReset") {
+            let previous = (self.opts.clone(), self.profiles.clone());
+            let result = self.model_settings(m);
+            if result.is_err() {
+                (self.opts, self.profiles) = previous;
+            }
+            self.prefs();
+            return result;
+        }
+        let url = s(&self.opts, "baseURL");
+        if url.is_empty() {
+            return Err("설정에서 HTTPS 기본 URL을 입력하세요.".into());
+        }
+        let account = account(url);
+        match job {
+            "key" => {
+                let key = s(m, "secret");
+                if s(m, "destination") != url
+                    || key.is_empty()
+                    || key.len() > 4096
+                    || !key.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err("등록할 서버 주소와 API 키를 확인하세요.".into());
+                }
+                platform::store(&account, key)?;
+                self.prefs();
+                self.notice("키체인에 저장했습니다.");
+                return Ok(());
+            }
+            "forget" => {
+                if platform::confirm(
+                    "키체인에서 사내 API 키를 삭제할까요?",
+                    &format!("{url}\n환경 변수에는 영향을 주지 않습니다."),
+                ) {
+                    platform::store(&account, "")?;
+                    self.prefs();
+                }
+                return Ok(());
+            }
+            _ => (),
+        }
+
+        let model = s(&self.opts, "model");
+        let ids = s(&self.opts, "modelIDs");
+        if job != "modelsFetch" && (!valid_id(model) || !ids.lines().any(|id| id == model)) {
+            return Err("설정에서 사내 모델을 추가하세요.".into());
+        }
+        let mut request = json!({"job":job,"opts":{
+            "baseURL":url,"caFile":s(&self.opts,"caFile"),"modelIDs":ids,"model":model
+        }});
+        let rows = self.current["rows"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let (title, body) = match job {
+            "modelsFetch" => (
+                "모델 목록을 조회할까요?",
+                format!(
+                    "{url}\n\n이 서버의 /models에 인증 요청만 보냅니다. 현재 목록은 유지됩니다."
+                ),
+            ),
+            "ping" => (
+                "연결을 테스트할까요?",
+                format!("다음 주소에 API 키와 테스트 문장만 보냅니다.\n\n{url}\n{model}"),
+            ),
+            "review" => {
+                if rows.is_empty() {
+                    return Err("대조할 전사문을 선택하세요.".into());
+                }
+                request["rows"] = json!(rows);
+                request["opts"]["glossary"] = s(&self.opts, "glossary").into();
+                ("사내 모델에 대조를 요청할까요?", format!("직접 확정하지 않은 불일치 구간의 두 후보와 용어집을 보냅니다. 녹음 파일은 이 요청에서 제외됩니다. 사내 전송이 허용된 내용인지 확인하세요.\n\n{url}\n{model}"))
+            }
+            "minutesDraft" | "minutesRevise" => {
+                if rows.is_empty() || s(m, "id").is_empty() || s(m, "id") != s(&self.current, "id")
+                {
+                    return Err("회의록을 작성할 녹음을 다시 선택하세요.".into());
+                }
+                request["instruction"] = s(m, "instruction").into();
+                let (title, source) = if job == "minutesDraft" {
+                    request["lines"] = Value::Array(
+                        rows.iter()
+                            .filter_map(|r| r["text"].as_str().map(Value::from))
+                            .collect(),
+                    );
+                    ("회의록 초안을 작성할까요?", "선택된 전사문 전체")
+                } else {
+                    request["minutes"] = s(m, "value").into();
+                    ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
+                };
+                (title, format!("{source}와 수정 요청을 보냅니다. 결과는 편집기에만 표시됩니다.\n\n{url}\n{model}"))
+            }
+            _ => return Err("요청한 작업을 찾을 수 없습니다.".into()),
+        };
+        if !platform::confirm(title, &body) {
+            return Ok(());
+        }
+        let key = environment_key(url)
+            .or_else(|| platform::secret(&account))
+            .filter(|v| !v.is_empty())
+            .ok_or("설정에서 사내 API 키를 등록하세요.")?;
+        request["key"] = key.into();
+        let result = dueting_ai::run(&request, &|event| self.send(event))?;
+        match job {
+            "modelsFetch" => self.send(json!({"type":"modelList","ids":result["models"]})),
+            "ping" => self.notice("선택한 사내 모델의 연결과 응답 형식을 확인했습니다."),
+            "minutesDraft" | "minutesRevise" => self
+                .send(json!({"type":"draft","id":self.current["id"],"minutes":result["minutes"]})),
+            "review" if result["keptPrevious"] != true => {
+                self.current["rows"] = result["rows"].clone();
+                if result["rows"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["status"] == "suggested"))
+                {
+                    self.current["reviewModel"] = model.into();
+                } else {
+                    if let Some(obj) = self.current.as_object_mut() {
+                        obj.remove("reviewModel");
+                    }
+                    self.notice("새 추천이 없습니다. 확인이 필요한 구간은 직접 들어 보세요.");
+                }
+                let saved = self.save();
+                self.state();
+                saved?;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_user_model_ids_follow_the_api_format() {
+        let opts = defaults();
+        assert_eq!(s(&opts, "modelIDs").lines().count(), 3);
+        assert_eq!(opts["model"], MODELS[0]);
+        assert!(MODELS.iter().all(|id| valid_id(id)));
+        assert!(valid_id("team/Model-v4.2:fp8+it@r_7"));
+        for bad in ["", "-bad", "M\nN", "bad id", "가", &"a".repeat(201)] {
+            assert!(!valid_id(bad));
+        }
+    }
+}

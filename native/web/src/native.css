@@ -1,0 +1,22 @@
+#app { display: contents }
+.startup { align-items: center; justify-content: center; gap: 12px }
+#modelManager details { padding: 10px 13px; background: var(--base); border-radius: 10px }
+#modelManager summary { color: var(--dark); font-weight: 600 }
+#modelManager .inline { margin: 10px 0 5px }
+#modelInput { flex: 1; font: 12px ui-monospace, monospace; padding: 8px 10px }
+#modelPicker { flex: 1; min-width: 0 }
+#modelStatus { margin: 0 }
+#modelFeedback, #credentialDialog [role="alert"], #credentialDialog .sensitive { color: #a13c1d }
+#credentialDialog { width: min(470px, 90vw) }
+#credentialDestination {
+  color: var(--dark);
+  background: var(--light);
+  padding: 12px;
+  border-radius: 9px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.6;
+}
+#credentialDialog label { display: block; margin-top: 16px }
+#credential { width: 100%; margin-top: 6px }
