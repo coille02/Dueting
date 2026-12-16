@@ -35,12 +35,12 @@ textarea{resize:vertical;display:block;width:100%;margin:8px 0;min-height:56px;l
 .dim [data-icon]{width:14px;height:14px}
 aside{display:flex;flex:0 0 clamp(208px,21vw,260px);min-width:0;flex-direction:column;background:var(--base);border-right:1px solid var(--line);padding:24px 15px 13px}
 .brand{font-size:23px;font-weight:750;letter-spacing:-1px;display:flex;align-items:center;gap:10px;margin:0 6px 24px}
-.mark{width:33px;height:33px;background:linear-gradient(145deg,#148f7e,#005e59);border-radius:10px;display:inline-flex;align-items:center;justify-content:center;gap:2px;box-shadow:inset 0 1px 0 #ffffff40}
-.mark i{width:2.6px;height:8px;border-radius:3px;background:white}
+.mark{width:33px;height:33px;background:linear-gradient(147deg,#ffea00,#ffd014);border-radius:10px;display:inline-flex;align-items:center;justify-content:center;gap:2px;box-shadow:inset 0 1px 0 #ffffff40}
+.mark i{width:2.6px;height:8px;border-radius:3px;background:#242120}
 .mark i:nth-child(2){height:16px;transform:translateY(-1px)}
 .mark i:nth-child(3){height:22px}
 .mark i:nth-child(4){height:15px;transform:translateY(2px)}
-.mark i:last-child{background:#ffba91}
+.mark i:last-child{background:#c34b08}
 .create{background:#fff;box-shadow:0 1px 3px #1b38370a;min-height:40px;justify-content:flex-start;padding:8px 12px;gap:9px}
 .section-label{font-size:12px;font-weight:600;color:#6a7c7b;margin:28px 10px 8px}
 #history{overflow:auto;flex:1;min-height:0}
