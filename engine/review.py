@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 DEFAULT_MODEL = "DeepSeek-V4.1-Flash-NVFP4"
 MODELS = (DEFAULT_MODEL, "GLM-5.3-NVFP4", "GLM-5.3-Flash-NVFP4")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}")
+_MAX_MODELS = 500
 _BATCH_SIZE = 6
 _BATCH_CHARS = 6000
 _MAX_GLOSSARY = 2000
@@ -79,7 +81,7 @@ def _compare(row):
     return dict(row, text=text, status=status, reason=why), False
 
 
-def _endpoint(url):
+def _endpoint(url, suffix="/chat/completions"):
     """Parse once before sending credentials. Never guess a missing destination."""
     try:
         # urlsplit silently removes some whitespace. Reject it before parsing.
@@ -108,36 +110,58 @@ def _endpoint(url):
         base = parts.path.rstrip("/")
         if any(s in (".", "..") for s in base.split("/")) or base.lower().endswith("/chat/completions"):
             raise ValueError()
-        return host, port or 443, base + "/chat/completions"
+        return host, port or 443, base + suffix
     except ValueError:
         raise ReviewError("HTTPS 기본 URL을 확인하세요. /chat/completions는 앱이 붙입니다.") from None
 
 
-def _config(opts, api_key):
+def _connection(opts, api_key, suffix):
     key = api_key.strip() if isinstance(api_key, str) else ""
     if not re.fullmatch(r"[!-~]{1,4096}", key):
         raise ReviewError("사내 API 키를 확인하세요.")
-    model = opts.get("model") or DEFAULT_MODEL
-    if model not in MODELS:
-        raise ReviewError("지원하는 사내 모델을 선택하세요.")
-    endpoint = _endpoint(opts.get("baseURL"))
+    endpoint = _endpoint(opts.get("baseURL"), suffix)
     try:
         context = ssl.create_default_context()
         if opts.get("caFile"):
             context.load_verify_locations(cafile=opts["caFile"])
     except (OSError, TypeError, ValueError):
         raise ReviewError("신뢰할 CA 인증서 파일을 확인하세요.") from None
+    return key, context, endpoint
+
+
+def _config(opts, api_key):
+    if "modelIDs" in opts:
+        # An explicitly empty list means the user removed all models.
+        raw = opts["modelIDs"]
+        models = raw.split("\n", _MAX_MODELS) if isinstance(raw, str) else []
+        if len(models) > _MAX_MODELS or not all(_MODEL_ID.fullmatch(m) for m in models):
+            raise ReviewError("사용할 모델 ID를 설정에서 확인하세요.")
+        model = opts.get("model")
+    else:
+        models = MODELS
+        model = opts.get("model") or DEFAULT_MODEL
+    if model not in models:
+        raise ReviewError("설정에 등록된 사내 모델을 선택하세요.")
+    key, context, endpoint = _connection(opts, api_key, "/chat/completions")
+    if model == key or _sensitive(model, key):
+        raise ReviewError("모델 ID에서 인증 정보로 보이는 문자열을 제거하세요.")
     return model, key, context, endpoint
 
 
-def _post(payload, key, context, endpoint):
+def _request(key, context, endpoint, payload=None):
     # HTTPSConnection does not follow redirects. Never pass credentials to a second host.
     host, port, path = endpoint
     conn = http.client.HTTPSConnection(host, port=port, timeout=60, context=context)
     try:
-        conn.request("POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                     {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        headers = {"Authorization": "Bearer " + key, "Accept": "application/json"}
+        if payload is None:
+            conn.request("GET", path, None, headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            conn.request("POST", path, json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers)
         response = conn.getresponse()
+        if payload is None and response.status in (404, 405, 501):
+            raise ReviewError("서버에서 모델 목록을 조회할 수 없습니다. 모델 ID를 직접 추가하세요.")
         if response.status in (401, 403):
             raise ReviewError("사내 API 키와 모델 사용 권한을 확인하세요.")
         if response.status == 429:
@@ -156,6 +180,32 @@ def _post(payload, key, context, endpoint):
         raise ReviewError("사내 API에 연결하지 못했습니다. 사내망이나 VPN을 확인하세요.") from None
     finally:
         conn.close()
+
+
+def _post(payload, key, context, endpoint):
+    return _request(key, context, endpoint, payload)
+
+
+def list_models(opts, api_key):
+    """Fetch candidate IDs on demand. Never mutate the local list or send meeting data."""
+    key, context, endpoint = _connection(opts, api_key, "/models")
+    body = _request(key, context, endpoint)
+    try:
+        data = json.loads(body, object_pairs_hook=_unique)["data"]
+        if not isinstance(data, list):
+            raise ValueError()
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ReviewError("모델 목록 응답 형식을 확인하세요. 모델 ID를 직접 추가할 수도 있습니다.") from None
+    found = {}
+    for entry in data:
+        mid = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(mid, str) and _MODEL_ID.fullmatch(mid) and mid != key and not _sensitive(mid, key):
+            found[mid] = None
+            if len(found) == _MAX_MODELS:
+                break
+    if not found:
+        raise ReviewError("사용 가능한 모델 ID를 찾지 못했습니다. 모델 ID를 직접 추가하세요.")
+    return list(found)
 
 
 def _unique(pairs):

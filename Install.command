@@ -52,6 +52,10 @@ verify_app() {
   [[ -x "$bundle/Contents/MacOS/Dueting" && -f "$bundle/Contents/Resources/ui/index.html" &&
      -f "$bundle/Contents/Resources/ui/app.css" && -f "$bundle/Contents/Resources/ui/app.js" &&
      -f "$bundle/Contents/Resources/engine/asr.py" && -f "$bundle/Contents/Resources/engine/worker.py" && -x "$py" ]] || die "앱 또는 전사 환경을 찾지 못했습니다. 설치 프로그램을 다시 실행하세요."
+  local asset
+  for asset in ui/documents.js ui/publishing.js ui/publishing.css ui/model-list.js engine/review.py engine/minutes.py engine/jira_api.py engine/n8n_api.py engine/n8n_workflow.py; do
+    [[ -f "$bundle/Contents/Resources/$asset" ]] || die "앱 구성 파일이 없습니다. $asset"
+  done
   codesign --verify --strict "$bundle" || die "앱 서명을 확인하지 못했습니다."
   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 "$py" -I -B - "$bundle/Contents/Resources/engine" <<'PY' || die "전사 환경 검사 실패. macOS와 Python 버전, 위 오류를 확인하세요."
 import json, pathlib, platform, subprocess, sys, tempfile, wave

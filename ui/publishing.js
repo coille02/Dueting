@@ -1,0 +1,269 @@
+'use strict';
+
+// Credentials never pass through this WebView. The Mac prompts for them separately.
+const Publishing = (() => {
+  const el = id => document.getElementById(id);
+  const button = action => document.querySelector('[data-go="' + action + '"]');
+  const docs = window.DuetingDocs;
+  const prefsFields = {baseURL:'jiraURL',project:'projectKey',issueType:'issueType',
+                       n8nURL:'n8nURL',jiraCredentialId:'jiraCredentialId'};
+  const editor = el('minutesDialog'), preview = el('wikiDialog');
+  const source = el('sourceKind'), text = el('documentText');
+  const summary = el('issueSummary'), body = el('issueBody');
+  let config = {}, changed = false, receipt = '', session = '', draft = '', original = '', previous = null;
+  let wiki = null, published = false;
+  const custom = new Map();
+  const enabled = () => ['direct','n8n'].includes(config.mode);
+  const canPublish = () => enabled() && (config.mode === 'n8n' ? config.hasHook : config.hasToken);
+  const sourceNames = {minutes:'회의록',final:'전사문',a:'전사 원문 A',b:'전사 원문 B'};
+  const selected = () => source.value === 'minutes';
+  const hasMinutes = () => !!docs.render({minutes:draft},'minutes','jira');
+  const dirty = () => original !== draft;
+  const allowed = () => session && session === doc.id && !doc.demo && doc.rows?.length;
+  const targetLabel = () => config.mode === 'n8n' ? 'n8n 경유' : '직접 연결';
+
+  function settingsForm() {
+    const mode = el('jiraMode').value;
+    el('jiraFields').hidden = mode === 'off';
+    el('relayFields').hidden = mode !== 'n8n';
+    el('jiraApplyRow').hidden = !changed;
+    el('jiraAuth').hidden = changed || mode === 'off';
+    el('patState').textContent = config.hasToken ? '이 서버의 키체인 토큰 사용' : '등록된 토큰 없음';
+    el('patButton').textContent = config.hasToken ? '토큰 교체' : '토큰 등록';
+    button('jiraForget').hidden = !config.hasToken;
+    el('patRow').hidden = mode === 'n8n' && !!config.jiraCredentialId && !config.hasToken;
+    el('jiraCAFile').textContent = config.caFile || '기본 신뢰 인증서 사용';
+    el('relaySetup').hidden = mode !== 'n8n';
+    el('relayState').textContent = config.workflowId ?
+      'ID ' + config.workflowId + (config.hasHook ? ' · 웹훅 연결 설정됨' : ' · 웹훅 키 없음') :
+      '이 프로젝트와 이슈 유형 전용으로 만듭니다.';
+    button('n8nSetup').hidden = !!config.workflowId;
+    button('n8nSetup').disabled = !(config.hasToken || config.jiraCredentialId);
+    button('n8nForget').hidden = !config.workflowId;
+    button('jiraCheck').disabled = !canPublish();
+  }
+  function resetForm() {
+    changed = false;
+    el('jiraMode').value = config.mode || 'off';
+    for(const [key,id] of Object.entries(prefsFields)) el(id).value = config[key] || '';
+    el('quickPost').checked = config.quick === '1';
+    settingsForm();
+  }
+  function prefs(settings) {
+    config = settings || {};
+    if(!changed) resetForm();
+    el('issueBtn').hidden = !enabled();
+    el('issueBtn').textContent = receipt ? 'Jira · 등록됨' : 'Jira';
+  }
+  function noteChange() {
+    changed = true;
+    settingsForm();
+  }
+  el('jiraPanel').addEventListener('input',noteChange);
+  el('jiraPanel').addEventListener('change',noteChange);
+  el('prefs').addEventListener('close',resetForm);
+
+  function refresh() {
+    const have = !selected() || hasMinutes();
+    button('minutesDraft').disabled = !hasKey || !opts.model;
+    button('minutesRevise').disabled = !hasKey || !opts.model || !have;
+    button('saveMinutes').hidden = !selected();
+    button('saveMinutes').disabled = !have;
+    button('previewWiki').disabled = !have;
+    button('quickPublish').hidden = !canPublish() || config.quick !== '1' || !!receipt || published || custom.size > 0;
+    button('quickPublish').disabled = !have;
+    button('previousDraft').hidden = previous === null;
+    el('priorColumn').hidden = !selected() || previous === null;
+    el('previousText').value = previous || '';
+    el('docDestination').textContent = enabled() ? config.project + ' · ' + config.issueType + ' · ' + targetLabel() : '이 Mac에 저장 · Jira 연동 꺼짐';
+    el('lastIssue').hidden = !receipt;
+    el('lastIssue').textContent = receipt + ' 열기';
+    el('saveState').textContent = !selected() ? '자동 저장된 전사문' :
+        dirty() ? '저장하지 않은 회의록' : doc.minutes ? '로컬 회의록 저장됨' : '직접 작성하거나 AI로 초안을 만드세요.';
+    el('usedModel').textContent = hasKey && opts.model ? opts.model : '설정에서 사내 모델과 키를 등록하세요.';
+  }
+  function showSource() {
+    const notes = selected();
+    el('documentHeading').textContent = notes ? '회의록 편집' : '전사문';
+    el('draftControls').hidden = !notes;
+    el('sourceHint').hidden = notes;
+    el('sourceHint').textContent = source.value === 'final' ?
+      '재확인할 구간 ' + doc.rows.filter(pending).length + '개 · 전사문을 수정하려면 편집기를 닫고 해당 구간을 선택하세요.' :
+      '모델 ' + source.value.toUpperCase() + '의 인식 원문입니다. 직접 확정하거나 추천받은 문장은 반영하지 않습니다.';
+    el('editorTitle').textContent = notes ? '로컬 Markdown' : sourceNames[source.value] + ' · Markdown';
+    text.readOnly = !notes;
+    text.value = notes ? draft : docs.render(doc,source.value,'md');
+    text.scrollTop = 0;
+    refresh();
+  }
+  function start(viaJira) {
+    if(!doc.id || doc.demo || !doc.rows?.length) return;
+    session = doc.id;
+    previous = null; wiki = null; published = false; custom.clear();
+    draft = original = doc.minutes || docs.template(doc);
+    el('instruction').value = '';
+    for(const key of ['a','b']) source.querySelector('option[value="'+key+'"]').disabled = !doc.rows.some(row=>row[key]?.trim());
+    source.value = 'minutes';
+    el('docFooter').hidden = false; el('discardNotes').hidden = true;
+    showSource();
+    editor.showModal();
+    if(viaJira && hasMinutes()) wikiPreview();
+    else if(viaJira) toast('회의록을 작성하거나 위에서 전사문을 선택하세요.');
+  }
+  function closeEditor(force=false) {
+    if((dirty() || custom.size) && !force) {
+      el('discardNotes').hidden = false; el('docFooter').hidden = true; return;
+    }
+    editor.close();
+    text.value = el('previousText').value = el('instruction').value = summary.value = body.value = '';
+    session = draft = original = ''; previous = wiki = null; custom.clear();
+  }
+  function leavePreview() {
+    if(wiki && !published) {
+      if(summary.value !== wiki.summary || body.value !== wiki.description) {
+        custom.set(wiki.kind, {summary:summary.value,description:body.value,content:wiki.content});
+      } else custom.delete(wiki.kind);
+    }
+    preview.close();
+    refresh();
+  }
+  editor.oncancel = ev => {ev.preventDefault();if(!job) closeEditor()};
+  preview.oncancel = ev => {ev.preventDefault();if(!job) leavePreview()};
+  source.onchange = showSource;
+  text.oninput = () => {
+    if(!selected()) return;
+    draft = text.value;
+    el('discardNotes').hidden = true; el('docFooter').hidden = false;
+    refresh();
+  };
+  function prepared() {
+    const kind = source.value, content = docs.render({...doc, minutes:draft},kind,'jira');
+    if(!content) return null;
+    return {kind,content,summary:('['+sourceNames[kind]+'] '+doc.title).replace(/[\r\n]+/g,' ').slice(0,255),description:content};
+  }
+  // Show only the headings, bullets and tables emitted by our formatter.
+  // Never evaluate user-edited wiki macros, links, HTML or external resources.
+  function displayWiki(reading) {
+    const paper = el('wikiPaper');
+    body.hidden = reading; paper.hidden = !reading;
+    for(const [id,active] of [['wikiRead',reading],['wikiEdit',!reading]]) {
+      el(id).classList.toggle('on',active);
+      el(id).setAttribute('aria-pressed',String(active));
+    }
+    paper.replaceChildren();
+    if(!reading)return;
+    const put = (parent,tag,value) => {
+      const node = document.createElement(tag);
+      if(value)node.textContent=value.replace(/\\([^\p{L}\p{N}\s])/gu,'$1');
+      parent.append(node);return node;
+    };
+    let table = null, list = null;
+    for(const line of body.value.split('\n')) {
+      if(!line.trim()) {table = list = null;continue}
+      if(line.startsWith('|') && line.endsWith('|')) {
+        list = null;
+        if(!table)table = put(paper,'table');
+        const row = put(table,'tr'), head = line.startsWith('||') && line.endsWith('||');
+        const fields = head ? line.slice(2,-2).split('||') : line.slice(1,-1).split(/(?<!\\)\|/);
+        fields.forEach(value=>put(row,head?'th':'td',value.trim()));
+        continue;
+      }
+      table = null;
+      if(line.startsWith('* ')) {
+        if(!list)list = put(paper,'ul');
+        put(list,'li',line.slice(2));
+        continue;
+      }
+      list = null;
+      const heading = /^(h[1-3])\. (.+)$/.exec(line);
+      if(heading)put(paper,heading[1],heading[2]);
+      else if(/^\*\d+:\d\d:\d\d.*\*$/.test(line))put(paper,'b',line.slice(1,-1));
+      else put(paper,'p',line);
+    }
+    paper.scrollTop = 0;
+  }
+  el('wikiRead').onclick = () => displayWiki(true);
+  el('wikiEdit').onclick = () => displayWiki(false);
+  function previewControls() {
+    el('wikiCount').textContent = body.value.length.toLocaleString('ko-KR') + '자';
+    button('publish').disabled = !canPublish() || !summary.value.trim() || !body.value.trim();
+    button('wikiCopy').disabled = !body.value.trim();
+  }
+  summary.oninput = body.oninput = previewControls;
+  function wikiPreview() {
+    const next = prepared();
+    if(!next) return;
+    published = false;
+    wiki = next;
+    const changedWiki = custom.get(wiki.kind);
+    const use = changedWiki && changedWiki.content === wiki.content ? changedWiki : wiki;
+    summary.value = use.summary; body.value = use.description;
+    el('issueDestination').textContent = enabled() ? config.target :
+      '로컬 미리보기 · 설정에서 Jira 연동을 켜면 이슈를 등록할 수 있습니다.';
+    el('issueHelp').textContent = changedWiki && changedWiki.content !== wiki.content ?
+      '원문이 바뀌어 새로 변환했습니다. 기존 게시용 수정 내용이 반영되지 않았으니 다시 확인하세요.' : receipt ? receipt + ' 이슈가 이미 있습니다. 다시 등록하면 새 이슈가 만들어집니다.' :
+      !canPublish() ? '지금은 마크업을 복사할 수 있습니다.' : '등록 전 프로젝트의 열람 범위와 내용을 확인하세요.';
+    displayWiki(false);
+    previewControls();
+    preview.showModal();
+    body.scrollTop = 0;
+  }
+  function sendIssue(quick) {
+    if(!canPublish() || (quick && (config.quick!=='1' || receipt || published || custom.size))) return;
+    const content = quick ? prepared() : {summary:summary.value,description:body.value};
+    if(!content || !content.summary.trim() || !content.description.trim()) return;
+    post('publish',{id:session, target:config.target, summary:content.summary.trim(), description:content.description, quick});
+  }
+  function onClick(action) {
+    if(action==='prefsDone' && !changed){el('prefs').close();return true}
+    if(action==='jiraSettings' || action==='prefsDone') {
+      const settings = {mode:el('jiraMode').value, quick:el('quickPost').checked?'1':'0'};
+      for(const [key,id] of Object.entries(prefsFields)) settings[key] = el(id).value.trim();
+      post('jiraSettings',{settings});return true;
+    }
+    if(action==='minutes' || action==='issue'){start(action==='issue');return true}
+    if(action==='openMarkdown'){post(action,{id:doc.id});return true}
+    if(!allowed()) return false;
+    switch(action) {
+      case 'leaveMinutes':closeEditor();break;
+      case 'keepEditing':el('discardNotes').hidden=true;el('docFooter').hidden=false;break;
+      case 'discardMinutes':closeEditor(true);break;
+      case 'saveMinutes':if(selected()&&hasMinutes()) post(action,{id:session,value:draft});break;
+      case 'minutesDraft':case 'minutesRevise':
+        if(selected())post(action,{id:session,instruction:el('instruction').value,...(action==='minutesRevise'?{value:draft}:{})});
+        break;
+      case 'previousDraft':
+        if(previous!==null){[draft,previous]=[previous,draft];showSource()}
+        break;
+      case 'previewWiki':wikiPreview();break;
+      case 'backEditor':leavePreview();break;
+      case 'wikiCopy':post(action,{id:session,value:body.value});break;
+      case 'quickPublish':sendIssue(true);break;
+      case 'publish':sendIssue(false);break;
+      default:return false;
+    }
+    return true;
+  }
+  function event(e) {
+    if(e.type==='state'||e.type==='jiraConfigured'){
+      receipt=e.posted||'';
+      if(e.type==='jiraConfigured')resetForm();
+      prefs(config);
+    }
+    if(e.type==='published'){
+      published=true; receipt=e.key; custom.delete(source.value); prefs(config);
+      if(preview.open)leavePreview();
+      if(editor.open)refresh();
+      toast(e.key+' 이슈를 등록했습니다.');
+    }
+    if(!editor.open || !allowed() || session!==e.id) return;
+    if(e.type==='draft') {
+      previous=draft; draft=e.minutes; showSource();
+      toast('AI 초안을 확인하세요. 저장하거나 게시하지 않았습니다.');
+    }
+    if(e.type==='minutesSaved'){
+      original=doc.minutes=e.minutes;refresh();toast('회의록.md를 이 Mac에 저장했습니다.');
+    }
+  }
+  return {event,prefs,onClick};
+})();

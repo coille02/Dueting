@@ -125,8 +125,26 @@ def _asr():
 def run(request, emit):
     job = request["job"]
     opts = request.get("opts", {})
+    if job in ("minutesDraft", "minutesRevise"):
+        if __package__:
+            from . import minutes
+        else:
+            import minutes
+        return minutes.run(request, emit)
+    if job in ("jiraCheck", "jiraCreate", "n8nSetup", "n8nCheck", "n8nCreate"):
+        if __package__:
+            from . import jira_api, n8n_api
+        else:
+            import jira_api, n8n_api
+        adapter = n8n_api if job.startswith("n8n") else jira_api
+        try:
+            return adapter.run(request)
+        except jira_api.JiraError as exc:
+            raise JobError(str(exc)) from None
     if job == "import":
         return normalize(request["source"], request["wav"], emit)
+    if job == "modelsFetch":
+        return {"models": review.list_models(opts, request.get("key", ""))}
     if job == "ping":
         review.ping(opts, request.get("key", ""))
         return {}

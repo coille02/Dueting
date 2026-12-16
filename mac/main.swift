@@ -18,6 +18,10 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
     var checkpoint = false
     var quitting = false
     var lastImport: URL?
+    var jira = JiraSettings()
+    var llm: Credentials { Credentials(opts["baseURL"] ?? "") }
+    var pendingRoute: String?
+    var lastSubmit = Date.distantPast
     var folder: URL? { Locations.directory(current["id"] as? String ?? "") }
     var rows: [Object] { current["rows"] as? [Object] ?? [] }
     let ui = Locations.resources.appendingPathComponent("ui", isDirectory: true)
@@ -28,7 +32,7 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
             for (k, v) in saved where opts[k] != nil { opts[k] = v }
         }
         if let url = ProcessInfo.processInfo.environment["DUETING_BASE_URL"], !url.isEmpty { opts["baseURL"] = url }
-        Credentials.baseURL = opts["baseURL"] ?? ""
+        selectProfile()
         do {
             try Locations.files.createDirectory(at: Locations.sessions, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch {
@@ -84,6 +88,10 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { NSApp.terminate(nil); return false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let task = worker, task.isRemoteWrite {
+            notice("전송 결과를 확인한 다음 종료하세요. 중복 등록을 방지하기 위해 응답을 기다립니다.", true)
+            return .terminateCancel
+        }
         if audio.recording || worker != nil {
             if !confirm("진행 중인 작업을 멈추고 종료할까요?", "녹음 중인 소리는 파일로 저장됩니다. 진행 중인 전사는 마지막으로 저장한 구간까지만 남을 수 있습니다.", "종료") {
                 return .terminateCancel
@@ -122,21 +130,26 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         return a.runModal() == .alertFirstButtonReturn
     }
     func state() {
-        send(["type": "state", "session": current, "history": Locations.recent()])
+        send(["type": "state", "session": current, "history": Locations.recent(), "posted": postedKey])
     }
     func preferences() {
-        send(["type": "prefs", "opts": opts, "keySource": Credentials.source, "ready": ready])
+        send(["type": "prefs", "opts": opts, "keySource": llm.source, "ready": ready, "jira": jira.display])
     }
     func optionsChanged(_ check: Bool) {
-        Credentials.baseURL = opts["baseURL"] ?? ""
         UserDefaults.standard.set(opts, forKey: "options")
         if check { ready = [:] }
         preferences()
         if check { run("status") }
     }
-    @discardableResult func persist() -> Bool {
-        do { try Locations.save(current); return true }
+    @discardableResult func persist(markdown: Bool = false) -> Bool {
+        do { try Locations.save(current) }
         catch { notice("저장에 실패했습니다. 남은 디스크 공간을 확인하고 결과를 내보내세요.", true); return false }
+        return !markdown || syncMarkdown()
+    }
+    @discardableResult func syncMarkdown() -> Bool {
+        guard let dir = folder, !rows.isEmpty else { return true }
+        do { try LocalMarkdown.sync(current, in: dir); return true }
+        catch { notice("기록은 보관했지만 Markdown 파일 갱신에 실패했습니다. 저장 폴더를 확인하세요.", true); return false }
     }
     func begin(_ title: String) -> Bool {
         audio.stopPlaying()
@@ -185,10 +198,10 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         optionsChanged(directory)
     }
     func requestKey() {
-        guard !Credentials.baseURL.isEmpty else { notice("먼저 HTTPS 기본 URL을 입력하세요.", true); return }
+        guard !llm.baseURL.isEmpty else { notice("먼저 HTTPS 기본 URL을 입력하세요.", true); return }
         let alert = NSAlert()
         alert.messageText = "사내 API 키 저장"
-        alert.informativeText = "다음 주소에서만 사용할 키를 macOS 키체인에 저장합니다. 같은 주소에 등록된 키가 있으면 교체합니다.\n\n\(Credentials.baseURL)"
+        alert.informativeText = "다음 주소에서만 사용할 키를 macOS 키체인에 저장합니다. 같은 주소에 등록된 키가 있으면 교체합니다.\n\n\(llm.baseURL)"
         let box = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 345, height: 26))
         box.placeholderString = "API Key"
         alert.accessoryView = box
@@ -198,7 +211,7 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let value = box.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         box.stringValue = ""
-        guard !value.isEmpty, Credentials.store(value) else { notice("키를 저장하지 못했습니다. 키체인 접근 권한을 확인하세요.", true); return }
+        guard !value.isEmpty, llm.store(value) else { notice("키를 저장하지 못했습니다. 키체인 접근 권한을 확인하세요.", true); return }
         preferences()
         notice("키체인에 저장했습니다.")
     }
@@ -216,7 +229,8 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
             checkpoint = rows.isEmpty
         }
         if name == "review" || name == "ping" {
-            let destination = Credentials.baseURL
+            guard activeModels.contains(opts["model"] ?? "") else { notice("설정에서 사내 모델을 추가하세요.", true); return }
+            let destination = llm.baseURL
             guard !destination.isEmpty else { notice("설정에서 HTTPS 기본 URL을 입력하세요.", true); return }
             if name == "ping" && !confirm("연결을 테스트할까요?", "다음 주소에 API 키와 테스트 문장만 보냅니다.\n\n\(destination)", "연결 테스트") { return }
             if name == "review" {
@@ -225,11 +239,15 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
                 guard confirm("사내 모델에 대조를 요청할까요?", "직접 확정하지 않은 불일치 구간의 두 후보와 용어집을 \(destination)의 \(model)에 보냅니다. 녹음 파일은 보내지 않습니다. 사내 전송이 허용된 내용인지 확인하세요.", "텍스트 보내기") else { return }
                 request["rows"] = rows
             }
-            guard let key = Credentials.read(), !key.isEmpty else {
+            guard let key = llm.read(), !key.isEmpty else {
                 notice("설정에서 사내 API 키를 등록하세요.", true); return
             }
             request["key"] = key
         }
+        launchJob(name, request)
+    }
+    func launchJob(_ name: String, _ request: Object) {
+        guard worker == nil, !audio.recording else { return }
         audio.stopPlaying()
         let task = Worker(name)
         worker = task
@@ -268,6 +286,13 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
                 ready = msg["ready"] as? [String: Bool] ?? [:]
                 preferences()
                 if task.name == "prepare" { notice("두 모델이 준비되었습니다.") }
+            case "minutesDraft", "minutesRevise":
+                if let draft = msg["minutes"] as? String {
+                    send(["type": "draft", "id": current["id"] as? String ?? "", "minutes": draft])
+                }
+            case "jiraCheck", "jiraCreate", "n8nCheck", "n8nCreate", "n8nSetup":
+                jiraResult(task.name, msg)
+            case "modelsFetch": send(["type":"modelList","ids": msg["models"] as? [String] ?? []])
             case "ping": notice("선택한 사내 모델의 연결과 응답 형식을 확인했습니다.")
             case "import":
                 lastImport = nil
@@ -287,7 +312,7 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
                 } else if rows.contains(where: { $0["status"] as? String == "suggested" }) {
                     current["reviewModel"] = opts["model"]
                 } else { notice("새 추천이 없습니다. 확인이 필요한 구간은 직접 들어 보세요.") }
-                persist()
+                persist(markdown: true)
             default: break
             }
         default: break
@@ -295,7 +320,16 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
     }
     func ended(_ task: Worker) {
         worker = nil
-        if task.cancelled { notice("작업을 중단했습니다.") }
+        if task.name == "n8nSetup", let route = pendingRoute {
+            _ = jira.hook(route).remove()
+            pendingRoute = nil
+        }
+        if task.name == "transcribe", checkpoint, current["state"] as? String == "partial" {
+            persist(markdown: true)
+        }
+        if task.isRemoteWrite && !task.finished {
+            notice("응답을 받지 못했습니다. 다시 등록하기 전에 Jira 또는 n8n에서 결과를 확인하세요.", true)
+        } else if task.cancelled { notice("작업을 중단했습니다.") }
         else if !task.finished { notice("작업이 중단되었습니다. 여유 메모리와 설치 상태를 확인하세요.", true) }
         if task.name == "import", lastImport != nil {
             // An unsuccessful external import owns no original recording.
@@ -338,7 +372,7 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
             else if !audio.recording { run("status") }
             return
         }
-        if action == "cancel" { worker?.cancel(); return }
+        if action == "cancel" { if worker?.isRemoteWrite == false { worker?.cancel() }; return }
         if worker != nil { return }
         if action == "finish" { audio.stopRecording(); return }
         if action == "pause" { audio.togglePause(); return }
@@ -372,9 +406,18 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
                         return
                     }
                 }
-                opts[key] = s
+                if s != opts["baseURL"] {
+                    rememberProfile()
+                    opts[key] = s
+                    selectProfile()
+                }
+            } else if key == "model" {
+                guard activeModels.contains(value) else { preferences(); return }
+                opts[key] = value
+                rememberProfile()
             } else { opts[key] = String(value.prefix(2000)) }
             optionsChanged(key == "quality")
+        case "modelAdd", "modelRemove", "modelReset", "modelsFetch": modelAction(action, value)
         case "chooseModels": selectPath(true)
         case "defaultModels": opts["models"] = ""; optionsChanged(true)
         case "chooseCA": selectPath(false)
@@ -382,7 +425,7 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         case "key": requestKey()
         case "forget":
             if confirm("키체인에서 사내 API 키를 삭제할까요?", "환경 변수에는 영향을 주지 않습니다.", "삭제") {
-                if !Credentials.remove() { notice("키체인에서 키를 지우지 못했습니다.", true) }
+                if !llm.remove() { notice("키체인에서 키를 지우지 못했습니다.", true) }
                 preferences()
             }
         case "prepare", "transcribe", "status", "ping", "review": run(action)
@@ -392,7 +435,7 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         case "stop": audio.stopPlaying()
         case "rename":
             let title = String(value.trimmingCharacters(in: .whitespacesAndNewlines).prefix(150))
-            if !title.isEmpty, folder != nil { current["title"] = title; persist() }
+            if !title.isEmpty, folder != nil { current["title"] = title; persist(markdown: true) }
             state()
         case "edit":
             var items = rows
@@ -402,7 +445,11 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
             items[i].removeValue(forKey: "reviewModel")
             items[i]["reason"] = "원문을 보존하고 직접 확정한 문장입니다."
             current["rows"] = items
-            if persist() { send(["type": "saved", "row": items[i]]) }
+            if persist() { send(["type": "saved", "row": items[i]]); syncMarkdown() }
+        case "minutesDraft", "minutesRevise", "saveMinutes", "openMarkdown", "wikiCopy",
+             "jiraSettings", "jiraCA", "jiraClearCA", "jiraToken", "jiraForget", "jiraCheck",
+             "n8nSetup", "n8nForget", "publish", "openIssue":
+            documentsAction(action, m)
         case "export": exportFile(value)
         case "copy":
             if let data = try? DocumentExport.data(current, "txt"), let s = String(data: data, encoding: .utf8) {

@@ -38,18 +38,23 @@ enum Locations {
     }
 }
 
-enum Credentials {
-    static var baseURL = ""
-    private static var query: Object { [
+struct Credentials {
+    let baseURL: String
+    let service: String
+    init(_ address: String, service: String = "local.dueting.mac") {
+        self.baseURL = address
+        self.service = service
+    }
+    private var query: Object { [
         kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "local.dueting.mac",
+        kSecAttrService as String: service,
         kSecAttrAccount as String: baseURL
     ] }
-    static var environment: String {
-        guard !baseURL.isEmpty, baseURL == ProcessInfo.processInfo.environment["DUETING_BASE_URL"] else { return "" }
+    var environment: String {
+        guard service == "local.dueting.mac", !baseURL.isEmpty, baseURL == ProcessInfo.processInfo.environment["DUETING_BASE_URL"] else { return "" }
         return ProcessInfo.processInfo.environment["DUETING_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
-    static var source: String {
+    var source: String {
         guard !baseURL.isEmpty else { return "" }
         if !environment.isEmpty { return "환경 변수" }
         var q = query
@@ -57,7 +62,7 @@ enum Credentials {
         var result: CFTypeRef?
         return SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess ? "키체인" : ""
     }
-    static func read() -> String? {
+    func read() -> String? {
         if !environment.isEmpty { return environment }
         var q = query
         q[kSecReturnData as String] = true
@@ -65,7 +70,7 @@ enum Credentials {
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
-    static func store(_ value: String) -> Bool {
+    func store(_ value: String) -> Bool {
         let fields: Object = [kSecValueData as String: Data(value.utf8)]
         let status = SecItemUpdate(query as CFDictionary, fields as CFDictionary)
         if status == errSecItemNotFound {
@@ -75,7 +80,7 @@ enum Credentials {
         }
         return status == errSecSuccess
     }
-    static func remove() -> Bool {
+    func remove() -> Bool {
         let rc = SecItemDelete(query as CFDictionary)
         return rc == errSecSuccess || rc == errSecItemNotFound
     }
@@ -95,7 +100,7 @@ final class Worker: @unchecked Sendable {
         process.executableURL = Locations.python
         process.arguments = ["-B", "-s", "-u", Locations.resources.appendingPathComponent("engine/worker.py").path]
         var env = ProcessInfo.processInfo.environment
-        for key in Array(env.keys) where key.hasSuffix("_API_KEY") || ["DUETING_BASE_URL", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT"].contains(key) { env.removeValue(forKey: key) }
+        for key in Array(env.keys) where key.hasSuffix("_API_KEY") || key.hasSuffix("_TOKEN") || ["JIRA_PAT", "DUETING_BASE_URL", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT"].contains(key) { env.removeValue(forKey: key) }
         env["PYTHONUTF8"] = "1"
         env["HF_HUB_DISABLE_TELEMETRY"] = "1"
         env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
@@ -145,9 +150,9 @@ enum DocumentExport {
     }
     static func data(_ doc: Object, _ format: String) throws -> Data {
         if format == "json" { return try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]) }
+        if format == "md" { return LocalMarkdown.document(doc, kind: "final") ?? Data() }
         let rows = doc["rows"] as? [Object] ?? []
         var lines = [String]()
-        if format == "md" { lines.append("# " + (doc["title"] as? String ?? "회의 기록")) }
         for row in rows {
             let start = row["start"] as? Double ?? 0, end = row["end"] as? Double ?? 0
             let txt = (row["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,10 +160,6 @@ enum DocumentExport {
             if format == "srt" {
                 let range = clock(start, subtitle: true) + " --> " + clock(end, subtitle: true)
                 lines.append("\(lines.count + 1)\n\(range)\n" + body.components(separatedBy: .newlines).joined(separator: " "))
-            } else if format == "md" {
-                let status = row["status"] as? String ?? ""
-                let flag = ["manual", "match"].contains(status) ? "" : " · 재확인"
-                lines.append("**" + clock(start, subtitle: false) + flag + "**  \n" + body)
             } else {
                 lines.append(body)
             }

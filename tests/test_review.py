@@ -124,6 +124,79 @@ class ReviewTests(unittest.TestCase):
                 rv.ping(dict(OPTS, model=profile), KEY)
         self.https.assert_not_called()
 
+    def test_custom_models_are_explicit_and_isolated(self):
+        chosen = "team/Model-v4.2:fp8+it@r_7"
+        opts = dict(OPTS, model=chosen, modelIDs="Other\n" + chosen)
+        rv.ping(opts, KEY)
+        self.assertEqual(self.request()[0], chosen)
+        self.assertNotIn(b'Other', self.conn.request.call_args.args[2])
+        self.assertEqual(self.run_review([row()], opts)[0]["status"], "suggested")
+        self.assertEqual(self.request()[0], chosen)
+        self.assertRaises(rv.ReviewError, rv.ping, dict(OPTS, model=chosen), KEY)
+        self.assertRaises(rv.ReviewError, rv.ping, dict(opts, model=rv.DEFAULT_MODEL), KEY)
+        self.assertRaises(rv.ReviewError, rv.ping, dict(opts, modelIDs="Other"), KEY)
+        self.assertEqual(self.conn.request.call_count, 2)
+
+    def test_empty_malformed_or_missing_model_selection_cannot_fall_back(self):
+        for ids in (None, "", [], "M\n", "M\n\nS", "M\nbad id", "M\r\nS",
+                    "M\n.ex", "M\n" + "a" * 201, "M\n" * 500 + "N"):
+            with self.subTest(ids=ids), self.assertRaises(rv.ReviewError):
+                rv.ping(dict(OPTS, modelIDs=ids, model="M"), KEY)
+        for model in (None, "", "m", KEY):
+            with self.subTest(model=model), self.assertRaises(rv.ReviewError):
+                rv.ping(dict(OPTS, modelIDs="M\n" + KEY, model=model), KEY)
+        with self.assertRaises(rv.ReviewError):
+            rv.ping(dict(OPTS, modelIDs=rv.DEFAULT_MODEL), KEY)
+        self.https.assert_not_called()
+
+    def test_discovery_authenticates_without_a_selected_model_or_meeting_text(self):
+        opts = dict(OPTS, baseURL="https://ai.example.com:8443/private/api/",
+                    modelIDs="", model="", rows=[row()])
+        original = copy.deepcopy(opts)
+        self.server.read.return_value = json.dumps({"data": [
+            {"id": "Custom/Model", "owned_by": KEY}, {"id": "Custom/Model"},
+            None, {"id": 7}, {}, {"id": ""}, {"id": "X" * 201}, {"id": "-bad"},
+            {"id": KEY}, {"id": "model-" + KEY}, {"id": "api_key:private"},
+            {"id": "M\nspoof"}, {"id": "<html>"}, {"id": "X" * 200}, {"id": "A"},
+        ]}).encode()
+        self.assertEqual(rv.list_models(opts, KEY), ["Custom/Model", "X" * 200, "A"])
+        self.assertEqual(opts, original)
+        self.conn.request.assert_called_once_with("GET", "/private/api/models", None,
+                                                  {"Authorization": "Bearer " + KEY,
+                                                   "Accept": "application/json"})
+        self.assertEqual(self.https.call_args.args, ("ai.example.com",))
+        self.assertEqual(self.https.call_args.kwargs["port"], 8443)
+        self.assertTrue(self.https.call_args.kwargs["context"].check_hostname)
+        self.conn.close.assert_called_once()
+
+    def test_discovery_retains_settings_on_failure_and_limits_results(self):
+        opts = dict(OPTS, model="M", modelIDs="M\nN")
+        for body in (b"", b"invalid", b"\xff", b"{}", b'{"data":[]}', b'{"data":1}',
+                     b'{"data":[{"id":"<x>"}]}', b'{"data":[{"id":"M","id":"N"}]}',
+                     b"X" * (rv._MAX_RESPONSE + 1)):
+            self.server.read.return_value = body
+            with self.assertRaises(rv.ReviewError) as exc:
+                rv.list_models(opts, KEY)
+            self.assertNotIn(KEY, str(exc.exception))
+        self.assertEqual(opts, dict(OPTS, model="M", modelIDs="M\nN"))
+        self.server.read.return_value = json.dumps({"data": [{"id": str(i)} for i in range(501)]}).encode()
+        self.assertEqual(rv.list_models(opts, KEY), [str(i) for i in range(500)])
+
+    def test_discovery_rejects_unsafe_targets_and_never_follows_redirects(self):
+        for opts, key in ((OPTS, "a\nb"), (dict(OPTS, caFile="/not/a/ca.pem"), KEY),
+                          (dict(OPTS, baseURL="http://ai.example.com"), KEY)):
+            with self.assertRaises(rv.ReviewError):
+                rv.list_models(opts, key)
+        self.https.assert_not_called()
+        self.server.read.return_value = KEY.encode()
+        for status in (301, 307, 401, 403, 404, 405, 429, 500, 501):
+            self.server.status = status
+            with self.assertRaises(rv.ReviewError) as exc:
+                rv.list_models(OPTS, KEY)
+            self.assertNotIn(KEY, str(exc.exception))
+        self.server.read.assert_not_called()
+        self.assertEqual(self.conn.request.call_count, 9)
+
     def test_https_endpoint_paths_and_ports(self):
         for url, host, port, prefix in [
             ("https://AI.example.com:8443/api/v1_0/", "ai.example.com", 8443, "/api/v1_0"),

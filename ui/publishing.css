@@ -1,0 +1,41 @@
+#jiraPanel input:not([type=checkbox]),#issueSummary{width:100%;display:block;font-size:13px;margin-top:5px;padding:8px 10px}
+#jiraFields label{display:block;margin-top:12px;font-size:13px}
+#jiraFields .inputPair{display:grid;gap:12px;grid-template-columns:1fr 1fr}
+#jiraFields .toggleLine{display:flex;align-items:center;gap:6px;font-weight:500}
+#quickPost{accent-color:var(--teal);width:16px;height:16px}
+#relayFields,#jiraApplyRow{padding:12px 14px;background:var(--base);border-radius:10px;margin-top:12px}
+#relayFields label:first-child{margin-top:0}
+#jiraAuth{border-top:1px solid var(--line);margin-top:18px}
+#minutesDialog,#wikiDialog{width:min(790px,93vw);max-height:94vh}
+#minutesDialog .modalBody,#wikiDialog .modalBody{padding-top:15px;padding-bottom:13px}
+#minutesDialog .footer,#wikiDialog .footer{flex-wrap:wrap}
+#minutesDialog .footer button,#wikiDialog .footer button{font-size:13px;min-width:0}
+#usedModel{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.instructionRow{margin-top:9px}
+#instruction{flex:1;font-size:13px;padding:7px 10px}
+#sourceHint,#issueDestination{font-size:13px;color:var(--dark);padding:10px 14px;border-radius:9px;background:#eef8f5;white-space:pre-line;overflow-wrap:anywhere}
+.editorGrid{margin-top:13px;display:flex;gap:12px}
+.editorGrid>div{flex:1;min-width:0}
+.editorGrid label,#wikiDialog label{font-size:13px}
+.editorGrid textarea,#issueBody{padding:12px 15px;font:13px/1.7 ui-monospace,"SF Mono",monospace;min-height:145px;height:clamp(175px,calc(83vh - 265px),420px);resize:vertical;tab-size:2}
+.editorGrid textarea[readonly]{background:#f6f8f8}
+#saveState{color:var(--dark)}
+#docDestination{text-align:right;overflow-wrap:anywhere;max-width:55%}
+#issueDestination{margin-bottom:13px}
+#issueSummary{margin-bottom:12px}
+#issueHelp{color:#88531d}
+#lastIssue{background:var(--light);color:var(--dark);border-color:transparent}
+#model{overflow:hidden;max-width:72%}
+#toast{pointer-events:none}
+@media(max-width:1050px){#privacy{display:none}#docTools{gap:3px}#docTools .small{padding:5px 8px}}
+#wikiPaper{height:clamp(175px,calc(83vh - 265px),420px);overflow:auto;overflow-wrap:anywhere;margin:8px 0;padding:15px 19px;border:1px solid var(--line);border-radius:10px;line-height:1.65}
+#wikiPaper h1{font-size:20px;margin:0 0 16px}
+#wikiPaper h2,#wikiPaper h3{font-size:15px;margin:16px 0 7px;color:var(--dark)}
+#wikiPaper p,#wikiPaper ul{margin:3px 0 10px;color:var(--ink)}
+#wikiPaper ul{padding-left:20px}
+#wikiPaper table{border-collapse:collapse;width:100%;font-size:13px}
+#wikiPaper th,#wikiPaper td{border:1px solid var(--line);text-align:left;padding:6px 10px}
+#wikiPaper th{background:var(--base);font-weight:600}
+#wikiPaper b{font-size:12px;color:var(--teal)}
+#issueSummary{margin-bottom:9px}
+@media(min-height:870px){#wikiPaper,#issueBody{height:clamp(420px,calc(94vh - 400px),595px)}}

@@ -36,12 +36,12 @@ const meter=Array(112).fill(.01);
 function toast(t){
   const el=$('toast');
   clearTimeout(toastTimer);el.textContent=t;el.hidden=false;
-  const top=document.querySelector('dialog:not(#busyDialog)[open]');
+  const top=document.querySelector('#wikiDialog[open],#prefs[open]') || document.querySelector('#minutesDialog[open]');
   (top||document.body).append(el);
   toastTimer=setTimeout(()=>{el.hidden=true;document.body.append(el)},3400);
 }
 function warning(t){
-  if($('prefs').open){toast(t)}
+  if(document.querySelector('dialog[open]')){toast(t)}
   const line=document.createElement('div');line.className='warning';
   line.innerHTML=`<span>${esc(t)}</span><button class="icon" aria-label="알림 닫기">${icon('x')}</button>`;
   line.lastChild.onclick=()=>line.remove();$('notices').prepend(line);
@@ -89,6 +89,8 @@ function renderPrefs(){
  $('keyState').textContent=hasKey?hasKey+' 사용 중':'등록된 키 없음';
  $('keyBtn').textContent=hasKey?'키 교체':'키 등록';
  $('keyBtn').hidden=hasKey==='환경 변수';$('forgetBtn').hidden=hasKey!=='키체인';$('pingBtn').disabled=!hasKey;
+ ModelList.render(opts,hasKey);
+ $('pingBtn').disabled=!hasKey||!opts.model;
  if(doc.rows?.length)renderTools();
 }
 function paint(el,values,pct=1,color='#11867a'){
@@ -138,7 +140,7 @@ function renderTools(){
  const check=rows.filter(r=>r.status==='suggested').length;
  const tabs=[['all','전체',rows.length],['pending','재확인',left],['suggested','AI 추천',check]];
  $('tools').innerHTML=(!doc.demo?`<div class="toolRow">
- <button class="small primary" data-go="${hasKey?'review':'settings'}">${icon('spark')}${hasKey?'사내 AI로 대조':'사내 AI 설정'}</button>
+ <button class="small primary" data-go="${hasKey&&opts.model?'review':'settings'}">${icon('spark')}${hasKey&&opts.model?'사내 AI로 대조':'사내 AI 설정'}</button>
  <span class="dim">${esc(opts.model)}</span>
  <button class="icon" data-go="settings" title="설정">${icon('settings')}</button><span class="spacer"></span>
  <button class="small" data-go="transcribe">다시 전사</button></div>`:'')+
@@ -212,22 +214,28 @@ function demo(){
 function settings(){if(!rec&&!job&&!$('prefs').open)$('prefs').showModal()}
 function busy(next){
  job=next;
+ const write=['jiraCreate','n8nCreate','n8nSetup'].includes(job);
+ document.querySelector('#busyDialog [data-go=cancel]').hidden=write;
  if(!job||job==='status'){
    if($('busyDialog').open)$('busyDialog').close();
  }else{
-   $('stage').textContent=({prepare:'모델 준비 중',import:'녹음 파일 가져오는 중',ping:'연결 확인 중',transcribe:'전사 준비 중',review:'사내 AI 대조 중'})[job]||'준비 중';
-   $('progress').removeAttribute('value');$('detail').textContent='';
+   $('stage').textContent=({prepare:'모델 준비 중',import:'녹음 파일 가져오는 중',ping:'연결 확인 중',transcribe:'전사 준비 중',review:'사내 AI 대조 중',minutesDraft:'회의록 초안 작성 중',minutesRevise:'회의록 수정 중',modelsFetch:'서버 모델 목록 조회 중',
+    jiraCheck:'Jira 연결 확인 중',n8nCheck:'n8n 경유 연결 확인 중',n8nSetup:'워크플로우 생성 중',jiraCreate:'Jira 등록 중',n8nCreate:'n8n으로 Jira 등록 중'})[job]||'준비 중';
+   $('progress').removeAttribute('value');$('detail').textContent=write?'중복 등록 방지를 위해 응답을 기다리고 있습니다.':'';
    if(!$('busyDialog').open)$('busyDialog').showModal();
  }
  document.querySelectorAll('[data-opt], #language, #model, #glossary, #baseURL').forEach(b=>b.disabled=!!next);
+ ModelList.render(opts,hasKey);
  document.body.classList.toggle('loading',job==='status');
 }
 window.receive=function receive(e){
  switch(e.type){
-   case 'prefs':opts=e.opts;ready=e.ready;hasKey=e.keySource;renderPrefs();break;
+   case 'prefs':opts=e.opts;ready=e.ready;hasKey=e.keySource;renderPrefs();Publishing.prefs(e.jira);break;
+   case 'modelList':ModelList.fetched(e.ids);break;
+   case 'draft':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
    case 'state':{
      const same=doc.id===e.session.id;historyList=e.history;doc=e.session;rec=false;
-     renderDoc(!same);break;
+     renderDoc(!same);Publishing.event(e);break;
    }
    case 'busy':busy(e.job);break;
    case 'progress':$('stage').textContent=e.stage;
@@ -258,7 +266,8 @@ document.addEventListener('click',e=>{
  const action=b.dataset.go;
  if(action==='close'){b.closest('dialog').close();return}
  if(job&&action!=='cancel'){return}
- if(editing!==null && (b.dataset.filter||['new','demo','load','transcribe','review','export','copy','rename','trash'].includes(action))){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
+ if(editing!==null && (b.dataset.filter||['new','demo','load','transcribe','review','export','copy','rename','trash','minutes','issue','openMarkdown'].includes(action))){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
+ if(action && Publishing.onClick(action))return;
  if(b.dataset.filter){filter=b.dataset.filter;editing=null;renderTools();renderRows();return}
  if(b.dataset.export){$('exportDialog').close();post('export',{value:b.dataset.export});return}
  const el=b.closest('article'),row=el?doc.rows.find(r=>r.id===Number(el.dataset.id)):null;

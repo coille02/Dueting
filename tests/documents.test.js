@@ -1,0 +1,110 @@
+// Run from the project root with node --test tests/documents.test.js.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const {render, minutesTemplate, template} = require('../ui/documents.js');
+
+const session = {
+  title: '운영 회의',
+  minutes: '## 논의 내용\n- 다음 주 일정\n\n### 후속 작업\n내용 검토',
+  rows: [
+    {start: 1.25, a: '원문 하나', b: '원문 둘', text: '수정 문장', status: 'manual'},
+    {start: 3599.9999, a: '', b: '일정', text: '예정', status: 'suggested'},
+    {start: 3665, a: '끝', b: '끝', text: '끝', status: 'match'}
+  ]
+};
+
+test('the browser and CommonJS entry points work without a DOM', () => {
+  const window = {};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../ui/documents.js'), 'utf8'), {window});
+  assert.equal(window.DuetingDocs.minutesTemplate, minutesTemplate);
+  assert.equal(window.DuetingDocs.template(session), minutesTemplate);
+  assert.equal(window.DuetingDocs.render(session, 'a', 'md'), render(session, 'a', 'md'));
+});
+
+test('final Markdown follows native timestamps, review flags and chosen sentences', () => {
+  assert.equal(render(session, 'final', 'md'),
+    '# 운영 회의\n\n**00:00:01**  \n수정 문장\n\n**01:00:00 · 재확인**  \n예정\n\n**01:01:05**  \n끝\n');
+  assert.equal(render(session, 'final', 'jira'),
+    'h1. 운영 회의\n\n*00:00:01*\n수정 문장\n\n*01:00:00 · 재확인*\n예정\n\n*01:01:05*\n끝\n');
+});
+
+test('raw exports isolate the selected recognizer and never fill in missing words', () => {
+  for (const format of ['md', 'jira']) {
+    const a = render(session, 'a', format);
+    const b = render(session, 'b', format);
+    assert.match(a, /전사 원문 A[\s\S]+원문 하나[\s\S]+01:00:00[\s\S]+인식 결과 없음/);
+    assert.match(b, /전사 원문 B[\s\S]+원문 둘[\s\S]+01:00:00[\s\S]+일정/);
+    assert.doesNotMatch(a, /원문 둘|일정|수정 문장|예정|후속 작업|재확인/);
+    assert.doesNotMatch(b, /원문 하나|수정 문장|예정|후속 작업|재확인/);
+  }
+});
+
+test('local Markdown keeps the user’s own formatting, whitespace and tabs', () => {
+  assert.equal(render(session, 'minutes', 'md'), '# 회의록 · 운영 회의\n\n' + session.minutes + '\n');
+  const minutes = '  **직접 작성**  \n\n- [문서](회의.md)\n\t- 상세\n\n';
+  assert.equal(render({...session, minutes}, 'minutes', 'md'), '# 회의록 · 운영 회의\n\n' + minutes);
+});
+
+test('the editable template contains blank inputs, not inferred meeting details', () => {
+  assert.equal(template({...session, created: 1700000000}),
+    '## 회의 개요\n- 일시: \n- 참석자: \n\n## 안건\n\n## 논의 내용\n\n## 결정 사항\n\n## 후속 작업\n');
+});
+
+test('Jira minutes always have structured sections, with missing facts left unspecified', () => {
+  assert.equal(render(session, 'minutes', 'jira'),
+    'h1. 회의록 · 운영 회의\n\nh2. 회의 개요\n||항목||내용||\n|일시|미기재|\n|참석자|미기재|\n\n' +
+    'h2. 안건\n미기재\n\nh2. 논의 내용\n* 다음 주 일정\n\nh2. 결정 사항\n미기재\n\n' +
+    'h2. 후속 작업\n||작업||담당자||기한||\n|내용 검토|미기재|미기재|\n');
+  const wiki = render({minutes:'첫째 항목\r\n두 번째 항목\n# 결과\r\n- SYS-123 확인?\n* 임의 목록\nh2. 직접 입력'}, 'minutes', 'jira');
+  assert.ok(wiki.includes('h2. 논의 내용\n첫째 항목\n두 번째 항목\n'));
+  assert.ok(wiki.includes('||작업||담당자||기한||\n|미기재|미기재|미기재|\n'));
+  assert.ok(wiki.endsWith('h2. 결과\n* SYS-123 확인?\n\\* 임의 목록\nh2\\. 직접 입력\n'));
+});
+
+test('overview and action tables retain entered facts and escape wiki syntax in each cell', () => {
+  const minutes = '## 회의 개요\n- 일시: 6월 1일 오후 4시\n- 참석자: [~Kim] | Lee\n- 장소: 별관\n\n' +
+    '## 안건\n- 정기 점검\n\n## 논의 내용\n점검 일정\n\n## 결정 사항\n- 보류\n\n' +
+    '## 후속 작업\n- {code} \\| !a! | [~Lee] | 내일\n- 재검토 | | 다음 주\n- 1 | 2 | 3 | 4';
+  const wiki = render({...session, minutes}, 'minutes', 'jira');
+  assert.ok(wiki.includes('|일시|6월 1일 오후 4시|\n|참석자|\\[\\~Kim\\] \\| Lee|\n\n* 장소: 별관\n'));
+  assert.ok(wiki.includes('h2. 안건\n* 정기 점검\n\nh2. 논의 내용\n점검 일정\n\nh2. 결정 사항\n* 보류\n'));
+  assert.ok(wiki.endsWith('|\\{code\\} \\| \\!a\\!|\\[\\~Lee\\]|내일|\n|재검토|미기재|다음 주|\n|1 \\| 2 \\| 3 \\| 4|미기재|미기재|\n'));
+  assert.doesNotMatch(wiki, /원문 하나|원문 둘|수정 문장/);
+});
+
+test('wiki syntax in titles, body lines, headings and list items stays literal', () => {
+  const badText = '{noformat} [~somebody] [^a.txt] !img.png! |셀| {panel}';
+  const escaped = '\\{noformat\\} \\[\\~somebody\\] \\[\\^a.txt\\] \\!img.png\\! \\|셀\\| \\{panel\\}';
+  const malicious = {
+    title: '제목\r\n' + badText, rows: [{text: badText, status: 'check'}],
+    minutes: '## ' + badText + '\n- ' + badText + '\nh1. 제목\n   bq. 인용\n----\n#목록'
+  };
+  const notes = render(malicious, 'minutes', 'jira');
+  assert.ok(notes.startsWith('h1. 회의록 · 제목 ' + escaped + '\n'));
+  assert.ok(notes.includes('h2. ' + escaped + '\n* ' + escaped));
+  assert.ok(notes.endsWith('h1\\. 제목\n   bq\\. 인용\n\\-\\-\\-\\-\n\\#목록\n'));
+  assert.ok(render(malicious, 'final', 'jira').endsWith('*00:00:00 · 재확인*\n' + escaped + '\n'));
+});
+
+test('control characters, line breaks and literal slashes cannot reopen markup', () => {
+  const doc = {title: '\u0000제목\u2028다음', minutes: '본문\r\n\t\\{code}\u202e\u2029[~a]\u007f'};
+  const wiki = render(doc, 'minutes', 'jira');
+  assert.ok(wiki.startsWith('h1. 회의록 · 제목 다음\n'));
+  assert.ok(wiki.includes('h2. 논의 내용\n본문\n \\\\\\{code\\}\n\\[\\~a\\]\n'));
+  const text = '<img src="x">\n![원격](url)\n# 제목';
+  assert.ok(render({rows: [{text}]}, 'final', 'md').endsWith('\\<img src="x">\n!\\[원격](url)\n\\# 제목\n'));
+});
+
+test('empty documents do not produce a publishable title or template', () => {
+  for (const format of ['md', 'jira']) {
+    for (const minutes of [undefined, '', ' \t', minutesTemplate, '\n' + minutesTemplate]) {
+      assert.equal(render({...session, minutes}, 'minutes', format), '');
+    }
+    assert.equal(render({rows: []}, 'final', format), '');
+    assert.equal(render({}, 'a', format), '');
+  }
+  assert.throws(() => render(session, '__proto__', 'jira'), TypeError);
+  assert.throws(() => render(session, 'a', 'html'), TypeError);
+});

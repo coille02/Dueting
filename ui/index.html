@@ -6,6 +6,10 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>Dueting</title>
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="publishing.css">
+<script defer src="documents.js"></script>
+<script defer src="model-list.js"></script>
+<script defer src="publishing.js"></script>
 <script defer src="app.js"></script>
 </head>
 <body>
@@ -24,6 +28,9 @@
   <header><span id="crumb">새 기록</span><div class="spacer"></div>
     <div class="inline dim" id="privacy"><span data-icon="lock"></span>이 Mac에 저장</div>
     <div id="docTools" hidden>
+      <button class="small" data-go="openMarkdown" title="이 기록의 Markdown 폴더 열기"><span data-icon="folder"></span>Markdown</button>
+      <button class="small primary" data-go="minutes"><span data-icon="book"></span>회의록</button>
+      <button id="issueBtn" class="small" data-go="issue" hidden>Jira</button>
       <button title="전사문 복사" data-go="copy" class="icon"><span data-icon="copy"></span></button>
       <button data-go="export" class="small"><span data-icon="export"></span>내보내기</button>
       <button data-go="trash" title="휴지통으로 이동" class="icon danger"><span data-icon="trash"></span></button>
@@ -89,19 +96,53 @@
   </div>
   <hr>
   <h3><span data-icon="spark"></span>사내 LLM 대조</h3>
-  <p>전사 후 요청할 때만 검토 대상인 두 원문과 용어집을 사내 API로 보냅니다. 녹음 파일은 보내지 않습니다.</p>
+  <p>대조 시에는 검토할 원문과 용어집을, 회의록 작성 시에는 선택 전사문을, 회의록 수정 시에는 작성 중인 문서를 확인 후 보냅니다. 녹음은 보내지 않습니다.</p>
   <div class="group"><label for="baseURL">사내 API 기본 URL</label>
   <input class="endpoint" id="baseURL" type="url" autocomplete="off" placeholder="https://ai.example.com/v1" maxlength="2048" spellcheck="false">
   <small>주소에는 키를 넣지 마세요. 앱에서 /chat/completions를 붙입니다. 주소를 바꾸면 해당 주소의 키를 따로 등록합니다.</small></div>
-  <div class="settingRow"><label for="model">대조 모델</label><select id="model"><option>DeepSeek-V4.1-Flash-NVFP4</option><option>GLM-5.3-NVFP4</option><option>GLM-5.3-Flash-NVFP4</option></select></div>
+  <div class="settingRow"><label for="model">대조 · 회의록 모델</label><select id="model"><option>DeepSeek-V4.1-Flash-NVFP4</option><option>GLM-5.3-NVFP4</option><option>GLM-5.3-Flash-NVFP4</option></select></div>
+  <div id="modelManager"></div>
   <div class="settingRow"><div><b>API 키</b><small id="keyState"></small></div>
     <button class="small" data-go="key" id="keyBtn">키 등록</button><button class="small" data-go="forget" id="forgetBtn">삭제</button><button class="small" data-go="ping" id="pingBtn">연결 테스트</button>
   </div>
   <div class="settingRow"><div class="path"><b>추가 CA 인증서</b><small id="caFile"></small></div>
    <button class="small" data-go="chooseCA">PEM 선택</button><button class="small" data-go="clearCA">해제</button></div>
   <small>연결 테스트는 회의 내용 없이 테스트 문장만 전송합니다. 변경한 설정은 이 Mac에 저장됩니다.</small>
+  <hr>
+  <section id="jiraPanel">
+    <div class="settingRow">
+      <h3><span data-icon="export"></span>Jira 연동</h3>
+      <select id="jiraMode" aria-label="등록 경로"><option value="off">끔 · 로컬 저장</option><option value="direct">Jira 직접 연결</option><option value="n8n">n8n 워크플로우</option></select>
+    </div>
+    <small>전사문은 이 Mac에 Markdown으로 저장됩니다. 연동을 켜도 등록 버튼을 누르기 전까지는 게시하지 않습니다.</small>
+    <div id="jiraFields" hidden>
+      <label>Jira 기본 주소<input id="jiraURL" type="url" placeholder="https://jira.example.com" autocomplete="off" spellcheck="false" maxlength="2048"></label>
+      <div class="inputPair">
+        <label>프로젝트 키<input id="projectKey" placeholder="예) OPS" maxlength="255" spellcheck="false"></label>
+        <label>이슈 유형 이름 또는 ID<input id="issueType" placeholder="예) Task 또는 10001" maxlength="255"></label>
+      </div>
+      <div id="relayFields" hidden>
+        <label>n8n 기본 주소<input id="n8nURL" type="url" placeholder="https://flow.example.com" autocomplete="off" spellcheck="false" maxlength="2048"></label>
+        <label>기존 Jira 인증 정보 ID <span class="dim">선택</span><input id="jiraCredentialId" placeholder="n8n HTTP Header Auth의 ID" maxlength="64" spellcheck="false"></label>
+        <small>비워 두면 워크플로우 생성 시 Jira 토큰을 n8n 인증 정보로 등록합니다. n8n API 키는 그때 한 번만 입력합니다.</small>
+      </div>
+      <label class="toggleLine"><input id="quickPost" type="checkbox">미리보기 없이 바로 등록하는 버튼 표시</label>
+    </div>
+    <div class="settingRow" id="jiraApplyRow" hidden><small>변경한 연결 설정을 먼저 저장하세요.</small><button class="small primary" data-go="jiraSettings">연동 설정 저장</button></div>
+    <div id="jiraAuth" hidden>
+      <div class="settingRow" id="patRow"><div><b>Jira 개인 액세스 토큰</b><small id="patState"></small></div>
+        <button id="patButton" class="small" data-go="jiraToken">토큰 등록</button><button class="small" data-go="jiraForget">삭제</button></div>
+      <div class="settingRow"><div class="path"><b>연동용 CA 인증서</b><small id="jiraCAFile"></small></div>
+        <button class="small" data-go="jiraCA">PEM 선택</button><button class="small" data-go="jiraClearCA">해제</button></div>
+      <div class="settingRow" id="relaySetup" hidden><div><b>전용 워크플로우</b><small id="relayState"></small></div>
+        <button class="small" data-go="n8nSetup">워크플로우 생성</button>
+        <button class="small" data-go="n8nForget">연결 해제</button></div>
+      <div class="settingRow"><small>프로젝트와 유형만 조회합니다. 생성 권한과 필수 필드는 별도입니다.</small>
+        <button class="small primary" data-go="jiraCheck">연결 확인</button></div>
+    </div>
+  </section>
  </div>
- <div class="footer"><span>Dueting 1.0</span><button class="primary" data-go="close">완료</button></div>
+ <div class="footer"><span>Dueting 1.1</span><button class="primary" data-go="prefsDone">완료</button></div>
 </dialog>
 <dialog id="exportDialog">
  <div class="modalTitle"><h2>전사문 내보내기</h2><button data-go="close" class="icon" title="닫기"><span data-icon="x"></span></button></div>
@@ -111,6 +152,71 @@
   <button class="format" data-export="md"><b>Markdown</b>시간과 재확인 표시 포함</button>
   <button class="format" data-export="srt"><b>SRT</b>음성 구간별 자막</button>
   <button class="format" data-export="json"><b>JSON</b>두 원문과 수정 결과, 구간 정보 포함</button>
+ </div>
+</dialog>
+<dialog id="minutesDialog" aria-labelledby="documentHeading">
+ <div class="modalTitle">
+   <h2 id="documentHeading">회의록</h2>
+   <select id="sourceKind" aria-label="문서 선택">
+    <option value="minutes">회의록</option><option value="final">선택 전사문</option>
+    <option value="a">A 전사 원문</option><option value="b">B 전사 원문</option>
+   </select>
+   <span class="spacer"></span>
+   <button class="small" id="lastIssue" data-go="openIssue" hidden></button>
+   <button data-go="leaveMinutes" class="icon" title="닫기"><span data-icon="x"></span></button>
+ </div>
+ <div class="modalBody">
+  <div id="draftControls">
+    <div class="inline">
+     <button class="small" data-go="minutesDraft"><span data-icon="spark"></span>전사문으로 초안 작성</button>
+     <span id="usedModel" class="dim"></span><span class="spacer"></span>
+     <button class="small" data-go="previousDraft" hidden>이전 내용 복원</button>
+    </div>
+    <div class="inline instructionRow">
+     <input id="instruction" maxlength="2000" placeholder="예) 결정 사항과 담당자별 후속 작업을 짧게 정리해 줘" aria-label="사내 AI 요청 사항">
+     <button class="small" data-go="minutesRevise">사내 AI로 수정</button>
+    </div>
+    <small id="draftHint">후속 작업은 한 줄에 ‘- 작업 | 담당자 | 기한’으로 적으면 Jira 표로 변환됩니다.</small>
+  </div>
+  <div id="sourceHint" hidden></div>
+  <div class="editorGrid">
+   <div id="priorColumn" hidden><label for="previousText">AI 적용 전</label><textarea readonly id="previousText"></textarea></div>
+   <div><label for="documentText" id="editorTitle">로컬 Markdown</label>
+    <textarea id="documentText" spellcheck="false" maxlength="200000"></textarea></div>
+  </div>
+  <div class="inline"><small id="saveState" role="status"></small><span class="spacer"></span><small id="docDestination"></small></div>
+ </div>
+ <div class="footer" id="docFooter">
+   <button data-go="saveMinutes">Markdown 저장</button>
+   <span class="spacer"></span><button data-go="leaveMinutes">닫기</button>
+   <button data-go="previewWiki" class="primary">Jira 미리보기</button>
+   <button data-go="quickPublish" hidden>바로 등록</button>
+ </div>
+ <div class="footer" id="discardNotes" hidden>
+   <span>저장하지 않은 수정 내용을 버릴까요?</span><span class="spacer"></span>
+   <button data-go="keepEditing">계속 편집</button><button class="danger" data-go="discardMinutes">저장 안 함</button>
+ </div>
+</dialog>
+<dialog id="wikiDialog" aria-labelledby="jiraHeading">
+ <div class="modalTitle"><h2 id="jiraHeading">Jira 미리보기</h2><button class="icon" data-go="backEditor" title="편집기로 돌아가기"><span data-icon="x"></span></button></div>
+ <div class="modalBody">
+  <div id="issueDestination"></div>
+  <label for="issueSummary">이슈 제목</label><input id="issueSummary" maxlength="255">
+  <div class="inline">
+   <button class="pill on" id="wikiEdit" aria-pressed="true">마크업 수정</button>
+   <button class="pill" id="wikiRead" aria-pressed="false">서식 보기</button>
+   <span class="spacer"></span><small id="wikiCount"></small>
+  </div>
+  <textarea id="issueBody" aria-label="Jira 마크업" spellcheck="false"></textarea>
+  <article id="wikiPaper" aria-label="Jira 서식 예시" tabindex="0" hidden></article>
+  <small>게시용 수정은 로컬 회의록에 반영되지 않습니다. 서식은 Jira 설정에 따라 달라질 수 있습니다.</small>
+  <small id="issueHelp"></small>
+ </div>
+ <div class="footer">
+   <button data-go="backEditor">편집기로</button>
+   <span class="spacer"></span>
+   <button data-go="wikiCopy">마크업 복사</button>
+   <button data-go="publish" class="primary">이슈 등록</button>
  </div>
 </dialog>
 <dialog id="busyDialog">
