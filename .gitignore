@@ -43,3 +43,11 @@ node_modules/
 results/
 local/
 cer
+native/gen/
+native/icons/
+native/.cached-asr/
+native/ai/Cargo.lock
+native/audio/Cargo.lock
+native/speech/Cargo.lock
+native/publish/Cargo.lock
+out/

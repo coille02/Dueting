@@ -1,0 +1,24 @@
+[package]
+name = "dueting-asr"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+hound = "3.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+cohere-transcribe = { git = "https://github.com/tyrchen/cohere-transcribe-rs", rev = "4f4a7fc845ad36a4a1f572b8f70180268fba8d51" }
+objc2 = "0.6.5"
+qwen3-asr = "=0.2.2"
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+debug = false
