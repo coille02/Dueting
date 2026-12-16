@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Dueting</title>
+<link rel="stylesheet" href="app.css">
+<script defer src="app.js"></script>
+</head>
+<body>
+<aside>
+  <div class="brand"><span class="mark"><i></i><i></i><i></i><i></i><i></i></span>Dueting</div>
+  <button class="create" data-go="new"><span data-icon="plus"></span>새 기록</button>
+  <div class="section-label">최근 기록</div>
+  <div id="history"></div>
+  <div class="links">
+    <button data-go="demo"><span data-icon="book"></span>대조 예시 보기</button>
+    <button data-go="reveal"><span data-icon="folder"></span>저장 폴더 열기</button>
+    <button data-go="settings"><span data-icon="settings"></span>설정<span class="keyhint">⌘ ,</span></button>
+  </div>
+</aside>
+<main>
+  <header><span id="crumb">새 기록</span><div class="spacer"></div>
+    <div class="inline dim" id="privacy"><span data-icon="lock"></span>이 Mac에 저장</div>
+    <div id="docTools" hidden>
+      <button title="전사문 복사" data-go="copy" class="icon"><span data-icon="copy"></span></button>
+      <button data-go="export" class="small"><span data-icon="export"></span>내보내기</button>
+      <button data-go="trash" title="휴지통으로 이동" class="icon danger"><span data-icon="trash"></span></button>
+    </div>
+  </header>
+  <div id="notices" role="status" aria-live="polite"></div>
+  <div id="workspace">
+    <section id="home">
+      <div class="welcome">
+        <div id="illustration" aria-hidden="true"></div>
+        <h1>회의 내용을 기록하세요</h1>
+        <p>같은 음성을 두 모델로 전사하고, 두 결과가 다른 구간을 모아 볼 수 있습니다.</p>
+        <div class="actions">
+          <button data-go="record" class="primary big"><span class="dot"></span>녹음 시작</button>
+          <button data-go="pick" class="big"><span data-icon="file"></span>파일 가져오기</button>
+        </div>
+        <div class="caption">기본 마이크 사용 · M4A, MP3, WAV, MP4, FLAC 등 지원</div>
+      </div>
+      <div id="homeConfig"></div>
+    </section>
+    <section id="rec" hidden>
+      <div class="record-card">
+        <div class="record-label"><i class="dot"></i><span id="recTitle">마이크 준비 중</span></div>
+        <div id="recTime">00:00:00</div>
+        <canvas id="meter" height="240" width="1200"></canvas>
+        <div class="actions">
+          <button data-go="pause" class="big" id="pauseBtn">일시정지</button>
+          <button data-go="finish" class="big primary"><span class="square"></span>녹음 종료</button>
+        </div>
+        <p>녹음이 끝나면 원음을 확인하고 전사를 시작할 수 있습니다.</p>
+      </div>
+    </section>
+    <section id="document" hidden>
+      <div id="docHead"></div>
+      <div id="player" class="player" hidden>
+        <button class="round" data-go="play" id="playButton" title="재생 또는 일시정지"></button>
+        <span id="now">00:00</span>
+        <div class="scrub">
+          <canvas id="wave"></canvas><input id="seek" type="range" min="0" max="1" step=".01" value="0" aria-label="재생 위치">
+        </div>
+        <span id="duration">00:00</span>
+      </div>
+      <div id="docConfig"></div>
+      <div id="tools"></div>
+      <div id="rows"></div>
+    </section>
+  </div>
+</main>
+<dialog id="prefs">
+ <div class="modalTitle"><h2>설정</h2><button data-go="close" class="icon" title="닫기"><span data-icon="x"></span></button></div>
+ <div class="modalBody">
+  <h3><span data-icon="cpu"></span>이 Mac에서 전사</h3>
+  <div id="modelConfig"></div>
+  <div class="settingRow"><div class="path"><b>모델 폴더</b><small id="models"></small></div>
+   <button class="small" data-go="chooseModels">선택</button><button class="small" data-go="defaultModels">기본값</button></div>
+  <div class="settingRow"><div><b>회의 언어</b><small>한국어 중심 회의는 한국어로 지정하세요.</small></div>
+    <select aria-label="회의 언어" id="language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select>
+  </div>
+  <div class="group">
+    <label for="glossary">용어집</label>
+    <textarea id="glossary" maxlength="2000" rows="2" placeholder="예) Ceph, RADOS Gateway, OpenSearch, Kubernetes, 가산 IDC"></textarea>
+    <small>쉼표나 줄바꿈으로 구분합니다. Qwen은 앞쪽 용어 중 최대 120바이트를 참고합니다. 사내 대조 시에는 용어집 전체를 보냅니다.</small>
+  </div>
+  <hr>
+  <h3><span data-icon="spark"></span>사내 LLM 대조</h3>
+  <p>전사 후 요청할 때만 검토 대상인 두 원문과 용어집을 사내 API로 보냅니다. 녹음 파일은 보내지 않습니다.</p>
+  <div class="group"><label for="baseURL">사내 API 기본 URL</label>
+  <input class="endpoint" id="baseURL" type="url" autocomplete="off" placeholder="https://ai.example.com/v1" maxlength="2048" spellcheck="false">
+  <small>주소에는 키를 넣지 마세요. 앱에서 /chat/completions를 붙입니다. 주소를 바꾸면 해당 주소의 키를 따로 등록합니다.</small></div>
+  <div class="settingRow"><label for="model">대조 모델</label><select id="model"><option>DeepSeek-V4.1-Flash-NVFP4</option><option>GLM-5.3-NVFP4</option><option>GLM-5.3-Flash-NVFP4</option></select></div>
+  <div class="settingRow"><div><b>API 키</b><small id="keyState"></small></div>
+    <button class="small" data-go="key" id="keyBtn">키 등록</button><button class="small" data-go="forget" id="forgetBtn">삭제</button><button class="small" data-go="ping" id="pingBtn">연결 테스트</button>
+  </div>
+  <div class="settingRow"><div class="path"><b>추가 CA 인증서</b><small id="caFile"></small></div>
+   <button class="small" data-go="chooseCA">PEM 선택</button><button class="small" data-go="clearCA">해제</button></div>
+  <small>연결 테스트는 회의 내용 없이 테스트 문장만 전송합니다. 변경한 설정은 이 Mac에 저장됩니다.</small>
+ </div>
+ <div class="footer"><span>Dueting 1.0</span><button class="primary" data-go="close">완료</button></div>
+</dialog>
+<dialog id="exportDialog">
+ <div class="modalTitle"><h2>전사문 내보내기</h2><button data-go="close" class="icon" title="닫기"><span data-icon="x"></span></button></div>
+ <div class="modalBody">
+  <p id="unconfirmed"></p>
+  <button class="format" data-export="txt"><b>TXT</b>선택된 전사문만</button>
+  <button class="format" data-export="md"><b>Markdown</b>시간과 재확인 표시 포함</button>
+  <button class="format" data-export="srt"><b>SRT</b>음성 구간별 자막</button>
+  <button class="format" data-export="json"><b>JSON</b>두 원문과 수정 결과, 구간 정보 포함</button>
+ </div>
+</dialog>
+<dialog id="busyDialog">
+ <div class="modalBody">
+  <h2 id="stage">준비 중</h2>
+  <progress id="progress" value="0" max="1"></progress>
+  <div class="settingRow"><span id="detail"></span><button class="small" data-go="cancel">중단</button></div>
+ </div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

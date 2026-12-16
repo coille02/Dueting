@@ -1,0 +1,305 @@
+
+'use strict';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const paths={
+ plus:'M5 12h14M12 5v14', book:'M4 4h6c1 0 2 1 2 2v14c0-1-1-2-2-2H3V4zM12 6q0-2 2-2h7v14h-7q-2 0-2 2',
+ folder:'M3 7V5q0-1 1-1h6l2 3h8q1 0 1 1v10q0 2-2 2H5q-2 0-2-2zM3 10h18',
+ settings:'M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10M12 6a2 2 0 1 0 -4 0a2 2 0 1 0 4 0M18 12a2 2 0 1 0 -4 0a2 2 0 1 0 4 0M10 18a2 2 0 1 0 -4 0a2 2 0 1 0 4 0',
+ lock:'M6 10h12q1 0 1 1v9H5v-9q0-1 1-1M8 10V7a4 4 0 0 1 8 0v3M12 14v2',
+ file:'M4 5q0-2 2-2h8l5 5v11q0 2-2 2H6q-2 0-2-2zM14 3v6h5M8 15h7m-3.5-3.5v7',
+ x:'M6 6l12 12M6 18L18 6', play:'M7 4l12 8-12 8z', pause:'M8 5v14M16 5v14',
+ cpu:'M6 5h12q1 0 1 1v12q0 1-1 1H6q-1 0-1-1V6q0-1 1-1M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z',
+ spark:'M10 3q1 8 9 9-8 1-9 9-1-8-8-9 7-1 8-9zM19 2v6m-3-3h6',
+ copy:'M8 8h12v13H8zM4 16V3h12', trash:'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7',
+ export:'M12 16V3M7 8l5-5 5 5M4 14v6h16v-6', sound:'M3 9v6m5-10v14m4-17v20m4-15v10m5-8v6',
+ edit:'M4 16L16 4l4 4L8 20H4zM13 7l4 4', down:'M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4',
+ check:'M4 12l5 5L20 6', mic:'M8 6a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0zM5 11v1a7 7 0 1 0 14 0v-1M12 19v3'
+};
+const icon=name=>`<svg width="100%" height="100%" viewBox="0 0 24 24" fill="${name==='play'?'currentColor':'none'}" stroke="currentColor" stroke-width="${name==='pause'?3:1.75}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
+document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.dataset.icon));
+const native=window.webkit?.messageHandlers?.native;
+const qualities={high:['정확도 우선','Cohere Transcribe 2','Qwen3-ASR 1.7B','5.04'],standard:['균형','Cohere Transcribe 2','Qwen3-ASR 0.6B','3.58'],light:['경량','Transcribe 2 Nano','Qwen3-ASR 0.6B','1.58']};
+const languages={ko:'한국어',en:'영어',auto:'자동 감지'};
+const statuses={check:'확인 필요',match:'일치',manual:'직접 확정',single:'한쪽만 인식',empty:'인식 안 됨',suggested:'AI 추천'};
+const pending=r=>!['manual','match'].includes(r.status);
+const pad=x=>String(x).padStart(2,'0');
+function time(t,full=false){
+  const n=Math.max(0,Math.floor(t||0));
+  return (full||n>=3600?pad(Math.floor(n/3600))+':':'')+pad(Math.floor(n/60)%60)+':'+pad(n%60);
+}
+const stamp=sec=>new Date(sec*1000).toLocaleDateString('ko-KR',{year:'numeric',month:'short',day:'numeric'});
+let scrubbing=false;
+let doc={},historyList=[],opts={quality:'high',language:'ko',model:$('model').value,glossary:''};
+let ready={},hasKey='',rec=false,job='',filter='all',query='',playing=false,position=0,editing=null,toastTimer;
+const meter=Array(112).fill(.01);
+function toast(t){
+  const el=$('toast');
+  clearTimeout(toastTimer);el.textContent=t;el.hidden=false;
+  const top=document.querySelector('dialog:not(#busyDialog)[open]');
+  (top||document.body).append(el);
+  toastTimer=setTimeout(()=>{el.hidden=true;document.body.append(el)},3400);
+}
+function warning(t){
+  if($('prefs').open){toast(t)}
+  const line=document.createElement('div');line.className='warning';
+  line.innerHTML=`<span>${esc(t)}</span><button class="icon" aria-label="알림 닫기">${icon('x')}</button>`;
+  line.lastChild.onclick=()=>line.remove();$('notices').prepend(line);
+  if($('notices').children.length>8)$('notices').lastChild.remove();
+}
+function post(action,data={}){
+  if(native){native.postMessage({action,...data});return}
+  if(action==='opt'){opts[data.key]=data.value;renderPrefs();return}
+  if(action==='new'){receive({type:'state',history:[],session:{}});return}
+  if(action==='stop')return;
+  toast('미리보기 화면입니다. 실제 작업은 설치한 Dueting 앱에서 실행하세요.');
+}
+function illustration(){
+ let bars='';
+ for(let i=0;i<87;i++){
+   const x=5+5.88*i, d=Math.abs(i-43);
+   if(d<10)continue;
+   const env=.68*Math.exp(-((d-15)**2)/57)+.36*Math.exp(-((d-30)**2)/22);
+   const h=Math.max(3,3+env*(55+45*Math.sin(i*2.45)+26*Math.cos(i*1.83)));
+   bars+=`<rect x="${x}" y="${63-h/2}" width="3.3" height="${h}" rx="1.65" fill="${i<43?'#159788':'#6970c4'}" opacity="${.25+env}"/>`;
+ }
+ $('illustration').innerHTML=`<svg viewBox="0 0 520 126">${bars}<circle cx="260" cy="63" r="57" fill="#f2f9f7"/><circle cx="260" cy="63" r="47" fill="#dff3ef"/><circle cx="260" cy="63" r="36" fill="#08776c"/><g transform="translate(242 45) scale(1.5)" stroke="white" fill="none" stroke-width="1.7" stroke-linecap="round"><path d="${paths.mic}"/></g><circle cx="287" cy="39" r="6.5" fill="#ff917b" stroke="#e2f4ef" stroke-width="3"/></svg>`;
+}
+function renderHistory(){
+ $('history').innerHTML=historyList.map(x=>`<button class="${doc.id===x.id?'active':''}" data-go="load" data-value="${esc(x.id)}">${icon('sound')}<div class="entry">${esc(x.title)}<small>${stamp(x.created)} · ${time(x.duration)}</small></div></button>`).join('')||'<div class="placeholder">녹음하거나 가져온 파일이<br>여기에 표시됩니다.</div>';
+}
+function config(place){
+ const q=qualities[opts.quality],both=ready.a&&ready.b, any=ready.a||ready.b;
+ const label=(k,s)=>`<div class="modelName"><span class="letter ${k}">${k.toUpperCase()}</span>${s}<span class="mini ${ready[k]?'ok':''}">${ready[k]?'준비됨':'미설치'}</span></div>`;
+ const choose=`<select aria-label="로컬 모델 조합" data-opt="quality">${Object.entries(qualities).map(([k,v])=>`<option value="${k}" ${k===opts.quality?'selected':''}>${v[0]}</option>`).join('')}</select>`;
+ const prepare=`<button class="small ${place!=='home'?'primary':''}" data-go="prepare">${icon('down')}모델 받기</button>`;
+ return `<div class="config">
+ <div class="configTop"><strong>로컬 전사 모델</strong><div>${choose}${place==='prefs'?'':`<button class="icon" title="전사 설정" data-go="settings">${icon('settings')}</button>`}</div></div>
+ <div class="modelPair">${label('a',q[1])}${label('b',q[2])}</div>
+ <div class="configBottom"><div>${both?`${languages[opts.language]} · 이 Mac에서 순서대로 전사합니다.`:`두 모델 합계 약 ${q[3]} GB · Hugging Face에서 받습니다.`}</div>
+ <div class="inline">${!both?prepare:''}${place==='doc'&&any?`<button class="small primary" data-go="transcribe">${both?'두 모델로 전사':'설치된 한 모델만 사용'}</button>`:''}${place==='prefs'?'<button class="small" data-go="status">다시 확인</button>':''}${place==='home'&&both?`<button class="small" data-go="settings">용어집 편집</button>`:''}</div></div></div>`;
+}
+function renderPrefs(){
+ $('homeConfig').innerHTML=config('home');
+ $('modelConfig').innerHTML=config('prefs');
+ if(doc.id&&!doc.rows?.length&&doc.state!=='raw')$('docConfig').innerHTML=config('doc');
+ for(const k of ['language','model','glossary','baseURL'])if(document.activeElement!==$(k))$(k).value=opts[k]||'';
+ $('models').textContent=opts.models||'기본 · Dueting/Models';
+ $('caFile').textContent=opts.caFile||'기본 신뢰 인증서 사용';
+ $('keyState').textContent=hasKey?hasKey+' 사용 중':'등록된 키 없음';
+ $('keyBtn').textContent=hasKey?'키 교체':'키 등록';
+ $('keyBtn').hidden=hasKey==='환경 변수';$('forgetBtn').hidden=hasKey!=='키체인';$('pingBtn').disabled=!hasKey;
+ if(doc.rows?.length)renderTools();
+}
+function paint(el,values,pct=1,color='#11867a'){
+ if(!el.clientWidth)return;
+ const scale=Math.min(window.devicePixelRatio||1,2), w=el.clientWidth,h=el.clientHeight;
+ if(el.width!==w*scale||el.height!==h*scale){el.width=w*scale;el.height=h*scale}
+ const ctx=el.getContext('2d');ctx.setTransform(scale,0,0,scale,0,0);ctx.clearRect(0,0,w,h);
+ const n=Math.min(values.length,Math.floor(w/3.6)),dx=w/n;
+ ctx.lineWidth=Math.max(1.3,dx*.57);ctx.lineCap='round';
+ for(let i=0;i<n;i++){
+   const a=Math.max(.018,values[Math.floor(i*values.length/n)]||0);
+   ctx.strokeStyle=i/n<pct?color:'#b0c9c5';
+   ctx.beginPath();ctx.moveTo(dx*(i+.5),h*(.5-.43*a));ctx.lineTo(dx*(i+.5),h*(.5+.43*a));ctx.stroke();
+ }
+}
+function playback(){
+ $('now').textContent=time(position);$('seek').value=position;
+ $('playButton').innerHTML=icon(playing?'pause':'play');
+ paint($('wave'),doc.peaks||[],position/(doc.duration||1));
+}
+function view(name){
+ for(const s of ['home','document','rec'])$(s).hidden=s!==name;
+ $('crumb').textContent=({home:'새 기록',document:doc.demo?'대조 예시':'회의 기록',rec:'마이크 녹음'})[name];
+ if(!native)$('crumb').textContent+=' · 미리보기';
+ $('docTools').hidden=name!=='document'||doc.demo;
+ for(const b of document.querySelectorAll('aside button'))b.disabled=name==='rec';
+}
+function renderDoc(reset=true){
+ if(reset){filter='all';query='';editing=null;position=0;playing=false;$('workspace').scrollTop=0}
+ renderHistory();
+ if(!doc.id){view('home');return}
+ view('document');
+ const raw=doc.state==='raw';
+ const q=qualities[doc.quality]||qualities[opts.quality];
+ $('docHead').innerHTML=`<div class="titleRow"><h1>${esc(doc.title)}</h1>${doc.demo?'':`<button title="제목 변경" class="icon" data-go="rename">${icon('edit')}</button>`}</div>
+ <small>${doc.demo?'연습용 문장입니다. 변경은 저장되지 않으며 원음은 없습니다.':`${stamp(doc.created)} · ${time(doc.duration)}${doc.rows?.length?` · ${q[1]} / ${q[2]} · ${languages[doc.language]||''}`:''}`}</small>
+ ${doc.state==='partial'?'<p>중단 시점까지 저장한 결과입니다. 다시 전사하면 처음부터 진행합니다.</p>':''}`;
+ $('player').hidden=raw||doc.demo;
+ $('duration').textContent=time(doc.duration);$('seek').max=doc.duration||1;playback();
+ $('docConfig').innerHTML=raw?'<p>녹음은 보존되어 있습니다. 전사할 파일을 다시 준비해 주세요.</p><br><button class="primary" data-go="retry">오디오 준비</button>':doc.rows.length?'':config('doc');
+ for(const b of $('docTools').querySelectorAll('button'))b.disabled=!doc.rows.length&&b.dataset.go!=='trash';
+ renderTools();renderRows();
+}
+function renderTools(){
+ const rows=doc.rows||[], left=rows.filter(pending).length;
+ if(!rows.length){$('tools').innerHTML='';return}
+ const check=rows.filter(r=>r.status==='suggested').length;
+ const tabs=[['all','전체',rows.length],['pending','재확인',left],['suggested','AI 추천',check]];
+ $('tools').innerHTML=(!doc.demo?`<div class="toolRow">
+ <button class="small primary" data-go="${hasKey?'review':'settings'}">${icon('spark')}${hasKey?'사내 AI로 대조':'사내 AI 설정'}</button>
+ <span class="dim">${esc(opts.model)}</span>
+ <button class="icon" data-go="settings" title="설정">${icon('settings')}</button><span class="spacer"></span>
+ <button class="small" data-go="transcribe">다시 전사</button></div>`:'')+
+ `<div class="toolRow">${tabs.map(([key,title,n])=>`<button class="pill ${filter===key?'on':''}" data-filter="${key}">${title} ${n}</button>`).join('')}<span class="spacer"></span><input type="search" placeholder="전사문 검색" aria-label="전사문 검색" id="query" value="${esc(query)}"></div>`+
+ `<small>${left?'재확인 구간에는 AI 추천도 포함됩니다. 추천이 없으면 A를 우선 표시합니다.':'모든 구간이 일치하거나 직접 확정되었습니다.'}</small>`;
+ $('query').disabled=editing!==null;
+ $('query').oninput=e=>{query=e.target.value;renderRows()};
+}
+function diff(a,b){
+ if(a===b)return esc(a);
+ const x=a.split(/(\s+)/),y=b.split(/(\s+)/);
+ if(x.length*y.length>90000)return esc(a);
+ const m=Array.from({length:x.length+1},()=>new Uint16Array(y.length+1));
+ for(let i=x.length-1;i>=0;i--)for(let j=y.length-1;j>=0;j--)
+   m[i][j]=x[i]===y[j]?m[i+1][j+1]+1:Math.max(m[i+1][j],m[i][j+1]);
+ let i=0,j=0,html='';
+ while(i<x.length){
+   if(x[i]===y[j]){html+=esc(x[i++]);j++}
+   else if(j===y.length||m[i+1][j]>=m[i][j+1]){const token=x[i++];html+=token.trim()?`<mark>${esc(token)}</mark>`:esc(token)}
+   else j++;
+ }
+ return html;
+}
+function renderRows(){
+ const matches=(doc.rows||[]).filter(r=>(filter==='all'||(filter==='pending'?pending(r):r.status===filter))&&[r.a,r.b,r.text].some(t=>t.toLowerCase().includes(query.trim().toLowerCase())));
+ if(!matches.length){$('rows').innerHTML=doc.rows?.length?'<p>해당하는 구간이 없습니다.</p>':'';return}
+ const q=qualities[doc.quality]||qualities.high;
+ $('rows').innerHTML=matches.map(r=>{
+   const choice=(k,other,label)=>`<div class="candidate ${r.text===r[k]?'chosen':''}"><b><span class="letter ${k}">${k.toUpperCase()}</span>${label}</b><div>${r[k]?diff(r[k],r[other]):'인식 결과 없음'}</div>${r[k]?`<button class="small" data-pick="${k}">${k.toUpperCase()}로 확정</button>`:''}</div>`;
+   const idx=Number(r.id);
+   return `<article class="segment" data-id="${idx}"><div class="segmentTop">
+   ${doc.demo?`<span class="time">${time(r.start)}</span>`:`<button title="해당 구간 재생" class="time" data-go="segment">${icon('play')}${time(r.start)} – ${time(r.end)}</button>`}
+   <span class="tag ${esc(r.status)}">${esc(statuses[r.status]||'확인 필요')}</span>
+   <span class="spacer"></span><button class="small" data-go="edit">${icon('edit')}수정</button></div>
+   <div class="result">${esc(r.text||'인식 결과 없음')}</div>
+   <div class="editing" hidden></div>
+   <details ${pending(r)?'open':''}><summary>원문 대조 · ${esc(r.reason)}${r.status==='suggested'&&r.reviewModel?' · '+esc(r.reviewModel):''}</summary>
+   <div class="candidates">${choice('a','b',q[1])}${choice('b','a',q[2])}</div></details></article>`;
+ }).join('');
+ if(editing!==null)editRow(editing);
+}
+function editRow(id){
+ const article=document.querySelector(`article[data-id="${Number(id)}"]`);
+ if(!article){editing=null;return}
+ const row=doc.rows.find(r=>r.id===id);
+ if(editing!==null&&editing!==id){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
+ editing=id;
+ $('query').disabled=true;
+ article.querySelector('.result').hidden=true;
+ const el=article.querySelector('.editing');el.hidden=false;
+ el.innerHTML=`<textarea maxlength="10000" aria-label="수정할 문장" rows="3"></textarea><div class="editActions"><button class="small" data-go="undo">취소</button><button class="small primary" data-go="save">수정 확정</button></div>`;
+ el.querySelector('textarea').value=row.text;
+ el.querySelector('textarea').focus();
+}
+function commit(row,value){
+ const text=value.trim();
+ if(!text){toast('확정할 문장을 입력하세요.');return}
+ if(doc.demo){receive({type:'saved',row:{...row,text,status:'manual',reason:'직접 확정한 예시입니다.'}});return}
+ post('edit',{id:row.id,value:text});
+}
+function demo(){
+ if(playing)post('stop');
+ const rows=[
+ ['스토리지 증설 일정부터 확인하겠습니다.','스토리지 증설 일정부터 확인하겠습니다.','match','두 전사문이 일치합니다.'],
+ ['가산 센터에 서버를 15대 추가합니다.','가산 센터에 서버를 50대 추가합니다.','check','숫자나 단위가 다릅니다. 원음을 확인하세요.'],
+ ['오픈 서치의 롤오버 조건을 확인해 주세요.','OpenSearch의 롤오버 조건을 확인해 주세요.','suggested','사내 모델이 B 원문을 추천했습니다.'],
+ ['오늘은 설정을 변경합니다.','오늘은 설정을 변경하지 않습니다.','check','긍정·부정이나 동작이 다를 수 있습니다.']
+ ].map(([a,b,status,reason],id)=>({a,b,id,start:id*6,end:id*6+6,text:status==='suggested'?b:a,status,reason}));
+ doc={id:'demo',title:'인프라 운영 회의',quality:'high',demo:true,duration:24,rows};renderDoc();
+}
+function settings(){if(!rec&&!job&&!$('prefs').open)$('prefs').showModal()}
+function busy(next){
+ job=next;
+ if(!job||job==='status'){
+   if($('busyDialog').open)$('busyDialog').close();
+ }else{
+   $('stage').textContent=({prepare:'모델 준비 중',import:'녹음 파일 가져오는 중',ping:'연결 확인 중',transcribe:'전사 준비 중',review:'사내 AI 대조 중'})[job]||'준비 중';
+   $('progress').removeAttribute('value');$('detail').textContent='';
+   if(!$('busyDialog').open)$('busyDialog').showModal();
+ }
+ document.querySelectorAll('[data-opt], #language, #model, #glossary, #baseURL').forEach(b=>b.disabled=!!next);
+ document.body.classList.toggle('loading',job==='status');
+}
+window.receive=function receive(e){
+ switch(e.type){
+   case 'prefs':opts=e.opts;ready=e.ready;hasKey=e.keySource;renderPrefs();break;
+   case 'state':{
+     const same=doc.id===e.session.id;historyList=e.history;doc=e.session;rec=false;
+     renderDoc(!same);break;
+   }
+   case 'busy':busy(e.job);break;
+   case 'progress':$('stage').textContent=e.stage;
+     if(job!=='prepare'||e.progress>0)$('progress').value=e.progress;
+     $('detail').textContent=job==='prepare'?'첫 다운로드에는 몇 분 이상 걸릴 수 있습니다.':`${Math.round(e.progress*100)}%`;
+     break;
+   case 'count':$('detail').textContent=`${e.total}개 구간 중간 저장`;break;
+   case 'pending':rec=true;view('rec');$('recTitle').textContent='마이크 권한 확인 중';$('recTime').textContent='00:00:00';meter.fill(.01);paint($('meter'),meter);$('pauseBtn').disabled=true;break;
+   case 'recording':
+     if(!rec){rec=true;view('rec')}
+     $('recTitle').textContent=e.paused?'일시정지':'마이크 녹음 중';$('recTime').textContent=time(e.seconds,true);
+     $('pauseBtn').disabled=false;$('pauseBtn').textContent=e.paused?'녹음 재개':'일시정지';
+     meter.push(e.level);meter.shift();paint($('meter'),meter,1,e.paused?'#b4bfbe':'#14877c');break;
+   case 'recorded':rec=false;$('recTitle').textContent='녹음 저장 완료';break;
+   case 'playback':playing=e.playing;if(!scrubbing){position=e.seconds;playback()}break;
+   case 'saved':{
+     const i=doc.rows.findIndex(r=>r.id===e.row.id);if(i<0)return;
+     doc.rows[i]=e.row;editing=null;renderTools();renderRows();toast(doc.demo?'예시 문장을 확정했습니다.':'수정한 문장을 저장했습니다.');break;
+   }
+   case 'notice':toast(e.message);break;
+   case 'recordError':rec=false;view('home');warning(e.message);break;
+   case 'playError':playing=false;playback();warning(e.message);break;
+   case 'warning':case 'error':warning(e.message);break;
+ }
+};
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ const action=b.dataset.go;
+ if(action==='close'){b.closest('dialog').close();return}
+ if(job&&action!=='cancel'){return}
+ if(editing!==null && (b.dataset.filter||['new','demo','load','transcribe','review','export','copy','rename','trash'].includes(action))){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
+ if(b.dataset.filter){filter=b.dataset.filter;editing=null;renderTools();renderRows();return}
+ if(b.dataset.export){$('exportDialog').close();post('export',{value:b.dataset.export});return}
+ const el=b.closest('article'),row=el?doc.rows.find(r=>r.id===Number(el.dataset.id)):null;
+ if(b.dataset.pick){if(editing!==null){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}commit(row,row[b.dataset.pick]);return}
+ switch(action){
+   case 'demo':demo();break;
+   case 'settings':settings();break;
+   case 'play':
+     if(playing)post('stop');else post('play',{start:position>=doc.duration-.01?0:position});break;
+   case 'segment':post('play',{start:row.start,end:row.end});break;
+   case 'edit':if(editing===null)editRow(row.id);else toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');break;
+   case 'undo':editing=null;renderTools();renderRows();break;
+   case 'save':commit(row,el.querySelector('textarea').value);break;
+   case 'rename':{
+     const line=b.parentElement;
+     line.innerHTML='<input id="renameField" aria-label="기록 제목" maxlength="150"><button class="small primary" data-go="renameDone">저장</button>';
+     const input=$('renameField');input.value=doc.title;input.select();
+     input.onkeydown=ev=>{if(ev.isComposing)return;if(ev.key==='Enter')post('rename',{value:input.value});if(ev.key==='Escape')renderDoc(false)};
+     break;
+   }
+   case 'renameDone':post('rename',{value:$('renameField').value});break;
+   case 'export':{
+     const n=doc.rows.filter(pending).length;
+     $('unconfirmed').textContent=n?`재확인할 구간이 ${n}개 있습니다. 화면에 표시된 문장으로 전체 기록을 내보냅니다.`:'전체 기록의 저장 형식을 선택하세요.';
+     $('exportDialog').showModal();break;
+   }
+   case 'cancel':$('stage').textContent='중단 중';post('cancel');break;
+   default:if(action)post(action,{value:b.dataset.value||''});
+ }
+});
+document.addEventListener('change',e=>{
+ const k=e.target.dataset.opt||e.target.id;
+ if(['quality','language','model','glossary','baseURL'].includes(k))post('opt',{key:k,value:e.target.value});
+});
+$('seek').oninput=e=>{scrubbing=true;position=+e.target.value;$('now').textContent=time(position);paint($('wave'),doc.peaks,position/doc.duration)};
+$('seek').onchange=e=>{scrubbing=false;position=+e.target.value;if(playing)post('play',{start:position>=doc.duration?0:position});else playback()};
+$('busyDialog').oncancel=e=>e.preventDefault();
+document.addEventListener('keydown',e=>{
+ if(e.metaKey&&e.key===','&&!document.querySelector('dialog[open]')){e.preventDefault();settings()}
+ if(e.code==='Space'&&!e.target.closest('dialog,input,select,textarea,button,summary')&&!rec&&doc.id&&!doc.demo&&!job&&!$('player').hidden){e.preventDefault();$('playButton').click()}
+});
+window.addEventListener('resize',()=>{if(rec)paint($('meter'),meter);else if(doc.id)playback()});
+illustration();renderPrefs();renderDoc();
+if(native)post('boot');else demo();

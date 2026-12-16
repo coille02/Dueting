@@ -1,0 +1,13 @@
+[package]
+name = "dueting-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+cohere-transcribe = { git = "https://github.com/tyrchen/cohere-transcribe-rs", rev = "4f4a7fc845ad36a4a1f572b8f70180268fba8d51" }
+qwen3-asr = "=0.2.2"
+hound = "3.5"
+serde_json = "1"
+tempfile = "3"
