@@ -1,0 +1,34 @@
+name: Dueting Rust for Mac
+on:
+  push:
+    branches: [rust-mac]
+    paths: [native/ci/build.txt]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dueting-mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 65
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: native/.cached-asr/dueting-asr
+          key: mac26-arm64-asr-${{ hashFiles('native/asr/**') }}
+      - name: Build and verify Apple Silicon app
+        run: bash native/ci/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dueting-Mac-arm64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
