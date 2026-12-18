@@ -235,7 +235,13 @@ impl Controller {
             .filter(|v| !v.is_empty())
             .ok_or("설정에서 사내 API 키를 등록하세요.")?;
         request["key"] = key.into();
-        let result = dueting_ai::run(&request, &|event| self.send(event))?;
+        let result = match dueting_ai::run(&request, &|event| self.send(event)) {
+            Err(message) if matches!(job, "minutesDraft" | "minutesRevise") => {
+                self.send(json!({"type":"minutesError","id":self.current["id"],"message":message}));
+                return Ok(());
+            }
+            result => result?,
+        };
         match job {
             "modelsFetch" => self.send(json!({"type":"modelList","ids":result["models"]})),
             "ping" => self.notice("선택한 사내 모델의 연결과 응답 형식을 확인했습니다."),

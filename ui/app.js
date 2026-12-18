@@ -232,7 +232,7 @@ window.receive=function receive(e){
  switch(e.type){
    case 'prefs':opts=e.opts;ready=e.ready;hasKey=e.keySource;renderPrefs();Publishing.prefs(e.jira);break;
    case 'modelList':ModelList.fetched(e.ids);break;
-   case 'draft':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
+   case 'draft':case 'minutesError':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
    case 'state':{
      const same=doc.id===e.session.id;historyList=e.history;doc=e.session;rec=false;
      renderDoc(!same);Publishing.event(e);break;

@@ -69,21 +69,30 @@ fn empty(v: &Value) -> bool {
     }
 }
 
-pub fn content(bytes: &[u8]) -> Option<Value> {
-    let envelope = parse(bytes)?;
-    let entry = envelope["choices"].as_array()?.first()?;
+pub fn content(bytes: &[u8], bad_reply: &'static str) -> crate::Safe<Value> {
+    let envelope = parse(bytes).ok_or(bad_reply)?;
+    let entry = envelope["choices"]
+        .as_array()
+        .and_then(|items| items.first())
+        .ok_or(bad_reply)?;
     let message = &entry["message"];
+    if entry["finish_reason"] == "length" {
+        return Err("사내 모델 응답이 길이 제한으로 잘렸습니다.");
+    }
+    if entry["finish_reason"] == "content_filter" || !empty(&message["refusal"]) {
+        return Err("사내 모델이 응답을 거부했습니다.");
+    }
     if !(entry["finish_reason"].is_null() || entry["finish_reason"] == "stop")
-        || ["tool_calls", "function_call", "refusal"]
+        || ["tool_calls", "function_call"]
             .iter()
             .any(|k| !empty(&message[*k]))
     {
-        return None;
+        return Err(bad_reply);
     }
-    let raw = message["content"].as_str()?.trim();
+    let raw = message["content"].as_str().ok_or(bad_reply)?.trim();
     let fence = "\x60\x60\x60";
     let data = if let Some(inner) = raw.strip_prefix(fence) {
-        let inner = inner.strip_suffix(fence)?;
+        let inner = inner.strip_suffix(fence).ok_or(bad_reply)?;
         if inner
             .get(..4)
             .is_some_and(|s| s.eq_ignore_ascii_case("json"))
@@ -95,5 +104,5 @@ pub fn content(bytes: &[u8]) -> Option<Value> {
     } else {
         raw
     };
-    parse(data.trim().as_bytes())
+    parse(data.trim().as_bytes()).ok_or(bad_reply)
 }

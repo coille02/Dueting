@@ -167,7 +167,7 @@ impl<'a> Session<'a> {
             {"role": "system", "content": prompt},
             {"role": "user", "content": data.to_string()}
         ]});
-        strict::content(&(self.send)(self, Some(payload))?).ok_or(bad_reply)
+        strict::content(&(self.send)(self, Some(payload))?, bad_reply)
     }
 
     pub fn models(&self) -> Safe<Value> {

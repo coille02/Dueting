@@ -254,10 +254,11 @@ fn malformed_responses_cannot_invent_votes_or_expose_keys() {
         assert!(!err.contains(KEY));
     }
     assert!(strict::parse(br#"{"data":[{"id":"a","id":"b"}]}"#).is_none());
-    assert!(
-        strict::content(br#"{"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}"#)
-            .is_none()
-    );
+    assert!(strict::content(
+        br#"{"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}"#,
+        "invalid"
+    )
+    .is_err());
 }
 
 fn draft() -> Value {
@@ -375,7 +376,10 @@ fn chunks_preserve_unicode_and_delimiters_and_failure_is_atomic() {
         }
     });
     assert_eq!(calls.get(), 2);
-    assert_eq!(failed, Err("연결 실패"));
+    assert_eq!(
+        failed.unwrap_err(),
+        format!("회의록 2/{} · 연결 실패 기존 내용을 유지합니다.", parts.len())
+    );
 }
 
 fn draft_with_discussion(source: &str, discussion: &str) -> Result<Value, String> {
@@ -383,7 +387,7 @@ fn draft_with_discussion(source: &str, discussion: &str) -> Result<Value, String
     req["lines"] = json!([source]);
     let answer = json!({"when":"","attendees":[],"agenda":[],"discussion":[discussion],
                         "decisions":[],"tasks":[]});
-    dispatch(&req, &|_| {}, &|_, _| Ok(response(&answer.to_string()))).map_err(Into::into)
+    dispatch(&req, &|_| {}, &|_, _| Ok(response(&answer.to_string())))
 }
 
 #[test]
@@ -431,4 +435,37 @@ fn minutes_identify_failing_chunk_and_field_without_echoing_meeting_data() {
     assert_eq!(calls.get(), 2);
     assert!(error.contains("2/2") && error.contains("논의 내용") && error.contains("숫자"), "{error}");
     assert!(!error.contains("비공개문구") && !error.contains(KEY));
+}
+
+#[test]
+fn minutes_distinguish_truncation_refusal_and_invalid_json_without_echoing_payload() {
+    for (reason, content, expected) in [
+        ("length", "{}", "길이 제한"),
+        ("content_filter", "{}", "거부"),
+        ("stop", KEY, "JSON"),
+        ("stop", "{}", "응답 형식"),
+        ("stop", r#"{"when":"","when":""}"#, "JSON"),
+    ] {
+        let bytes = json!({"choices":[{"finish_reason":reason,"message":{"content":content}}]})
+            .to_string()
+            .into_bytes();
+        let error = dispatch(&draft(), &|_| {}, &|_, _| Ok(bytes.clone())).unwrap_err();
+        assert!(error.contains("1/1") && error.contains(expected), "{error}");
+        assert!(!error.contains(KEY) && !error.contains("민준"));
+    }
+}
+
+#[test]
+fn revision_checks_task_counts_against_draft_only_and_preserves_literal_deadlines() {
+    let mut req = request("minutesRevise");
+    req["minutes"] = "서버 세 대 점검. 기한은 두 시".into();
+    req["lines"] = json!(["서버 4대"]);
+    let revise = |work: &str, due: &str| {
+        let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":[],
+            "tasks":[{"work":work,"owner":"","due":due}]});
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    };
+    assert!(revise("서버 3대 점검", "두 시").is_ok());
+    assert!(revise("서버 4대 점검", "두 시").unwrap_err().contains("후속 작업"));
+    assert!(revise("서버 3대 점검", "2시").unwrap_err().contains("기한"));
 }

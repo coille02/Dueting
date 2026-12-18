@@ -9,6 +9,7 @@ const Publishing = (() => {
                        n8nURL:'n8nURL',jiraCredentialId:'jiraCredentialId'};
   const editor = el('minutesDialog'), preview = el('wikiDialog');
   const source = el('sourceKind'), text = el('documentText');
+  const draftHint = el('draftHint'), defaultHint = draftHint.textContent;
   const summary = el('issueSummary'), body = el('issueBody');
   let config = {}, changed = false, receipt = '', session = '', draft = '', original = '', previous = null;
   let wiki = null, published = false;
@@ -82,6 +83,13 @@ const Publishing = (() => {
         dirty() ? '저장하지 않은 회의록' : doc.minutes ? '로컬 회의록 저장됨' : '직접 작성하거나 AI로 초안을 만드세요.';
     el('usedModel').textContent = hasKey && opts.model ? opts.model : '설정에서 사내 모델과 키를 등록하세요.';
   }
+  function draftError(message='') {
+    if(!message && draftHint.textContent===defaultHint) return;
+    draftHint.classList.toggle('warning',!!message);
+    if(message) draftHint.setAttribute('role','alert');
+    else draftHint.removeAttribute('role');
+    draftHint.textContent = message || defaultHint;
+  }
   function showSource() {
     const notes = selected();
     el('documentHeading').textContent = notes ? '회의록 편집' : '전사문';
@@ -115,6 +123,7 @@ const Publishing = (() => {
       el('discardNotes').hidden = false; el('docFooter').hidden = true; return;
     }
     editor.close();
+    draftError();
     text.value = el('previousText').value = el('instruction').value = summary.value = body.value = '';
     session = draft = original = ''; previous = wiki = null; custom.clear();
   }
@@ -130,8 +139,10 @@ const Publishing = (() => {
   editor.oncancel = ev => {ev.preventDefault();if(!job) closeEditor()};
   preview.oncancel = ev => {ev.preventDefault();if(!job) leavePreview()};
   source.onchange = showSource;
+  el('instruction').oninput = () => draftError();
   text.oninput = () => {
     if(!selected()) return;
+    draftError();
     draft = text.value;
     el('discardNotes').hidden = true; el('docFooter').hidden = false;
     refresh();
@@ -230,10 +241,13 @@ const Publishing = (() => {
       case 'discardMinutes':closeEditor(true);break;
       case 'saveMinutes':if(selected()&&hasMinutes()) post(action,{id:session,value:draft});break;
       case 'minutesDraft':case 'minutesRevise':
-        if(selected())post(action,{id:session,instruction:el('instruction').value,...(action==='minutesRevise'?{value:draft}:{})});
+        if(selected()) {
+          draftError();
+          post(action,{id:session,instruction:el('instruction').value,...(action==='minutesRevise'?{value:draft}:{})});
+        }
         break;
       case 'previousDraft':
-        if(previous!==null){[draft,previous]=[previous,draft];showSource()}
+        if(previous!==null){[draft,previous]=[previous,draft];draftError();showSource()}
         break;
       case 'previewWiki':wikiPreview();break;
       case 'backEditor':leavePreview();break;
@@ -257,8 +271,9 @@ const Publishing = (() => {
       toast(e.key+' 이슈를 등록했습니다.');
     }
     if(!editor.open || !allowed() || session!==e.id) return;
+    if(e.type==='minutesError') draftError(e.message);
     if(e.type==='draft') {
-      previous=draft; draft=e.minutes; showSource();
+      previous=draft; draft=e.minutes; draftError(); showSource();
       toast('AI 초안을 확인하세요. 저장하거나 게시하지 않았습니다.');
     }
     if(e.type==='minutesSaved'){

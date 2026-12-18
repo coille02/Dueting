@@ -4,6 +4,7 @@ on:
     paths: &checks
       - '.github/workflows/rust-mac.yml'
       - 'native/ci/**'
+      - 'native/Info.plist'
       - 'native/ai/**'
       - 'native/src/llm.rs'
       - 'native/Cargo.*'

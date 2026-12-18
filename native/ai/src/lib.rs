@@ -3,6 +3,7 @@
 
 mod api;
 mod minutes;
+mod quantities;
 mod review;
 mod strict;
 
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 
 pub use review::compare;
 
-// Only fixed, displayable errors cross the boundary. Provider replies, URLs,
+// Errors use fixed messages and local chunk indices. Provider replies, URLs,
 // headers and underlying transport errors can contain credentials or transcripts.
 type Safe<T> = Result<T, &'static str>;
 type Emit<'a> = dyn Fn(Value) + 'a;
@@ -20,10 +21,10 @@ type Transport<'a> = dyn Fn(&Session, Option<Value>) -> Safe<Vec<u8>> + 'a;
 /// Run on a blocking worker. Only "review" may transmit ASR disagreements.
 /// "minutesDraft" and "minutesRevise" transmit the explicitly selected text.
 pub fn run(request: &Value, emit: &dyn Fn(Value)) -> Result<Value, String> {
-    dispatch(request, emit, &api::https).map_err(str::to_owned)
+    dispatch(request, emit, &api::https)
 }
 
-fn dispatch(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
+fn dispatch(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, String> {
     match request["job"].as_str() {
         Some("modelsFetch") => Session::open(request, send)?.models(),
         Some("ping") => {
@@ -32,9 +33,10 @@ fn dispatch(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
             Ok(json!({}))
         }
         Some("review") => review::run(request, emit, send),
-        Some("minutesDraft" | "minutesRevise") => minutes::run(request, emit, send),
+        Some("minutesDraft" | "minutesRevise") => return minutes::run(request, emit, send),
         _ => Err("요청한 작업을 찾을 수 없습니다."),
     }
+    .map_err(str::to_owned)
 }
 
 fn progress(emit: &Emit, label: &str, i: usize, n: usize) {
