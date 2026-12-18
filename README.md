@@ -4,12 +4,12 @@
 
 ## 설치
 
-[첫 테스트판 ZIP 다운로드](https://github.com/coille02/Dueting/actions/runs/49758414093/artifacts/16979113496) · [빌드 및 검증 기록](https://github.com/coille02/Dueting/actions/runs/49758414093) · [빌드 소스](https://github.com/coille02/Dueting/commit/7d03cb023fde1ee319aa6d844ab827a3daabcefd)
+[Dueting-Rust-2.0.0-arm64.dmg](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.1/Dueting-Rust-2.0.0-arm64.dmg) · [SHA256SUMS.txt](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.1/SHA256SUMS.txt) · [빌드 및 검증 기록](https://github.com/coille02/Dueting/actions/runs/49758414093) · [빌드 소스](https://github.com/coille02/Dueting/commit/7d03cb023fde1ee319aa6d844ab827a3daabcefd)
 
-첫 패키지는 2026년 12월 30일 오후 5시 59분(한국 시간)에 만료될 예정입니다. DMG의 SHA-256은 `df568c2491b9420b6b30bf2f512361e9e08df2f5f5ca061e4054f882de28f391`입니다.
+DMG의 SHA-256은 `df568c2491b9420b6b30bf2f512361e9e08df2f5f5ca061e4054f882de28f391`입니다.
 
-1. **macOS 15 이상인 Apple Silicon Mac**에서 저장소에 접근할 수 있는 GitHub 계정으로 로그인합니다. [빌드 목록](https://github.com/coille02/Dueting/actions?query=branch%3Arust-mac)에서 앱 패키징에 성공한 실행을 선택하고 Artifacts 아래 **Dueting-Mac-arm64**를 받습니다. 첫 전사 엔진 검증 실행에는 설치 파일이 없습니다.
-2. ZIP을 풀고 압축을 푼 폴더에서 `shasum -a 256 -c SHA256SUMS.txt`로 DMG가 일치하는지 확인합니다. DMG를 열고 **Dueting Rust.app**을 **Applications**에 복사합니다. 설치한 Mac에는 Python, Node.js, Rust 개발 도구가 필요 없습니다.
+1. **macOS 15 이상인 Apple Silicon Mac**에서 위 DMG와 SHA256SUMS.txt를 같은 폴더에 받습니다. [Releases](https://github.com/coille02/Dueting/releases/tag/v2.0.0-preview.1)의 Assets에서도 받을 수 있습니다.
+2. 두 파일을 받은 폴더에서 `shasum -a 256 -c SHA256SUMS.txt`로 DMG가 일치하는지 확인합니다. DMG를 열고 **Dueting Rust.app**을 **Applications**에 복사합니다. 설치한 Mac에는 Python, Node.js, Rust 개발 도구가 필요 없습니다.
 3. Apple Developer ID 서명과 공증을 받지 않은 임시 서명 빌드입니다. 회사의 설치 정책을 따르세요. 미확인 개발자 경고가 뜨면 출처와 무결성을 확인한 후 [Apple 설치 안내](https://support.apple.com/ko-kr/102445)를 참고하세요.
 4. 기존 1.1과 별도 앱으로 실행됩니다. 1.1용 `Install.command`는 이번 DMG 설치에 사용하지 않습니다. 기존 기록과 키체인 항목은 자동 이전되지 않습니다.
 
