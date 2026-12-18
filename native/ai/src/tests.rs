@@ -622,3 +622,18 @@ mod minutes_regressions {
         assert!(!error.contains("private_example") && !error.contains("민준"));
     }
 }
+
+#[test]
+fn revision_distinguishes_list_markers_from_negative_measurements() {
+    let mut req = request("minutesRevise");
+    req["minutes"] = "## 논의 내용\n- 8시간 점검\n- - 3도 측정".into();
+    let revise = |claim: &str| {
+        let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
+            "decisions":[],"tasks":[]});
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    };
+    assert!(revise("8시간 점검, -3도 측정").is_ok());
+    assert!(revise("-8시간 점검").is_err());
+    assert!(revise("3도 측정").is_err());
+    assert!(draft_with_discussion("- 8도", "8도").is_err());
+}

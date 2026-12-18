@@ -82,11 +82,13 @@ pub fn content(bytes: &[u8], bad_reply: &'static str) -> crate::Safe<Value> {
     if entry["finish_reason"] == "content_filter" || !empty(&message["refusal"]) {
         return Err("사내 모델이 응답을 거부했습니다.");
     }
-    if !(entry["finish_reason"].is_null() || entry["finish_reason"] == "stop")
-        || ["tool_calls", "function_call"]
-            .iter()
-            .any(|k| !empty(&message[*k]))
+    if ["tool_calls", "function_call"]
+        .iter()
+        .any(|&kind| entry["finish_reason"] == kind || !empty(&message[kind]))
     {
+        return Err("사내 모델이 도구 호출을 요청했습니다. 이 앱은 도구 호출을 지원하지 않습니다.");
+    }
+    if !(entry["finish_reason"].is_null() || entry["finish_reason"] == "stop") {
         return Err(bad_reply);
     }
     let raw = message["content"].as_str().ok_or(bad_reply)?.trim();
@@ -105,4 +107,34 @@ pub fn content(bytes: &[u8], bad_reply: &'static str) -> crate::Safe<Value> {
         raw
     };
     parse(data.trim().as_bytes()).ok_or(bad_reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content;
+    use serde_json::json;
+
+    #[test]
+    fn tool_requests_are_detected_from_either_field_and_never_echoed() {
+        for kind in ["tool_calls", "function_call"] {
+            for (reason, call) in [(kind, json!(null)), ("stop", json!({"name":"private"}))] {
+                let mut message = json!({"content":"{}"});
+                message[kind] = call;
+                let reply = json!({"choices":[{"finish_reason":reason,"message":message}]});
+                let error = content(reply.to_string().as_bytes(), "invalid").unwrap_err();
+                assert!(error.contains("도구 호출") && !error.contains("private"));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_finish_reasons_still_fail_and_empty_tool_lists_are_allowed() {
+        let reply = |reason: &str| {
+            let data = json!({"choices":[{"finish_reason":reason,
+                "message":{"content":"{}","tool_calls":[],"function_call":null}}]});
+            content(data.to_string().as_bytes(), "invalid")
+        };
+        assert_eq!(reply("unknown"), Err("invalid"));
+        assert_eq!(reply("stop"), Ok(json!({})));
+    }
 }

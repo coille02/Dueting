@@ -38,6 +38,8 @@ mode가 draft면 전사 자료를 간결하게 요약하고, revise면 기존 �
 {"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":[],"tasks":[{"work":"","owner":"","due":""}]}
 attendees, agenda, discussion, decisions는 각각 문자열 배열이고 tasks는 작업 객체 배열입니다.
 "#;
+static LIST_MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*[-+][ \t]+").unwrap());
 static INVALID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[\p{C}\p{Z}&&[^ ]]|[{}|\x60]|\[~|!\S+!|\]\(|!\[|<[/!A-Za-z]|^h[1-6]\. ").unwrap()
 });
@@ -112,7 +114,7 @@ impl Notes {
             if !numbers.supports(text) {
                 return Err(Invalid(field, "원문과 숫자 또는 단위가 다릅니다."));
             }
-            if exact && !source.contains(text) {
+            if exact && !numbers.contains_literal(text) {
                 return Err(Invalid(field, "원문에서 같은 표현을 찾지 못했습니다."));
             }
             Ok(text.to_owned())
@@ -223,9 +225,16 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
         let data = session
             .chat(PROMPT.trim(), input, BAD_REPLY)
             .map_err(|reason| format!("{context} · {reason} 기존 내용을 유지합니다."))?;
-        notes.append(&data, source, session.key).map_err(|Invalid(field, reason)| {
-            format!("{context} · {field} · {reason} 기존 내용을 유지합니다.")
-        })?;
+        let evidence = if mode == "revise" {
+            LIST_MARKER.replace_all(source, "")
+        } else {
+            std::borrow::Cow::Borrowed(*source)
+        };
+        notes
+            .append(&data, &evidence, session.key)
+            .map_err(|Invalid(field, reason)| {
+                format!("{context} · {field} · {reason} 기존 내용을 유지합니다.")
+            })?;
     }
     let text = notes.render()?;
     emit(json!({"type":"progress","stage":"회의록 초안 준비 완료","progress":1.0}));
