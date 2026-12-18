@@ -8,16 +8,16 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     let tens = TENS.join("|");
     let ones = ONES.join("|");
     Regex::new(&format!(
-        r"(?P<sign>마이너스[ \t]*|플러스[ \t]*|영하[ \t]*|[+−-])?(?:(?P<digits>\d+(?:[.,:/~-]\d+)*)|\b(?:(?:(?P<tens>{tens})[ \t]*)?(?P<ones>{ones})|(?P<whole>{tens}|스무)))"
+        r"(?P<sign>마이너스\s*|플러스\s*|영하\s*|[+−-])?(?:(?P<digits>\d+(?:[.,:/~-]\d+)*)|\b(?:(?:(?P<tens>{tens})\s*)?(?P<ones>{ones})|(?P<whole>{tens}|스무)))"
     ))
     .unwrap()
 });
 
 static UNIT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"^[ \t]*(?:(?P<counter>시간|달|살|개월|주일|퍼센트|기가|메가|테라|만원|억원|사람|가지|",
+        r"^\s*(?:(?P<counter>시간|달|살|개월|주일|퍼센트|기가|메가|테라|만원|억원|사람|가지|",
         r"시|분|초|일|주|월|년|대|개|명|건|원|번|회|배|장|쪽|층|점|곳|차|도|만|억)",
-        r"(?P<suffix>[가-힣]*)|(?P<symbol>[%‰℃°]|[A-Za-z]+(?:/s)?))"
+        r"|(?P<symbol>[%‰℃°]|[A-Za-z]+(?:/s)?))"
     ))
     .unwrap()
 });
@@ -38,19 +38,36 @@ fn counter(rest: &str) -> &str {
         }
         return "";
     }
-    let suffix = &caps["suffix"];
-    if !suffix.is_empty()
-        && ![
+    let unit = caps.name("counter").unwrap();
+    let suffix = &rest[unit.end()..];
+    if suffix
+        .trim_start()
+        .strip_prefix('반')
+        .is_some_and(valid_ending)
+    {
+        match unit.as_str() {
+            "시간" => return "시간 반",
+            "시" => return "시 반",
+            _ => (),
+        }
+    }
+    if valid_ending(suffix) {
+        unit.as_str()
+    } else {
+        ""
+    }
+}
+
+fn valid_ending(text: &str) -> bool {
+    !text.starts_with(|c| ('가'..='힣').contains(&c))
+        || [
             "이", "가", "은", "는", "을", "를", "의", "에", "로", "으로", "간", "씩", "만",
             "도", "과", "와", "까지", "부터", "동안", "내", "정도", "당", "쯤", "가량", "뿐",
-            "보다", "밖에", "이나", "이라", "이어", "대", "입니다", "인", "일", "였", "예요", "짜리", "마다", "후", "전", "용",
+            "보다", "밖에", "대", "입니다", "인", "일", "였", "예요", "짜리", "마다", "후",
+            "전", "용",
         ]
-            .iter()
-            .any(|p| suffix.starts_with(*p))
-    {
-        return "";
-    }
-    caps.name("counter").unwrap().as_str()
+        .iter()
+        .any(|p| text.starts_with(*p))
 }
 
 fn quantities(text: &str) -> impl Iterator<Item = (String, &str)> {
@@ -62,10 +79,12 @@ fn quantities(text: &str) -> impl Iterator<Item = (String, &str)> {
         let magnitude = if let Some(digits) = caps.name("digits") {
             digits.as_str().to_owned()
         } else {
-            if unit.is_empty() || (rest.starts_with(unit) && matches!(
-                (token.as_str(), unit),
-                ("한", "도") | ("세", "대") | ("세", "월") | ("열", "차")
-            )) {
+            let homonym = rest.starts_with(unit)
+                && matches!(
+                    (token.as_str(), unit),
+                    ("한", "도") | ("세", "대") | ("세", "월") | ("열", "차")
+                );
+            if unit.is_empty() || homonym {
                 return None;
             }
             let tens = caps.name("tens").or_else(|| caps.name("whole"));
@@ -121,6 +140,8 @@ mod tests {
         assert!(Quantities::new("여덟 시간보다").supports("8시간"));
         assert!(!Quantities::new("8시간").supports("여덟 분밖에"));
         assert!(!Quantities::new("2만원대").supports("2억원대"));
+        assert!(Quantities::new("한 시간 반복").supports("1시간"));
+        assert!(Quantities::new("두 시간반").supports("2시간 반"));
     }
 
     #[test]

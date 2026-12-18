@@ -200,6 +200,17 @@ def run():
         page.fill("#documentText", notes + " 추가")
         assert not diagnostic.is_visible()
         page.fill("#documentText", notes)
+        go("minutesRevise")
+        expect("minutesRevise", id="sample", instruction="", value=notes)
+        send("busy", job="minutesRevise")
+        send("draft", id="sample", minutes="점검 8시간")
+        send("busy", job="")
+        assert not diagnostic.is_visible()
+        assert page.input_value("#documentText") == "점검 8시간"
+        assert page.input_value("#previousText") == notes
+        go("previousDraft")
+        assert page.input_value("#documentText") == notes
+        expect()
         go("saveMinutes")
         expect("saveMinutes", value=notes, id="sample")
         send("minutesSaved", minutes=notes, id="sample")
