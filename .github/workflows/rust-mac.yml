@@ -6,17 +6,53 @@ permissions:
   contents: read
 jobs:
   review:
-    name: Reproduce and repeat on build 4
+    name: Replay original 30 cases twice on build 6
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Run independent synthetic probes
-        run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai interrogate_ -- --nocapture --test-threads=1
-      - name: Repeat each probe in a separate test process
+          ref: 957d2842ebbd1c6f706e2a70223052eaa8e57192
+      - name: Extract unchanged review probes
         run: |
+          echo '#[test]' > "$RUNNER_TEMP/probes.rs"
+          sed -n '/^fn interrogate_a()/,$p' native/ai/src/tests.rs >> "$RUNNER_TEMP/probes.rs"
+          test "$(grep -c '^fn interrogate_' "$RUNNER_TEMP/probes.rs")" = 3
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: bad9aabf2acd552476011286e3835dd43ac34880
+      - name: Run all probes together and repeat independently
+        run: |
+          test "$(git rev-parse HEAD)" = "bad9aabf2acd552476011286e3835dd43ac34880"
+          cat "$RUNNER_TEMP/probes.rs" >> native/ai/src/tests.rs
+          cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai interrogate_ -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/together.log"
           for probe in interrogate_a interrogate_b interrogate_c; do
             cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai "$probe" -- --nocapture
-          done
+          done | tee "$RUNNER_TEMP/separate.log"
+      - name: Require identical results and correct decisions on all 28 unambiguous cases
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          def observations(name):
+              rows = []
+              for line in (Path(os.environ["RUNNER_TEMP"]) / name).read_text().splitlines():
+                  line = re.sub(r"^test tests::interrogate_[abc] [.]{3} ", "", line)
+                  if re.match(r"^(interrogate_a |B [a-z]|C[1-4] )", line):
+                      rows.append(line)
+              assert len(set(rows)) == len(rows) == 30, rows
+              return sorted(rows)
+          rows = observations("together.log")
+          assert rows == observations("separate.log")
+          for line in rows:
+              if line.startswith(("interrogate_a new_unit ", "B native-noun ")):
+                  continue
+              if line.startswith("C4 "):
+                  assert "도구 호출" in line and "example" not in line, line
+              else:
+                  actual, expected = re.findall(r"=(true|false)", line)
+                  assert actual == expected, line
+          print("PASS: 30 repeatable results, 28/28 unambiguous expectations met, 2 linguistic ambiguities excluded")
+          PY
