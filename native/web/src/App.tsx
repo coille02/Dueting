@@ -152,7 +152,7 @@ function Settings() {
         </div>
       </section>
      </div>
-     <div className="footer"><span>Dueting Rust 2.0.0</span><button className="primary" data-go="prefsDone">완료</button></div>
+     <div className="footer"><span>Dueting Rust 2.0.0 · 빌드 6</span><button className="primary" data-go="prefsDone">완료</button></div>
     </dialog>
   )
 }

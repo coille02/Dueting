@@ -1,12 +1,33 @@
 //! Controller for opt-in model discovery, review and editable proposals.
 use super::*;
+use dueting_ai::{DEEPSEEK_1214, DEFAULT_MODELS as MODELS, MAX_MODELS};
 use sha2::{Digest, Sha256};
 
-const MODELS: [&str; 3] = [
-    "DeepSeek-V4.1-Flash-NVFP4",
-    "GLM-5.3-NVFP4",
-    "GLM-5.3-Flash-NVFP4",
-];
+pub(super) fn upgrade_model_lists(saved: &mut Value) {
+    if saved.get("modelListVersion").is_some() {
+        return;
+    }
+    fn append(list: Option<&mut Value>) {
+        let Some(Value::String(ids)) = list else {
+            return;
+        };
+        if ids.is_empty() || ids.lines().count() >= MAX_MODELS
+            || ids.lines().any(|id| id == DEEPSEEK_1214)
+        {
+            return;
+        }
+        ids.push('\n');
+        ids.push_str(DEEPSEEK_1214);
+    }
+    if let Some(opts) = saved.get_mut("opts") {
+        append(opts.get_mut("modelIDs"));
+    }
+    if let Some(profiles) = saved.get_mut("profiles").and_then(Value::as_object_mut) {
+        for profile in profiles.values_mut() {
+            append(profile.get_mut("list"));
+        }
+    }
+}
 
 pub fn defaults() -> Value {
     json!({
@@ -101,7 +122,7 @@ impl Controller {
                 self.opts["model"] = value.into();
             }
             "modelAdd" => {
-                if !valid_id(value) || registered || ids.len() >= 500 {
+                if !valid_id(value) || registered || ids.len() >= MAX_MODELS {
                     return Err("추가할 모델 ID와 중복 여부를 확인하세요.".into());
                 }
                 ids.push(value.to_owned());
@@ -117,7 +138,7 @@ impl Controller {
             }
             "modelReset" => {
                 if !platform::confirm(
-                    "초기 모델 3개로 복원할까요?",
+                    &format!("초기 모델 {}개로 복원할까요?", MODELS.len()),
                     "이 서버의 사용자 지정 목록이 교체됩니다.",
                 ) {
                     return Ok(());
@@ -235,7 +256,13 @@ impl Controller {
             .filter(|v| !v.is_empty())
             .ok_or("설정에서 사내 API 키를 등록하세요.")?;
         request["key"] = key.into();
-        let result = dueting_ai::run(&request, &|event| self.send(event))?;
+        let result = match dueting_ai::run(&request, &|event| self.send(event)) {
+            Err(message) if matches!(job, "minutesDraft" | "minutesRevise") => {
+                self.send(json!({"type":"minutesError","id":self.current["id"],"message":message}));
+                return Ok(());
+            }
+            result => result?,
+        };
         match job {
             "modelsFetch" => self.send(json!({"type":"modelList","ids":result["models"]})),
             "ping" => self.notice("선택한 사내 모델의 연결과 응답 형식을 확인했습니다."),
@@ -271,7 +298,8 @@ mod tests {
     #[test]
     fn defaults_and_user_model_ids_follow_the_api_format() {
         let opts = defaults();
-        assert_eq!(s(&opts, "modelIDs").lines().count(), 3);
+        assert_eq!(s(&opts, "modelIDs").lines().count(), 4);
+        assert!(s(&opts, "modelIDs").lines().any(|id| id == "DeepSeek-V4.1-Flash-1214"));
         assert_eq!(opts["model"], MODELS[0]);
         assert!(MODELS.iter().all(|id| valid_id(id)));
         assert!(valid_id("team/Model-v4.2:fp8+it@r_7"));

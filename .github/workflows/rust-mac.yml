@@ -1,8 +1,19 @@
 name: Dueting Rust for Mac
 on:
   push:
+    paths: &checks
+      - '.github/workflows/rust-mac.yml'
+      - 'native/ci/**'
+      - 'native/Info.plist'
+      - 'native/ai/**'
+      - 'native/src/llm.rs'
+      - 'native/src/main.rs'
+      - 'native/Cargo.*'
+      - 'native/web/**'
+      - 'ui/**'
+  pull_request:
     branches: [rust-mac]
-    paths: [native/ci/build.txt]
+    paths: *checks
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +21,49 @@ concurrency:
   group: dueting-mac-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  ai:
+    name: Rust AI regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai
+      - name: Check saved model profiles and controller behavior
+        run: |
+          if ! pkg-config --exists alsa; then
+            sudo apt-get update
+            sudo apt-get install -y libasound2-dev
+          fi
+          cargo test --manifest-path native/Cargo.toml --locked --bin Dueting
+  editor:
+    name: Minutes editor smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: native/web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - run: npm test && npm run build
+      - name: Exercise the built editor with offline model responses
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install playwright==1.55.0
+          CHROME_BIN="$(command -v google-chrome)" "$RUNNER_TEMP/browser/bin/python" tests/smoke.py
   build:
+    needs: [ai, editor]
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/rust-mac' || contains(github.event.head_commit.message, '[build-mac]')))
     runs-on: macos-26
     timeout-minutes: 65
     env:

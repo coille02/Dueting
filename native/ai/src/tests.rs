@@ -254,10 +254,11 @@ fn malformed_responses_cannot_invent_votes_or_expose_keys() {
         assert!(!err.contains(KEY));
     }
     assert!(strict::parse(br#"{"data":[{"id":"a","id":"b"}]}"#).is_none());
-    assert!(
-        strict::content(br#"{"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}"#)
-            .is_none()
-    );
+    assert!(strict::content(
+        br#"{"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}"#,
+        "invalid"
+    )
+    .is_err());
 }
 
 fn draft() -> Value {
@@ -375,5 +376,281 @@ fn chunks_preserve_unicode_and_delimiters_and_failure_is_atomic() {
         }
     });
     assert_eq!(calls.get(), 2);
-    assert_eq!(failed, Err("연결 실패"));
+    assert_eq!(
+        failed.unwrap_err(),
+        format!("회의록 2/{} · 연결 실패 기존 내용을 유지합니다.", parts.len())
+    );
+}
+
+fn draft_with_discussion(source: &str, discussion: &str) -> Result<Value, String> {
+    let mut req = draft();
+    req["lines"] = json!([source]);
+    let answer = json!({"when":"","attendees":[],"agenda":[],"discussion":[discussion],
+                        "decisions":[],"tasks":[]});
+    dispatch(&req, &|_| {}, &|_, _| Ok(response(&answer.to_string())))
+}
+
+#[test]
+fn minutes_accept_equivalent_korean_counts() {
+    for (source, discussion) in [
+        ("점검에 여덟 시간이 필요합니다.", "점검 8시간"),
+        ("세 명이 서버 열두 대를 확인", "3명, 서버 12대"),
+        ("작업 8시간", "작업 여덟 시간"),
+    ] {
+        let doc = draft_with_discussion(source, discussion).unwrap();
+        assert!(doc["minutes"].as_str().unwrap().contains(discussion));
+    }
+}
+
+#[test]
+fn minutes_reject_a_number_borrowed_from_another_unit() {
+    assert!(draft_with_discussion("작업 여덟 시간, 서버 9대", "작업 9시간").is_err());
+}
+
+#[test]
+fn minutes_reject_changed_korean_counts_and_units() {
+    for (source, discussion) in [
+        ("작업 여덟 시간", "작업 아홉 시간"),
+        ("작업 8시간", "작업 8분"),
+        ("작업 열여덟 시간", "작업 8시간"),
+        ("센서 -8도", "센서 8도"),
+        ("버전 3.5.0", "버전 3.0.5"),
+    ] {
+        assert!(draft_with_discussion(source, discussion).is_err(), "{discussion}");
+    }
+}
+
+#[test]
+fn minutes_identify_failing_chunk_and_field_without_echoing_meeting_data() {
+    let mut req = draft();
+    req["lines"] = json!(["가".repeat(8000) + " 7시간", "나".repeat(5000)]);
+    let calls = Cell::new(0);
+    let error = dispatch(&req, &|e| assert_ne!(e["progress"], 1.0), &|_, _| {
+        calls.set(calls.get() + 1);
+        let discussion = if calls.get() == 1 { "7시간" } else { "비공개문구 7시간" };
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[discussion],
+                        "decisions":[],"tasks":[]});
+        Ok(response(&doc.to_string()))
+    }).unwrap_err();
+    assert_eq!(calls.get(), 2);
+    assert!(error.contains("2/2") && error.contains("논의 내용") && error.contains("숫자"), "{error}");
+    assert!(!error.contains("비공개문구") && !error.contains(KEY));
+}
+
+#[test]
+fn minutes_distinguish_truncation_refusal_and_invalid_json_without_echoing_payload() {
+    for (reason, content, expected) in [
+        ("length", "{}", "길이 제한"),
+        ("content_filter", "{}", "거부"),
+        ("stop", KEY, "JSON"),
+        ("stop", "{}", "응답 형식"),
+        ("stop", r#"{"when":"","when":""}"#, "JSON"),
+    ] {
+        let bytes = json!({"choices":[{"finish_reason":reason,"message":{"content":content}}]})
+            .to_string()
+            .into_bytes();
+        let error = dispatch(&draft(), &|_| {}, &|_, _| Ok(bytes.clone())).unwrap_err();
+        assert!(error.contains("1/1") && error.contains(expected), "{error}");
+        assert!(!error.contains(KEY) && !error.contains("민준"));
+    }
+}
+
+#[test]
+fn revision_checks_task_counts_against_draft_only_and_preserves_literal_deadlines() {
+    let mut req = request("minutesRevise");
+    req["minutes"] = "서버 세 대 점검. 기한은 두 시".into();
+    req["lines"] = json!(["서버 4대"]);
+    let revise = |work: &str, due: &str| {
+        let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":[],
+            "tasks":[{"work":work,"owner":"","due":due}]});
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    };
+    assert!(revise("서버 3대 점검", "두 시").is_ok());
+    assert!(revise("서버 4대 점검", "두 시").unwrap_err().contains("후속 작업"));
+    assert!(revise("서버 3대 점검", "2시").unwrap_err().contains("기한"));
+}
+
+#[test]
+fn minutes_keep_counts_across_wrapped_transcript_rows_and_preserve_half_hours() {
+    for (lines, accepted, rejected) in [
+        (json!(["작업은 여덟", "시간이 필요합니다"]), "8시간", "8분"),
+        (json!(["복구에 열", "여덟 시간 소요"]), "18시간", "8시간"),
+        (json!(["작업 한 시간 반"]), "1시간 반", "1시간"),
+        (json!(["오후 두 시 반에 점검"]), "2시 반", "2시"),
+        (json!(["서버 점검 1시간"]), "한 시간", "한 시간 반"),
+    ] {
+        let mut req = draft();
+        req["lines"] = lines;
+        let check = |claim: &str| {
+            let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
+                             "decisions":[],"tasks":[]});
+            dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string())))
+        };
+        assert!(check(accepted).is_ok(), "{accepted}");
+        assert!(check(rejected).is_err(), "{rejected}");
+    }
+}
+
+#[test]
+fn deepseek_1214_is_available_for_minutes_but_respects_an_explicit_registry() {
+    let id = "DeepSeek-V4.1-Flash-1214";
+    let mut req = draft();
+    req["opts"]["model"] = id.into();
+    let send = |session: &Session, payload: Option<Value>| {
+        assert_eq!(session.model, id);
+        assert_eq!(payload.unwrap()["model"], id);
+        Ok(response(&document().to_string()))
+    };
+    assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
+    req["opts"]["modelIDs"] = json!(format!("team/custom\n{id}"));
+    assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
+    req["opts"]["modelIDs"] = "team/custom".into();
+    assert!(dispatch(&req, &|_| {}, &offline).is_err());
+}
+
+mod minutes_regressions {
+    use super::*;
+
+    fn reject(source: &str, claim: &str) {
+        let error = draft_with_discussion(source, claim).unwrap_err();
+        assert!(error.contains("논의 내용") && error.contains("숫자"), "{error}");
+    }
+
+    fn accept(source: &str, claim: &str) {
+        let result = draft_with_discussion(source, claim).unwrap();
+        assert!(result["minutes"].as_str().unwrap().contains(claim));
+    }
+
+    #[test]
+    fn preserves_separated_minus_before_digits() {
+        reject("센서 - 8도", "센서 8도");
+        accept("센서 - 8도", "센서 -8도");
+    }
+
+    #[test]
+    fn preserves_separated_minus_before_korean_counts() {
+        reject("센서 - 여덟 도", "센서 8도");
+        accept("센서 - 여덟 도", "센서 -8도");
+    }
+
+    #[test]
+    fn preserves_meridiem() {
+        reject("점검은 오전 여덟 시", "점검은 오후 8시");
+        accept("점검은 오전 여덟 시", "점검은 오전 8시");
+    }
+
+    #[test]
+    fn cannot_recombine_calendar_dates() {
+        let source = "점검일은 3월 31일과 4월 15일";
+        reject(source, "점검일은 4월 31일");
+        reject(source, "점검일은 3월 15일");
+        accept(source, "점검일은 4월 15일");
+    }
+
+    #[test]
+    fn distinguishes_storage_units() {
+        reject("데이터는 두 기가바이트", "데이터는 두 메가바이트");
+        accept("데이터는 두 기가바이트", "데이터 2기가바이트");
+    }
+
+    #[test]
+    fn keeps_currency_with_multiplier() {
+        reject("운영비는 2만 원", "운영비는 2만 달러");
+        accept("운영비는 2만 원", "운영비 2만원");
+    }
+
+    #[test]
+    fn checks_counts_before_raseo() {
+        reject("장비 여덟 대", "장비 아홉 대라서 증설 보류");
+        accept("장비 여덟 대", "장비 여덟 대라서 증설 보류");
+    }
+
+    #[test]
+    fn accepts_digits_before_rang() {
+        accept("서버 3대랑 스위치 2대를 교체합니다.", "서버 3대 교체");
+    }
+
+    #[test]
+    fn accepts_native_counts_before_rang() {
+        accept("서버 세 대랑 스위치 두 대를 교체합니다.", "서버 3대 교체");
+    }
+
+    #[test]
+    fn accepts_counts_before_hago() {
+        accept("개발자 두 명하고 운영자 한 명이 작업합니다.", "개발자 2명 참여");
+    }
+
+    #[test]
+    fn accepts_iops_spacing() {
+        accept("목표 성능은 5000 IOPS입니다.", "목표 성능 5000IOPS");
+        reject("목표 성능은 5000 IOPS입니다.", "목표 성능 5000MB/s");
+    }
+
+    fn schedule(when: &str, due: &str) -> Result<Value, String> {
+        let mut req = draft();
+        req["lines"] = json!([
+            "화요일 오전 9시 30분 시작. 담당자 김민준은 목요일 오전 10시 30분까지 일정 확인."
+        ]);
+        let data = json!({"when":when,"attendees":[],"agenda":[],"discussion":[],"decisions":[],
+            "tasks":[{"work":"일정 확인","owner":"김민준","due":due}]});
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    }
+
+    #[test]
+    fn meeting_time_cannot_drop_minutes() {
+        assert!(schedule("화요일 오전 9시 30분", "").is_ok());
+        let error = schedule("화요일 오전 9시", "").unwrap_err();
+        assert!(error.contains("일시"), "{error}");
+    }
+
+    #[test]
+    fn task_deadline_cannot_drop_minutes() {
+        let when = "화요일 오전 9시 30분";
+        assert!(schedule(when, "목요일 오전 10시 30분").is_ok());
+        let error = schedule(when, "목요일 오전 10시").unwrap_err();
+        assert!(error.contains("기한"), "{error}");
+    }
+
+    #[test]
+    fn diagnoses_unsupported_tool_calls_without_echoing_them() {
+        let envelope = json!({"choices":[{"finish_reason":"tool_calls","message":{
+            "content":document().to_string(),"tool_calls":[{"name":"private_example"}]
+        }}]});
+        let error = dispatch(&draft(), &|_| {}, &|_, _| Ok(envelope.to_string().into_bytes()))
+            .unwrap_err();
+        assert!(error.contains("도구 호출") && error.contains("1/1"), "{error}");
+        assert!(!error.contains("private_example") && !error.contains("민준"));
+    }
+}
+
+fn revise_discussion(minutes: &str, claim: &str) -> Result<Value, String> {
+    let mut req = request("minutesRevise");
+    req["minutes"] = minutes.into();
+    let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
+        "decisions":[],"tasks":[]});
+    dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+}
+
+#[test]
+fn revision_distinguishes_list_markers_from_negative_measurements() {
+    let notes = "## 논의 내용\n- 8시간 점검\n- - 3도 측정";
+    assert!(revise_discussion(notes, "8시간 점검, -3도 측정").is_ok());
+    assert!(revise_discussion(notes, "-8시간 점검").is_err());
+    assert!(revise_discussion(notes, "3도 측정").is_err());
+    assert!(draft_with_discussion("- 8도", "8도").is_err());
+}
+
+#[test]
+fn revision_keeps_times_in_different_list_items_separate() {
+    let notes = "## 논의 내용\n- 오전 9시\n- 30분 소요";
+    assert!(revise_discussion(notes, "오전 9시 30분").is_err());
+    assert!(revise_discussion(notes, "오전 9시, 30분 소요").is_ok());
+}
+
+#[test]
+fn checks_joined_periods_and_keeps_qualified_times_unambiguous() {
+    assert!(draft_with_discussion("오전 여덟 시", "오후여덟 시").is_err());
+    assert!(draft_with_discussion("오전여덟 시", "오전 8시").is_ok());
+    assert!(draft_with_discussion("오후 두 시 반", "오전 2시 반").is_err());
+    assert!(draft_with_discussion("오후 두 시 반", "2시").is_err());
 }

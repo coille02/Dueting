@@ -32,7 +32,7 @@ DMG의 SHA-256은 `df568c2491b9420b6b30bf2f512361e9e08df2f5f5ca061e4054f882de28f
 
 ## 사내 기능은 필요할 때 켜세요
 
-**설정 → 사내 LLM 대조**에서 HTTPS 기본 주소와 키를 등록합니다. 앱이 `/chat/completions`를 붙입니다. **연결 테스트**에는 회의 자료가 들어가지 않습니다. 초기 모델은 GLM-5.3-NVFP4, GLM-5.3-Flash-NVFP4, DeepSeek-V4.1-Flash-NVFP4입니다. 모델 목록 관리에서 직접 추가하거나 삭제할 수 있습니다. 서버가 `GET /models`를 지원하면 목록을 조회한 뒤 필요한 항목만 추가합니다.
+**설정 → 사내 LLM 대조**에서 HTTPS 기본 주소와 키를 등록합니다. 앱이 `/chat/completions`를 붙입니다. **연결 테스트**에는 회의 자료가 들어가지 않습니다. 초기 목록에는 DeepSeek-V4.1-Flash-NVFP4, GLM-5.3-NVFP4, GLM-5.3-Flash-NVFP4, DeepSeek-V4.1-Flash-1214가 있습니다. 빌드 5로 업데이트하면 선택한 모델은 그대로 두고 서버별 목록에 1214를 한 번만 추가합니다. 비어 있거나 500개가 찬 목록은 유지합니다. 모델 목록 관리에서 직접 추가하거나 삭제할 수 있습니다. 서버가 `GET /models`를 지원하면 목록을 조회한 뒤 필요한 항목만 추가합니다.
 
 원음은 로컬에서 처리합니다. AI 대조 시에는 검토할 문장과 용어집, 회의록 작성 시에는 선택한 전사문, 수정 시에는 초안과 지시를 확인 후 전송합니다. 용어집은 AI 대조 단계에 적용합니다.
 
@@ -42,6 +42,7 @@ DMG의 SHA-256은 `df568c2491b9420b6b30bf2f512361e9e08df2f5f5ca061e4054f882de28f
 
 이 브랜치의 macOS 앱은 Tauri 2와 Rust, React 및 TypeScript로 구성합니다. 기존 문서 편집 화면 코드 일부를 빌드 시 함께 묶습니다. [전사 엔진](native/asr)도 Rust이며, 같은 앱 번들에서 별도 프로세스로 실행됩니다. `main`에는 기존 1.1을 유지합니다.
 
-- GitHub Actions에서 다시 빌드하려면 `rust-mac` 브랜치의 `native/ci/build.txt` 값을 올려 푸시합니다. 산출물은 14일간 보관하도록 설정했습니다.
+- GitHub Actions는 회의록 관련 Rust 코드와 편집기가 변경되면 모의 응답으로 숫자 검증과 오류 표시, 기존 초안 보존을 검사합니다. 사내 모델과 연결하지 않습니다.
+- 이 검사를 통과한 `rust-mac` 푸시와 수동 실행에서 Apple Silicon 앱을 만듭니다. 다른 브랜치에서 같은 검사를 실행하면서 DMG도 만들려면 검사 대상 파일을 변경한 마지막 커밋 메시지에 `[build-mac]`을 넣습니다. 코드 변경 없이 다시 빌드하려면 `native/ci/build.txt` 값을 올려 푸시합니다. GitHub Actions 산출물은 14일간 보관합니다.
 - 개발용 Apple Silicon Mac에서는 Xcode 및 Metal 도구, rustup, Node.js 24와 npm을 준비하고 루트에서 `MACOSX_DEPLOYMENT_TARGET=15.0 bash native/ci/build.sh`를 실행합니다. 전사 엔진 소스를 수정한 뒤에는 로컬 `native/.cached-asr/dueting-asr`를 비워 재빌드합니다.
 - 패키징 단계에서 아키텍처, 의존 라이브러리, 임시 서명, 합성 WAV와 Markdown 저장, 잘못된 전사 요청 거부, 웹 화면의 Rust 초기 연결, DMG 무결성을 검사합니다. 실제 마이크와 Metal 모델 추론, 키체인과 사내망 연결은 현장 확인 항목입니다.

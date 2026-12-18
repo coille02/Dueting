@@ -98,6 +98,15 @@ def run():
         send("state", session={}, history=[])
         go("settings", "aside")
         assert "Dueting Rust/Models" in page.inner_text("#models")
+        new_model = "DeepSeek-V4.1-Flash-1214"
+        opts["modelIDs"] = "team/fast\n" + new_model
+        prefs()
+        assert page.input_value("#model") == "team/fast"
+        page.select_option("#model", new_model)
+        expect("opt", key="model", value=new_model)
+        opts["model"] = new_model
+        prefs()
+        assert page.input_value("#model") == new_model
         page.click("#modelManager summary")
         page.fill("#modelInput", "invalid id")
         page.click("#modelAdd")
@@ -178,6 +187,39 @@ def run():
         go("minutes", "#docTools")
         notes = "## 후속 작업\n- 일정 확인 | 운영팀 | 금요일"
         page.fill("#documentText", notes)
+        diagnostic = page.locator("#minutesDialog [role=alert]")
+        message = "회의록 2/3 · 논의 내용의 숫자와 단위를 확인하세요."
+        go("minutesDraft")
+        expect("minutesDraft", id="sample", instruction="")
+        send("busy", job="minutesDraft")
+        send("minutesError", id="other", message=message)
+        assert not diagnostic.is_visible()
+        send("minutesError", id="sample", message=message)
+        send("busy", job="")
+        assert diagnostic.is_visible() and diagnostic.inner_text() == message
+        assert page.input_value("#documentText") == notes
+        expect()
+        go("minutesRevise")
+        expect("minutesRevise", id="sample", instruction="", value=notes)
+        assert not diagnostic.is_visible()
+        send("busy", job="minutesRevise")
+        send("minutesError", id="sample", message=message)
+        send("busy", job="")
+        assert diagnostic.is_visible()
+        page.fill("#documentText", notes + " 추가")
+        assert not diagnostic.is_visible()
+        page.fill("#documentText", notes)
+        go("minutesRevise")
+        expect("minutesRevise", id="sample", instruction="", value=notes)
+        send("busy", job="minutesRevise")
+        send("draft", id="sample", minutes="점검 8시간")
+        send("busy", job="")
+        assert not diagnostic.is_visible()
+        assert page.input_value("#documentText") == "점검 8시간"
+        assert page.input_value("#previousText") == notes
+        go("previousDraft")
+        assert page.input_value("#documentText") == notes
+        expect()
         go("saveMinutes")
         expect("saveMinutes", value=notes, id="sample")
         send("minutesSaved", minutes=notes, id="sample")
