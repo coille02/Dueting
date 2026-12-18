@@ -623,32 +623,28 @@ mod minutes_regressions {
     }
 }
 
+fn revise_discussion(minutes: &str, claim: &str) -> Result<Value, String> {
+    let mut req = request("minutesRevise");
+    req["minutes"] = minutes.into();
+    let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
+        "decisions":[],"tasks":[]});
+    dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+}
+
 #[test]
 fn revision_distinguishes_list_markers_from_negative_measurements() {
-    let mut req = request("minutesRevise");
-    req["minutes"] = "## 논의 내용\n- 8시간 점검\n- - 3도 측정".into();
-    let revise = |claim: &str| {
-        let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
-            "decisions":[],"tasks":[]});
-        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
-    };
-    assert!(revise("8시간 점검, -3도 측정").is_ok());
-    assert!(revise("-8시간 점검").is_err());
-    assert!(revise("3도 측정").is_err());
+    let notes = "## 논의 내용\n- 8시간 점검\n- - 3도 측정";
+    assert!(revise_discussion(notes, "8시간 점검, -3도 측정").is_ok());
+    assert!(revise_discussion(notes, "-8시간 점검").is_err());
+    assert!(revise_discussion(notes, "3도 측정").is_err());
     assert!(draft_with_discussion("- 8도", "8도").is_err());
 }
 
 #[test]
 fn revision_keeps_times_in_different_list_items_separate() {
-    let mut req = request("minutesRevise");
-    req["minutes"] = "## 논의 내용\n- 오전 9시\n- 30분 소요".into();
-    let revise = |claim: &str| {
-        let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
-            "decisions":[],"tasks":[]});
-        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
-    };
-    assert!(revise("오전 9시 30분").is_err());
-    assert!(revise("오전 9시, 30분 소요").is_ok());
+    let notes = "## 논의 내용\n- 오전 9시\n- 30분 소요";
+    assert!(revise_discussion(notes, "오전 9시 30분").is_err());
+    assert!(revise_discussion(notes, "오전 9시, 30분 소요").is_ok());
 }
 
 #[test]

@@ -8,7 +8,7 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     let tens = TENS.join("|");
     let ones = ONES.join("|");
     Regex::new(&format!(
-        r"(?P<sign>마이너스\s*|플러스\s*|영하\s*|[+−-][ \t]*)?(?:(?P<digits>\d+(?:[.,:/~-]\d+)*)|\b(?:(?:(?P<tens>{tens})\s*)?(?P<ones>{ones})|(?P<whole>{tens}|스무)))"
+        r"(?P<sign>마이너스\s*|플러스\s*|영하\s*|[+−-][ \t]*)?(?:(?P<digits>\d+(?:[.,:/~-]\d+)*)|(?:\b|(?P<joined>오전|오후))(?:(?:(?P<tens>{tens})\s*)?(?P<ones>{ones})|(?P<whole>{tens}|스무)))"
     ))
     .unwrap()
 });
@@ -113,7 +113,8 @@ fn quantities(text: &str) -> Vec<Quantity<'_>> {
         let mut span = token.range();
         let mut value = format!("{sign}{magnitude}");
         if matches!(unit, "시" | "시 반") || magnitude.contains(':') {
-            let prefix = text[..span.start].trim_end();
+            let number_start = caps.name("joined").map_or(span.start, |m| m.end());
+            let prefix = text[..number_start].trim_end();
             if let Some(period) = ["오전", "오후"].into_iter().find(|p| prefix.ends_with(*p)) {
                 span.start = prefix.len() - period.len();
                 value.insert_str(0, period);
@@ -150,10 +151,19 @@ pub(crate) struct Quantities<'a> {
 
 impl<'a> Quantities<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
-        let (values, spans) = quantities(source)
-            .into_iter()
-            .map(|q| ((q.value, q.unit), q.span))
-            .unzip();
+        let mut values = HashSet::new();
+        let mut spans = Vec::new();
+        for q in quantities(source) {
+            let without_period = q
+                .value
+                .strip_prefix("오전")
+                .or_else(|| q.value.strip_prefix("오후"));
+            if let Some(short_time) = without_period {
+                values.insert((short_time.to_owned(), q.unit));
+            }
+            values.insert((q.value, q.unit));
+            spans.push(q.span);
+        }
         Self {
             source,
             values,

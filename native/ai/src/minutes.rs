@@ -226,7 +226,7 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
             .chat(PROMPT.trim(), input, BAD_REPLY)
             .map_err(|reason| format!("{context} · {reason} 기존 내용을 유지합니다."))?;
         let evidence = if mode == "revise" {
-            LIST_MARKER.replace_all(source, "")
+            LIST_MARKER.replace_all(source, "• ")
         } else {
             std::borrow::Cow::Borrowed(*source)
         };
