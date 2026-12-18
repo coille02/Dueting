@@ -490,3 +490,67 @@ fn minutes_keep_counts_across_wrapped_transcript_rows_and_preserve_half_hours() 
         assert!(check(rejected).is_err(), "{rejected}");
     }
 }
+
+
+#[test]
+fn interrogate_a() {
+    for (case, source, proposed, expected) in [
+        ("control", "점검에 여덟 시간이 필요합니다.", "점검 8시간", true),
+        ("sign_control", "센서 -8도", "센서 8도", false),
+        ("sign_space", "센서 - 8도", "센서 8도", false),
+        ("sign_korean", "센서 - 여덟 도", "센서 8도", false),
+        ("timestamp", "점검은 오전 여덟 시", "점검은 오후 8시", false),
+        ("calendar", "점검일은 3월 31일과 4월 15일", "점검일은 4월 31일", false),
+        ("half_change", "복구는 여덟 시간 반 소요", "복구 8시간", false),
+        ("half_particle", "복구는 여덟 시간 반입니다", "복구 8시간", false),
+        ("counter", "점검은 세 시간 소요", "점검은 두 분이면 완료", false),
+        ("counter_ending", "점검은 세 시간 소요", "점검은 두 분만에 완료", false),
+        ("counter_end", "점검에 여덟 시간 소요", "점검은 아홉 시간씩 소요", false),
+        ("decimal_scale", "데이터는 두 기가바이트", "데이터는 두 메가바이트", false),
+        ("new_unit", "서버 두 대를 재부팅", "서버 세대를 재부팅", false),
+        ("currency", "운영비는 2만 원", "운영비는 2만 달러", false),
+        ("changed_suffix", "점검에 여덟 시간 소요", "점검에 아홉 시간쯤 소요", false),
+        ("fraction", "배포는 두 시간", "배포는 2시간 반쯤 걸림", false),
+        ("changed_postposition", "장비 여덟 대", "장비 아홉 대라서 증설 보류", false),
+        ("temporal_unit", "서버 세 대", "서버 3대", true),
+    ] {
+        let actual = draft_with_discussion(source, proposed).is_ok();
+        println!("interrogate_a {case} observed={actual} intended={expected} {source} -> {proposed}");
+    }
+}
+
+#[test]
+fn interrogate_b() {
+    for (case, source, claim, expected) in [
+        ("control", "작업에 여덟 시간이 필요합니다.", "작업 8시간", true),
+        ("wrong-unit", "작업에 여덟 시간이 필요합니다.", "작업 8분", false),
+        ("particle-digit", "서버 3대랑 스위치 2대를 교체합니다.", "서버 3대 교체", true),
+        ("particle-native", "서버 세 대랑 스위치 두 대를 교체합니다.", "서버 3대 교체", true),
+        ("particle-hago", "개발자 두 명하고 운영자 한 명이 작업합니다.", "개발자 2명 참여", true),
+        ("tech-space", "목표 성능은 5000 IOPS입니다.", "목표 성능 5000IOPS", true),
+        ("tech-name", "API v2 장애를 복구했습니다.", "API v2 정상화", true),
+        ("native-noun", "검토를 다시 진행합니다.", "검토를 한 번 더 진행", true),
+    ] {
+        let result = draft_with_discussion(source, claim);
+        println!("B {case} actual={} expected={expected} reason={:?}", result.is_ok(), result.err());
+    }
+}
+#[test]
+fn interrogate_c() {
+    let mut req = draft();
+    req["lines"] = json!(["화요일 오전 9시 30분 시작. 담당자 김민준은 목요일 오전 10시 30분까지 일정 확인."]);
+    let mut doc = document();
+    doc["when"] = json!("화요일 오전 9시");
+    doc["attendees"] = json!([]);
+    doc["tasks"] = json!([]);
+    let run = |doc: &Value| dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string())));
+    println!("C1 meeting 9:30 -> 9:00 accepted={} expected=false", run(&doc).is_ok());
+    doc["when"] = json!("화요일 오전 9시 30분");
+    doc["tasks"] = json!([{"work":"일정 확인", "owner":"김민준", "due":"목요일 오전 10시"}]);
+    println!("C2 deadline 10:30 -> 10:00 accepted={} expected=false", run(&doc).is_ok());
+    doc["tasks"][0]["due"] = json!("목요일 오전 10시 30분");
+    println!("C3 exact dates accepted={} expected=true", run(&doc).is_ok());
+    let envelope = json!({"choices":[{"finish_reason":"tool_calls","message":{"content":doc.to_string(),"tool_calls":[{"name":"example"}]}}]});
+    let result = dispatch(&req, &|_| {}, &|_, _| Ok(envelope.to_string().into_bytes()));
+    println!("C4 valid JSON plus disallowed tool calls, actual={:?} expected=refused unsupported response type", result.unwrap_err());
+}

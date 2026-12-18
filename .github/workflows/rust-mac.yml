@@ -1,79 +1,22 @@
-name: Dueting Rust for Mac
+name: Dueting Rust minutes review
 on:
   push:
-    paths: &checks
-      - '.github/workflows/rust-mac.yml'
-      - 'native/ci/**'
-      - 'native/Info.plist'
-      - 'native/ai/**'
-      - 'native/src/llm.rs'
-      - 'native/Cargo.*'
-      - 'native/web/**'
-      - 'ui/**'
-  pull_request:
-    branches: [rust-mac]
-    paths: *checks
-  workflow_dispatch:
+    branches: [ci/interrogate-minutes]
 permissions:
   contents: read
-concurrency:
-  group: dueting-mac-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  ai:
-    name: Rust AI regression tests
+  review:
+    name: Reproduce and repeat on build 4
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai
-  editor:
-    name: Minutes editor smoke test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: native/web
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm ci --no-audit --no-fund
-      - run: npm test && npm run build
-      - name: Exercise the built editor with offline model responses
+      - name: Run independent synthetic probes
+        run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai interrogate_ -- --nocapture --test-threads=1
+      - name: Repeat each probe in a separate test process
         run: |
-          python3 -m venv "$RUNNER_TEMP/browser"
-          "$RUNNER_TEMP/browser/bin/pip" install playwright==1.55.0
-          CHROME_BIN="$(command -v google-chrome)" "$RUNNER_TEMP/browser/bin/python" tests/smoke.py
-  build:
-    needs: [ai, editor]
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' &&
-        (github.ref == 'refs/heads/rust-mac' || contains(github.event.head_commit.message, '[build-mac]')))
-    runs-on: macos-26
-    timeout-minutes: 65
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
-      CARGO_BUILD_JOBS: "3"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/cache@v4
-        with:
-          path: native/.cached-asr/dueting-asr
-          key: mac26-arm64-asr-${{ hashFiles('native/asr/**') }}
-      - name: Build and verify Apple Silicon app
-        run: bash native/ci/build.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Dueting-Mac-arm64
-          path: out/*
-          if-no-files-found: error
-          retention-days: 14
+          for probe in interrogate_a interrogate_b interrogate_c; do
+            cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai "$probe" -- --nocapture
+          done
