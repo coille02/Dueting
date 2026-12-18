@@ -469,3 +469,24 @@ fn revision_checks_task_counts_against_draft_only_and_preserves_literal_deadline
     assert!(revise("서버 4대 점검", "두 시").unwrap_err().contains("후속 작업"));
     assert!(revise("서버 3대 점검", "2시").unwrap_err().contains("기한"));
 }
+
+#[test]
+fn minutes_keep_counts_across_wrapped_transcript_rows_and_preserve_half_hours() {
+    for (lines, accepted, rejected) in [
+        (json!(["작업은 여덟", "시간이 필요합니다"]), "8시간", "8분"),
+        (json!(["복구에 열", "여덟 시간 소요"]), "18시간", "8시간"),
+        (json!(["작업 한 시간 반"]), "1시간 반", "1시간"),
+        (json!(["오후 두 시 반에 점검"]), "2시 반", "2시"),
+        (json!(["서버 점검 1시간"]), "한 시간", "한 시간 반"),
+    ] {
+        let mut req = draft();
+        req["lines"] = lines;
+        let check = |claim: &str| {
+            let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
+                             "decisions":[],"tasks":[]});
+            dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string())))
+        };
+        assert!(check(accepted).is_ok(), "{accepted}");
+        assert!(check(rejected).is_err(), "{rejected}");
+    }
+}

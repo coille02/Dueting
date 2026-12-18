@@ -52,7 +52,10 @@ jobs:
           CHROME_BIN="$(command -v google-chrome)" "$RUNNER_TEMP/browser/bin/python" tests/smoke.py
   build:
     needs: [ai, editor]
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/rust-mac' || github.ref == 'refs/heads/fix/minutes-validation'))
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+        (github.ref == 'refs/heads/rust-mac' || contains(github.event.head_commit.message, '[build-mac]')))
     runs-on: macos-26
     timeout-minutes: 65
     env:
