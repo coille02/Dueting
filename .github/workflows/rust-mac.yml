@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bad9aabf2acd552476011286e3835dd43ac34880
+          ref: 3636c75cc84e95bd60cbeb5d5f53b04e8d98a3a5
           persist-credentials: false
       - run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai
       - name: Check saved model profiles and controller behavior
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bad9aabf2acd552476011286e3835dd43ac34880
+          ref: 3636c75cc84e95bd60cbeb5d5f53b04e8d98a3a5
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -74,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bad9aabf2acd552476011286e3835dd43ac34880
+          ref: 3636c75cc84e95bd60cbeb5d5f53b04e8d98a3a5
           persist-credentials: false
       - uses: actions/cache@v4
         with:
@@ -82,7 +82,7 @@ jobs:
           key: mac15-arm64-asr-${{ hashFiles('native/asr/**') }}
       - name: Build and verify Apple Silicon app
         run: |
-          test "$(git rev-parse HEAD)" = "bad9aabf2acd552476011286e3835dd43ac34880"
+          test "$(git rev-parse HEAD)" = "3636c75cc84e95bd60cbeb5d5f53b04e8d98a3a5"
           bash native/ci/build.sh
       - uses: actions/upload-artifact@v4
         with:
