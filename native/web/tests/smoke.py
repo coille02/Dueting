@@ -178,6 +178,28 @@ def run():
         go("minutes", "#docTools")
         notes = "## 후속 작업\n- 일정 확인 | 운영팀 | 금요일"
         page.fill("#documentText", notes)
+        diagnostic = page.locator("#minutesDialog [role=alert]")
+        message = "회의록 2/3 · 논의 내용의 숫자와 단위를 확인하세요."
+        go("minutesDraft")
+        expect("minutesDraft", id="sample", instruction="")
+        send("busy", job="minutesDraft")
+        send("minutesError", id="other", message=message)
+        assert not diagnostic.is_visible()
+        send("minutesError", id="sample", message=message)
+        send("busy", job="")
+        assert diagnostic.is_visible() and diagnostic.inner_text() == message
+        assert page.input_value("#documentText") == notes
+        expect()
+        go("minutesRevise")
+        expect("minutesRevise", id="sample", instruction="", value=notes)
+        assert not diagnostic.is_visible()
+        send("busy", job="minutesRevise")
+        send("minutesError", id="sample", message=message)
+        send("busy", job="")
+        assert diagnostic.is_visible()
+        page.fill("#documentText", notes + " 추가")
+        assert not diagnostic.is_visible()
+        page.fill("#documentText", notes)
         go("saveMinutes")
         expect("saveMinutes", value=notes, id="sample")
         send("minutesSaved", minutes=notes, id="sample")

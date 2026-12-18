@@ -377,3 +377,58 @@ fn chunks_preserve_unicode_and_delimiters_and_failure_is_atomic() {
     assert_eq!(calls.get(), 2);
     assert_eq!(failed, Err("연결 실패"));
 }
+
+fn draft_with_discussion(source: &str, discussion: &str) -> Result<Value, String> {
+    let mut req = draft();
+    req["lines"] = json!([source]);
+    let answer = json!({"when":"","attendees":[],"agenda":[],"discussion":[discussion],
+                        "decisions":[],"tasks":[]});
+    dispatch(&req, &|_| {}, &|_, _| Ok(response(&answer.to_string()))).map_err(Into::into)
+}
+
+#[test]
+fn minutes_accept_equivalent_korean_counts() {
+    for (source, discussion) in [
+        ("점검에 여덟 시간이 필요합니다.", "점검 8시간"),
+        ("세 명이 서버 열두 대를 확인", "3명, 서버 12대"),
+        ("작업 8시간", "작업 여덟 시간"),
+    ] {
+        let doc = draft_with_discussion(source, discussion).unwrap();
+        assert!(doc["minutes"].as_str().unwrap().contains(discussion));
+    }
+}
+
+#[test]
+fn minutes_reject_a_number_borrowed_from_another_unit() {
+    assert!(draft_with_discussion("작업 여덟 시간, 서버 9대", "작업 9시간").is_err());
+}
+
+#[test]
+fn minutes_reject_changed_korean_counts_and_units() {
+    for (source, discussion) in [
+        ("작업 여덟 시간", "작업 아홉 시간"),
+        ("작업 8시간", "작업 8분"),
+        ("작업 열여덟 시간", "작업 8시간"),
+        ("센서 -8도", "센서 8도"),
+        ("버전 3.5.0", "버전 3.0.5"),
+    ] {
+        assert!(draft_with_discussion(source, discussion).is_err(), "{discussion}");
+    }
+}
+
+#[test]
+fn minutes_identify_failing_chunk_and_field_without_echoing_meeting_data() {
+    let mut req = draft();
+    req["lines"] = json!(["가".repeat(8000) + " 7시간", "나".repeat(5000)]);
+    let calls = Cell::new(0);
+    let error = dispatch(&req, &|e| assert_ne!(e["progress"], 1.0), &|_, _| {
+        calls.set(calls.get() + 1);
+        let discussion = if calls.get() == 1 { "7시간" } else { "비공개문구 7시간" };
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[discussion],
+                        "decisions":[],"tasks":[]});
+        Ok(response(&doc.to_string()))
+    }).unwrap_err();
+    assert_eq!(calls.get(), 2);
+    assert!(error.contains("2/2") && error.contains("논의 내용") && error.contains("숫자"), "{error}");
+    assert!(!error.contains("비공개문구") && !error.contains(KEY));
+}
