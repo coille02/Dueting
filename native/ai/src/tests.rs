@@ -507,3 +507,118 @@ fn deepseek_1214_is_available_for_minutes_but_respects_an_explicit_registry() {
     req["opts"]["modelIDs"] = "team/custom".into();
     assert!(dispatch(&req, &|_| {}, &offline).is_err());
 }
+
+mod minutes_regressions {
+    use super::*;
+
+    fn reject(source: &str, claim: &str) {
+        let error = draft_with_discussion(source, claim).unwrap_err();
+        assert!(error.contains("논의 내용") && error.contains("숫자"), "{error}");
+    }
+
+    fn accept(source: &str, claim: &str) {
+        let result = draft_with_discussion(source, claim).unwrap();
+        assert!(result["minutes"].as_str().unwrap().contains(claim));
+    }
+
+    #[test]
+    fn preserves_separated_minus_before_digits() {
+        reject("센서 - 8도", "센서 8도");
+        accept("센서 - 8도", "센서 -8도");
+    }
+
+    #[test]
+    fn preserves_separated_minus_before_korean_counts() {
+        reject("센서 - 여덟 도", "센서 8도");
+        accept("센서 - 여덟 도", "센서 -8도");
+    }
+
+    #[test]
+    fn preserves_meridiem() {
+        reject("점검은 오전 여덟 시", "점검은 오후 8시");
+        accept("점검은 오전 여덟 시", "점검은 오전 8시");
+    }
+
+    #[test]
+    fn cannot_recombine_calendar_dates() {
+        let source = "점검일은 3월 31일과 4월 15일";
+        reject(source, "점검일은 4월 31일");
+        reject(source, "점검일은 3월 15일");
+        accept(source, "점검일은 4월 15일");
+    }
+
+    #[test]
+    fn distinguishes_storage_units() {
+        reject("데이터는 두 기가바이트", "데이터는 두 메가바이트");
+        accept("데이터는 두 기가바이트", "데이터 2기가바이트");
+    }
+
+    #[test]
+    fn keeps_currency_with_multiplier() {
+        reject("운영비는 2만 원", "운영비는 2만 달러");
+        accept("운영비는 2만 원", "운영비 2만원");
+    }
+
+    #[test]
+    fn checks_counts_before_raseo() {
+        reject("장비 여덟 대", "장비 아홉 대라서 증설 보류");
+        accept("장비 여덟 대", "장비 여덟 대라서 증설 보류");
+    }
+
+    #[test]
+    fn accepts_digits_before_rang() {
+        accept("서버 3대랑 스위치 2대를 교체합니다.", "서버 3대 교체");
+    }
+
+    #[test]
+    fn accepts_native_counts_before_rang() {
+        accept("서버 세 대랑 스위치 두 대를 교체합니다.", "서버 3대 교체");
+    }
+
+    #[test]
+    fn accepts_counts_before_hago() {
+        accept("개발자 두 명하고 운영자 한 명이 작업합니다.", "개발자 2명 참여");
+    }
+
+    #[test]
+    fn accepts_iops_spacing() {
+        accept("목표 성능은 5000 IOPS입니다.", "목표 성능 5000IOPS");
+        reject("목표 성능은 5000 IOPS입니다.", "목표 성능 5000MB/s");
+    }
+
+    fn schedule(when: &str, due: &str) -> Result<Value, String> {
+        let mut req = draft();
+        req["lines"] = json!([
+            "화요일 오전 9시 30분 시작. 담당자 김민준은 목요일 오전 10시 30분까지 일정 확인."
+        ]);
+        let data = json!({"when":when,"attendees":[],"agenda":[],"discussion":[],"decisions":[],
+            "tasks":[{"work":"일정 확인","owner":"김민준","due":due}]});
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    }
+
+    #[test]
+    fn meeting_time_cannot_drop_minutes() {
+        assert!(schedule("화요일 오전 9시 30분", "").is_ok());
+        let error = schedule("화요일 오전 9시", "").unwrap_err();
+        assert!(error.contains("일시"), "{error}");
+    }
+
+    #[test]
+    fn task_deadline_cannot_drop_minutes() {
+        let when = "화요일 오전 9시 30분";
+        assert!(schedule(when, "목요일 오전 10시 30분").is_ok());
+        let error = schedule(when, "목요일 오전 10시").unwrap_err();
+        assert!(error.contains("기한"), "{error}");
+    }
+
+    #[test]
+    fn diagnoses_unsupported_tool_calls_without_echoing_them() {
+        let envelope = json!({"choices":[{"finish_reason":"tool_calls","message":{
+            "content":document().to_string(),"tool_calls":[{"name":"private_example"}]
+        }}]});
+        let error = dispatch(&draft(), &|_| {}, &|_, _| Ok(envelope.to_string().into_bytes()))
+            .unwrap_err();
+        assert!(error.contains("도구 호출") && error.contains("1/1"), "{error}");
+        assert!(!error.contains("private_example") && !error.contains("민준"));
+    }
+}
