@@ -1,0 +1,41 @@
+name: Publish verified Dueting 2.0.0 preview
+on:
+  push:
+    branches: [rust-mac]
+    paths: ['.github/workflows/dueting-2-preview.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  attach:
+    if: github.repository == 'coille02/Dueting'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check the archive and publish the original signed disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v2.0.0-preview.1
+          dmg=Dueting-Rust-2.0.0-arm64.dmg
+          gh api "repos/$GH_REPO/actions/artifacts/16979113496/zip" > archive.zip
+          echo 'f9d0dad1a7d6f42460b5070149859e3490895882d5cb16505e60b50caa31dc15  archive.zip' | sha256sum -c -
+          unzip -q archive.zip "$dmg"
+          echo "df568c2491b9420b6b30bf2f512361e9e08df2f5f5ca061e4054f882de28f391  $dmg" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          Apple Silicon Mac · macOS 15 이상
+
+          **Dueting-Rust-2.0.0-arm64.dmg**를 열어 앱을 응용 프로그램에 복사하세요. Apple 공증을 받지 않은 임시 서명 테스트판입니다. 설치 전 SHA256SUMS.txt와 파일을 대조하세요.
+
+          앱에서 전사 모델을 별도로 받습니다. 모델을 준비하면 별도 계정 없이 로컬 전사를 시험할 수 있습니다. 외부 서비스 연동은 선택 사항입니다.
+
+          [빌드 및 검증 기록](https://github.com/coille02/Dueting/actions/runs/49758414093) · [빌드 소스](https://github.com/coille02/Dueting/commit/7d03cb023fde1ee319aa6d844ab827a3daabcefd)
+          NOTES
+          gh release create "$tag" "$dmg" SHA256SUMS.txt --prerelease --target 7d03cb023fde1ee319aa6d844ab827a3daabcefd --title 'Dueting Rust 2.0.0 · Apple Silicon 테스트판' --notes-file notes.md
+          gh release view "$tag" --json url,assets --jq '.url, (.assets[] | [.name, .size, .url])'
+          gh release download "$tag" -p "$dmg" -D verified
+          (cd verified && sha256sum -c ../SHA256SUMS.txt)
