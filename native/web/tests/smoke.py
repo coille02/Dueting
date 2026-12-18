@@ -98,6 +98,15 @@ def run():
         send("state", session={}, history=[])
         go("settings", "aside")
         assert "Dueting Rust/Models" in page.inner_text("#models")
+        new_model = "DeepSeek-V4.1-Flash-1214"
+        opts["modelIDs"] = "team/fast\n" + new_model
+        prefs()
+        assert page.input_value("#model") == "team/fast"
+        page.select_option("#model", new_model)
+        expect("opt", key="model", value=new_model)
+        opts["model"] = new_model
+        prefs()
+        assert page.input_value("#model") == new_model
         page.click("#modelManager summary")
         page.fill("#modelInput", "invalid id")
         page.click("#modelAdd")

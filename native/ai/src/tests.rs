@@ -490,3 +490,20 @@ fn minutes_keep_counts_across_wrapped_transcript_rows_and_preserve_half_hours() 
         assert!(check(rejected).is_err(), "{rejected}");
     }
 }
+
+#[test]
+fn deepseek_1214_is_available_for_minutes_but_respects_an_explicit_registry() {
+    let id = "DeepSeek-V4.1-Flash-1214";
+    let mut req = draft();
+    req["opts"]["model"] = id.into();
+    let send = |session: &Session, payload: Option<Value>| {
+        assert_eq!(session.model, id);
+        assert_eq!(payload.unwrap()["model"], id);
+        Ok(response(&document().to_string()))
+    };
+    assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
+    req["opts"]["modelIDs"] = json!(format!("team/custom\n{id}"));
+    assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
+    req["opts"]["modelIDs"] = "team/custom".into();
+    assert!(dispatch(&req, &|_| {}, &offline).is_err());
+}

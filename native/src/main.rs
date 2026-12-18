@@ -80,11 +80,12 @@ impl Controller {
     fn new(home: PathBuf, emit: Emit, cancel: Arc<AtomicBool>) -> Res<Self> {
         fs::create_dir_all(home.join("Sessions")).map_err(|_| IO)?;
         let file = home.join("settings.json");
-        let saved = if file.exists() {
+        let mut saved = if file.exists() {
             read(&file).ok_or("설정 파일을 읽을 수 없습니다.")?
         } else {
             json!({})
         };
+        llm::upgrade_model_lists(&mut saved);
         let mut ctl = Self {
             home,
             current: json!({}),
@@ -123,7 +124,7 @@ impl Controller {
     fn save_settings(&self) -> Res<()> {
         atomic(
             &self.home.join("settings.json"),
-            json!({"opts":self.opts,"profiles":self.profiles,"jira":self.jira})
+            json!({"opts":self.opts,"profiles":self.profiles,"modelListVersion":1,"jira":self.jira})
                 .to_string()
                 .as_bytes(),
         )
@@ -616,5 +617,50 @@ mod tests {
         let saved = fs::read_to_string(tmp.path().join("settings.json")).unwrap();
         assert!(!saved.contains("never-save"));
         assert_eq!(app.jira["mode"], "off");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn deepseek_upgrade_preserves_profiles_and_respects_later_removal() {
+        let id = "DeepSeek-V4.1-Flash-1214";
+        let tmp = tempfile::tempdir().unwrap();
+        let full = (0..500).map(|i| format!("custom-{i}")).collect::<Vec<_>>().join("\n");
+        let saved = json!({
+            "opts": {"baseURL":"https://a.invalid","model":"vendor/b","modelIDs":"local\nvendor/b"},
+            "profiles": {
+                "https://a.invalid": {"list":"local\nvendor/b","active":"vendor/b"},
+                "https://b.invalid": {"list":"other","active":"other"},
+                "https://c.invalid": {"list":id,"active":id},
+                "https://empty.invalid": {"list":"","active":""},
+                "https://full.invalid": {"list":full,"active":"custom-499"}
+            }
+        });
+        fs::write(tmp.path().join("settings.json"), saved.to_string()).unwrap();
+        let open = || {
+            Controller::new(tmp.path().to_owned(), Arc::new(|_| {}), Arc::new(false.into())).unwrap()
+        };
+        let switch = |app: &mut Controller, url: &str| {
+            app.dispatch(&json!({"action":"opt","key":"baseURL","value":url})).unwrap();
+        };
+        let mut app = open();
+        switch(&mut app, "https://a.invalid");
+        assert_eq!(app.opts["modelIDs"], format!("local\nvendor/b\n{id}"));
+        assert_eq!(app.opts["model"], "vendor/b");
+        app.dispatch(&json!({"action":"modelRemove","value":id})).unwrap();
+        drop(app);
+
+        let mut app = open();
+        let other = format!("other\n{id}");
+        for (url, list, selected) in [
+            ("https://a.invalid", "local\nvendor/b", "vendor/b"),
+            ("https://b.invalid", other.as_str(), "other"),
+            ("https://c.invalid", id, id),
+            ("https://empty.invalid", "", ""),
+            ("https://full.invalid", full.as_str(), "custom-499"),
+        ] {
+            switch(&mut app, url);
+            assert_eq!(s(&app.opts, "modelIDs"), list, "{url}");
+            assert_eq!(s(&app.opts, "model"), selected, "{url}");
+        }
     }
 }

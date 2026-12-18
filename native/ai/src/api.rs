@@ -4,12 +4,14 @@ use reqwest::{blocking::Client, redirect::Policy, Certificate, Url};
 use serde_json::{json, Value};
 use std::{collections::HashSet, fs, io::Read, sync::LazyLock, time::Duration};
 
-const DEFAULTS: [&str; 3] = [
+pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
+pub const DEFAULT_MODELS: [&str; 4] = [
     "DeepSeek-V4.1-Flash-NVFP4",
     "GLM-5.3-NVFP4",
     "GLM-5.3-Flash-NVFP4",
+    DEEPSEEK_1214,
 ];
-const MAX_MODELS: usize = 500;
+pub const MAX_MODELS: usize = 500;
 const MAX_RESPONSE: usize = 512 * 1024;
 const BAD_URL: &str = "HTTPS 기본 URL을 확인하세요. /chat/completions는 앱이 붙입니다.";
 const BAD_CA: &str = "신뢰할 CA 인증서 파일을 확인하세요.";
@@ -102,9 +104,9 @@ fn selected_model(opts: &Value) -> Safe<&str> {
         return registered.then_some(model).ok_or(UNREGISTERED);
     }
     if model.is_empty() && (opts["model"].is_null() || opts["model"].is_string()) {
-        return Ok(DEFAULTS[0]);
+        return Ok(DEFAULT_MODELS[0]);
     }
-    DEFAULTS
+    DEFAULT_MODELS
         .contains(&model)
         .then_some(model)
         .ok_or(UNREGISTERED)

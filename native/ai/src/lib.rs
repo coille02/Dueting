@@ -10,6 +10,7 @@ mod strict;
 use api::Session;
 use serde_json::{json, Value};
 
+pub use api::{DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
 pub use review::compare;
 
 // Errors use fixed messages and local chunk indices. Provider replies, URLs,

@@ -13,9 +13,14 @@ const jira = {
   hasToken: true,
 }
 
-test('three default LLMs and a deliberately empty list are distinct', () => {
+test('DeepSeek 1214 is selectable without replacing the existing LLMs or an empty list', () => {
   const settings = new Settings()
-  assert.equal(defaults.length, 3)
+  const id = 'DeepSeek-V4.1-Flash-1214'
+  assert.deepEqual(defaults, [
+    'DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4', id,
+  ])
+  settings.render({ model: id }, '')
+  assert.equal(settings.snapshot().selected, id)
   settings.render({ model: defaults[1] }, '')
   assert.deepEqual(settings.snapshot().active, defaults)
   assert.equal(settings.snapshot().selected, defaults[1])

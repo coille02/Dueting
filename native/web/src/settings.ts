@@ -18,7 +18,9 @@ export type CredentialRequest = {
   jiraCredentialId?: string
 }
 
-export const defaults = ['DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4']
+export const defaults = [
+  'DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4', 'DeepSeek-V4.1-Flash-1214',
+]
 export const limit = 500
 export const validModel = (id: unknown): id is string =>
   typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,199}$/.test(id)
