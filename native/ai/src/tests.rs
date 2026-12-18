@@ -637,3 +637,24 @@ fn revision_distinguishes_list_markers_from_negative_measurements() {
     assert!(revise("3도 측정").is_err());
     assert!(draft_with_discussion("- 8도", "8도").is_err());
 }
+
+#[test]
+fn revision_keeps_times_in_different_list_items_separate() {
+    let mut req = request("minutesRevise");
+    req["minutes"] = "## 논의 내용\n- 오전 9시\n- 30분 소요".into();
+    let revise = |claim: &str| {
+        let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[claim],
+            "decisions":[],"tasks":[]});
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    };
+    assert!(revise("오전 9시 30분").is_err());
+    assert!(revise("오전 9시, 30분 소요").is_ok());
+}
+
+#[test]
+fn checks_joined_periods_and_keeps_qualified_times_unambiguous() {
+    assert!(draft_with_discussion("오전 여덟 시", "오후여덟 시").is_err());
+    assert!(draft_with_discussion("오전여덟 시", "오전 8시").is_ok());
+    assert!(draft_with_discussion("오후 두 시 반", "오전 2시 반").is_err());
+    assert!(draft_with_discussion("오후 두 시 반", "2시").is_err());
+}
