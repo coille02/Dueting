@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ea84a188458eae12ba4935f0b7d7fdf5b43da987
           persist-credentials: false
       - run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai
   editor:
@@ -39,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ea84a188458eae12ba4935f0b7d7fdf5b43da987
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -56,7 +58,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         (github.ref == 'refs/heads/rust-mac' || contains(github.event.head_commit.message, '[build-mac]')))
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 65
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -64,13 +66,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ea84a188458eae12ba4935f0b7d7fdf5b43da987
           persist-credentials: false
       - uses: actions/cache@v4
         with:
           path: native/.cached-asr/dueting-asr
-          key: mac26-arm64-asr-${{ hashFiles('native/asr/**') }}
+          key: mac15-arm64-asr-${{ hashFiles('native/asr/**') }}
       - name: Build and verify Apple Silicon app
-        run: bash native/ci/build.sh
+        run: |
+          test "$(git rev-parse HEAD)" = "ea84a188458eae12ba4935f0b7d7fdf5b43da987"
+          bash native/ci/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Dueting-Mac-arm64
