@@ -1,0 +1,29 @@
+name: Dueting offline models
+on:
+  push:
+    branches: [models-high]
+    paths:
+      - '.github/workflows/models-high.yml'
+      - 'offline/package.py'
+      - 'offline/publish.sh'
+permissions:
+  contents: write
+concurrency: dueting-models-high-v1
+jobs:
+  release:
+    if: github.repository == 'coille02/Dueting' && github.ref == 'refs/heads/models-high'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify pinned app catalog
+        run: |
+          echo '44de312f873953f0fa5691d40275baa1b1a564620eedb0ae15920f92e222a448  native/speech/src/catalog.rs' | sha256sum -c -
+      - name: Fetch, verify and split 13 original files
+        run: python3 offline/package.py "$RUNNER_TEMP/dist"
+      - name: Verify release assets and publish without changing the latest app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash offline/publish.sh "$RUNNER_TEMP/dist"
