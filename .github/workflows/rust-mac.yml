@@ -28,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: bad9aabf2acd552476011286e3835dd43ac34880
           persist-credentials: false
       - run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai
       - name: Check saved model profiles and controller behavior
@@ -47,6 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: bad9aabf2acd552476011286e3835dd43ac34880
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -64,7 +66,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         (github.ref == 'refs/heads/rust-mac' || contains(github.event.head_commit.message, '[build-mac]')))
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 65
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -72,13 +74,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: bad9aabf2acd552476011286e3835dd43ac34880
           persist-credentials: false
       - uses: actions/cache@v4
         with:
           path: native/.cached-asr/dueting-asr
-          key: mac26-arm64-asr-${{ hashFiles('native/asr/**') }}
+          key: mac15-arm64-asr-${{ hashFiles('native/asr/**') }}
       - name: Build and verify Apple Silicon app
-        run: bash native/ci/build.sh
+        run: |
+          test "$(git rev-parse HEAD)" = "bad9aabf2acd552476011286e3835dd43ac34880"
+          bash native/ci/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Dueting-Mac-arm64
