@@ -299,8 +299,8 @@ mod tests {
     fn defaults_and_user_model_ids_follow_the_api_format() {
         let opts = defaults();
         assert_eq!(s(&opts, "modelIDs").lines().count(), 4);
-        assert!(s(&opts, "modelIDs").lines().any(|id| id == "DeepSeek-V4.1-Flash-1214"));
-        assert_eq!(opts["model"], MODELS[0]);
+        assert_eq!(opts["model"], "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(s(&opts, "modelIDs").lines().next(), Some(DEEPSEEK_1214));
         assert!(MODELS.iter().all(|id| valid_id(id)));
         assert!(valid_id("team/Model-v4.2:fp8+it@r_7"));
         for bad in ["", "-bad", "M\nN", "bad id", "가", &"a".repeat(201)] {

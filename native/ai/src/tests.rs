@@ -107,14 +107,14 @@ fn only_eligible_rows_sent_and_reordered_votes_are_grounded() {
         row("3대","4대"),row("Ceph","세프"),row("왼쪽","오른쪽")]);
     let result = dispatch(&req, &|_| {}, &|session, payload| {
         assert_eq!(session.url.as_str(), "https://ai.example.org:8443/api/v1/chat/completions");
-        assert_eq!(session.model, "DeepSeek-V4.1-Flash-NVFP4");
+        assert_eq!(session.model, "DeepSeek-V4.1-Flash-1214");
         assert_eq!(submitted(payload),json!({"glossary":"비공개 용어집","items":[
             {"id":0,"A":"서버","B":"써버"},{"id":1,"A":"Ceph","B":"세프"},{"id":2,"A":"왼쪽","B":"오른쪽"}]}));
         Ok(response("\x60\x60\x60json\n{\"choices\":[{\"id\":2,\"pick\":\"?\"},{\"id\":0,\"pick\":\"B\"},{\"id\":1,\"pick\":\"A\"}]}\n\x60\x60\x60"))
     }).unwrap();
     let rows = &result["rows"];
     assert_eq!(rows[1]["text"], "써버");
-    assert_eq!(rows[1]["reviewModel"], "DeepSeek-V4.1-Flash-NVFP4");
+    assert_eq!(rows[1]["reviewModel"], "DeepSeek-V4.1-Flash-1214");
     assert_eq!(rows[2]["text"], "수정");
     assert!(rows[2].get("reviewModel").is_none());
     assert_eq!(rows[4]["status"], "suggested");
@@ -492,15 +492,16 @@ fn minutes_keep_counts_across_wrapped_transcript_rows_and_preserve_half_hours() 
 }
 
 #[test]
-fn deepseek_1214_is_available_for_minutes_but_respects_an_explicit_registry() {
+fn deepseek_1214_is_the_minutes_default_but_respects_an_explicit_registry() {
     let id = "DeepSeek-V4.1-Flash-1214";
     let mut req = draft();
-    req["opts"]["model"] = id.into();
     let send = |session: &Session, payload: Option<Value>| {
         assert_eq!(session.model, id);
         assert_eq!(payload.unwrap()["model"], id);
         Ok(response(&document().to_string()))
     };
+    assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
+    req["opts"]["model"] = id.into();
     assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
     req["opts"]["modelIDs"] = json!(format!("team/custom\n{id}"));
     assert_eq!(dispatch(&req, &|_| {}, &send).unwrap()["minutes"], NOTE);
@@ -584,6 +585,56 @@ mod minutes_regressions {
     fn accepts_iops_spacing() {
         accept("목표 성능은 5000 IOPS입니다.", "목표 성능 5000IOPS");
         reject("목표 성능은 5000 IOPS입니다.", "목표 성능 5000MB/s");
+    }
+
+    #[test]
+    fn work_and_era_do_not_create_calendar_or_clock_evidence() {
+        accept("지난 작업을 정리했습니다.", "지난주에 한 일을 정리");
+        accept("이전 기술의 역사를 검토", "한 시대의 기술을 검토");
+        reject("어제 한 일을 정리", "기간은 1일");
+        reject("한 시대의 기술", "시작은 1시");
+        reject("기한은 1일", "기한은 2일");
+        reject("오후 한 시 시작", "오후 두 시 시작");
+        assert!(revise_discussion("## 논의 내용\n- 이전 작업 검토", "한 일 검토").is_ok());
+    }
+
+    #[test]
+    fn people_and_months_keep_their_counts_and_distinct_units() {
+        accept("한 사람이 두 개월 동안 검토합니다.", "검토 인원 1명, 기간 2달");
+        accept("담당자 2명, 일정 한 달", "두 사람이 1개월간 진행");
+        reject("한 사람이 한 달간 검토", "두 명이 1개월간 검토");
+        reject("한 사람, 두 달", "1개월, 2명");
+        reject("서버 1번 점검", "서버 1회 점검");
+        reject("한 주 뒤에 재검토", "두 주 뒤에 재검토");
+    }
+
+    #[test]
+    fn deadline_spacing_does_not_join_dates_or_change_counts() {
+        let check = |source: &str, due: &str| {
+            let mut req = draft();
+            req["lines"] = json!([source]);
+            let data = json!({"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":[],
+                "tasks":[{"work":"일정 확인","owner":"","due":due}]});
+            dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+        };
+        for (source, due) in [
+            ("다음에 한번만 일정 확인", "다음에 한 번"),
+            ("다음에 한 번 일정 확인", "다음에 한번"),
+            ("다음에 한번만 일정 확인", "다음에 한번"),
+        ] {
+            let result = check(source, due).unwrap();
+            assert!(result["minutes"].as_str().unwrap().contains(due));
+        }
+        for (source, due) in [
+            ("다음에 한번 확인", "다음에 두 번"),
+            ("내일 한번 확인", "다음에 한 번"),
+            ("다음에 한\n번 확인", "다음에 한번"),
+            ("다음에 한번 오전 9시 30분, 오전 9시", "다음에 한 번 오전 9시"),
+            ("다음에 한번 1 2일, 12일", "다음에 한 번 12일"),
+            ("두 달 뒤 확인", "2개월 뒤"),
+        ] {
+            assert!(check(source, due).unwrap_err().contains("기한"), "{due}");
+        }
     }
 
     fn schedule(when: &str, due: &str) -> Result<Value, String> {

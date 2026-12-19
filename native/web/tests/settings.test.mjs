@@ -13,17 +13,20 @@ const jira = {
   hasToken: true,
 }
 
-test('DeepSeek 1214 is selectable without replacing the existing LLMs or an empty list', () => {
+test('DeepSeek 1214 is the default and respects a saved selection or an empty list', () => {
   const settings = new Settings()
   const id = 'DeepSeek-V4.1-Flash-1214'
-  assert.deepEqual(defaults, [
-    'DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4', id,
-  ])
-  settings.render({ model: id }, '')
   assert.equal(settings.snapshot().selected, id)
-  settings.render({ model: defaults[1] }, '')
-  assert.deepEqual(settings.snapshot().active, defaults)
-  assert.equal(settings.snapshot().selected, defaults[1])
+  assert.deepEqual(defaults, [
+    id, 'DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4',
+  ])
+  settings.render({ model: '' }, '')
+  assert.equal(settings.snapshot().selected, id)
+  for (const model of defaults) {
+    settings.render({ model }, '')
+    assert.deepEqual(settings.snapshot().active, defaults)
+    assert.equal(settings.snapshot().selected, model)
+  }
   settings.render({ model: '', modelIDs: '' }, '')
   assert.deepEqual(settings.snapshot().active, [])
   assert.equal(settings.snapshot().selected, '')
