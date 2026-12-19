@@ -15,6 +15,8 @@ mod desktop;
 mod documents;
 mod jira;
 mod llm;
+#[cfg(any(test, target_os = "macos"))]
+mod update;
 #[cfg(target_os = "macos")]
 mod platform;
 #[cfg(not(target_os = "macos"))]
@@ -608,7 +610,7 @@ mod tests {
         };
         let mut app = open();
         assert_eq!(app.opts["quality"], "balanced");
-        for mode in ["fast", "balanced", "light", "standard", "high"] {
+        for mode in ["fast", "qwen", "balanced", "light", "standard", "high"] {
             app.dispatch(&json!({"action":"opt", "key":"quality", "value":mode})).unwrap();
             app = open();
             assert_eq!(app.opts["quality"], mode);
