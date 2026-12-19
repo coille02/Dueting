@@ -212,12 +212,16 @@ impl<'a> Quantities<'a> {
         let Ok(phrase) = Regex::new(&pattern) else {
             return false;
         };
-        phrase.find_iter(self.source).any(|m| {
-            self.boundary(m.start())
-                && self.boundary(m.end())
-                // A final 번 must not match the prefix of 번호 or 번역.
-                && (end < text.len() || valid_ending(&self.source[m.end()..]))
-        })
+        for m in phrase.find_iter(self.source) {
+            // A final 번 must not match the prefix of 번호 or 번역.
+            if end == text.len() && !valid_ending(&self.source[m.end()..]) {
+                continue;
+            }
+            if self.boundary(m.start()) && self.boundary(m.end()) {
+                return true;
+            }
+        }
+        false
     }
 }
 
