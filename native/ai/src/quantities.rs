@@ -184,30 +184,39 @@ impl<'a> Quantities<'a> {
             .all(|q| self.values.contains(&(q.value, q.unit)))
     }
 
+    fn boundary(&self, offset: usize) -> bool {
+        let next = self.spans.partition_point(|span| span.end <= offset);
+        self.spans.get(next).is_none_or(|span| offset <= span.start)
+    }
+
     pub(crate) fn contains_literal(&self, text: &str) -> bool {
-        let boundary = |offset| {
-            let next = self.spans.partition_point(|span| span.end <= offset);
-            self.spans.get(next).is_none_or(|span| offset <= span.start)
-        };
         self.source
             .match_indices(text)
-            .any(|(start, _)| boundary(start) && boundary(start + text.len()))
+            .any(|(start, _)| self.boundary(start) && self.boundary(start + text.len()))
     }
 
     pub(crate) fn contains_deadline(&self, text: &str) -> bool {
-        if self.contains_literal(text) {
-            return true;
-        }
-        // Change only the proposed spelling so offsets still refer to the original source.
+        // Only the space inside 한 번 can vary. Keep offsets in the original source.
         static ONCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b한 ?번").unwrap());
-        ONCE.find_iter(text).any(|m| {
-            if !valid_ending(&text[m.end()..]) {
-                return false;
-            }
-            let spelling = if m.as_str() == "한번" { "한 번" } else { "한번" };
-            let mut alternate = text.to_owned();
-            alternate.replace_range(m.range(), spelling);
-            self.contains_literal(&alternate)
+        let mut pattern = String::new();
+        let mut end = 0;
+        for m in ONCE.find_iter(text).filter(|m| valid_ending(&text[m.end()..])) {
+            pattern.push_str(&regex::escape(&text[end..m.start()]));
+            pattern.push_str(r"\b한 ?번");
+            end = m.end();
+        }
+        if end == 0 {
+            return self.contains_literal(text);
+        }
+        pattern.push_str(&regex::escape(&text[end..]));
+        let Ok(phrase) = Regex::new(&pattern) else {
+            return false;
+        };
+        phrase.find_iter(self.source).any(|m| {
+            self.boundary(m.start())
+                && self.boundary(m.end())
+                // A final 번 must not match the prefix of 번호 or 번역.
+                && (end < text.len() || valid_ending(&self.source[m.end()..]))
         })
     }
 }
