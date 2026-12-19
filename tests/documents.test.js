@@ -41,6 +41,23 @@ test('raw exports isolate the selected recognizer and never fill in missing word
   }
 });
 
+test('intentional Cohere-only output is distinct from unanswered Qwen segments', () => {
+  const mixed = { rows: [
+    {start: 0, a:'단독', b:'', text:'단독', status:'solo', bSkipped:true},
+    {start: 8, a:'확인', b:'', text:'확인', status:'single'},
+    {start: 15, a:'대조', b:'대조', text:'대조', status:'match'}
+  ] };
+  for (const format of ['md', 'jira']) {
+    const final = render(mixed, 'final', format);
+    assert.doesNotMatch(final, /00:00:00 · 재확인/);
+    assert.match(final, /00:00:08 · 재확인/);
+    const second = render(mixed, 'b', format);
+    assert.doesNotMatch(second, /00:00:00|단독/);
+    assert.match(second, /00:00:08[\s\S]+인식 결과 없음[\s\S]+00:00:15/);
+    assert.equal(render({rows: mixed.rows.slice(0, 1)}, 'b', format), '');
+  }
+});
+
 test('local Markdown keeps the user’s own formatting, whitespace and tabs', () => {
   assert.equal(render(session, 'minutes', 'md'), '# 회의록 · 운영 회의\n\n' + session.minutes + '\n');
   const minutes = '  **직접 작성**  \n\n- [문서](회의.md)\n\t- 상세\n\n';

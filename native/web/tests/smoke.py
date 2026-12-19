@@ -77,12 +77,24 @@ def run():
                     glossary="", baseURL="https://ai.example.test/v1")
         jira = dict(mode="off")
 
-        def prefs():
-            send("prefs", opts=opts, keySource="키체인", ready=dict(a=True, b=True), jira=jira)
+        def prefs(a=True, b=True):
+            send("prefs", opts=opts, keySource="키체인", ready=dict(a=a, b=b), jira=jira)
 
         expect("boot")
         send("state", session={}, history=[])
         assert "9.00 GB" in page.inner_text("#homeConfig")
+        assert page.is_checked("#homeConfig input[value=balanced]")
+        page.check("#homeConfig input[value=fast]")
+        expect("opt", key="quality", value="fast")
+        opts["quality"] = "fast"
+        prefs(False, False)
+        assert "4.30 GB" in page.inner_text("#homeConfig")
+        go("prepare", "#homeConfig")
+        expect("prepare", value="")
+        prefs(b=False)
+        assert page.locator("#homeConfig .modelName").count() == 1
+        assert not page.locator("#homeConfig [data-go=prepare]").count()
+        opts["quality"] = "high"
         prefs()
         for job in ("prepare", "transcribe", "review", "import", "n8nSetup"):
             send("busy", job=job)
@@ -118,18 +130,36 @@ def run():
         page.click("#modelsFetch")
         expect("modelsFetch")
         send("busy", job="modelsFetch")
-        send("modelList", ids=["team/fast", "extra", "extra", "<script>"])
+        send("modelList", ids=["team/fast", "extra", "extra", "<script>", new_model])
         send("busy", job="")
-        assert page.locator("#modelPicker option").all_text_contents() == ["extra"]
-        page.click("#modelPick")
+        assert page.locator("#modelPicker option").all_text_contents() == [
+            "등록됨 · team/fast", "신규 · extra", f"사용 중 · {new_model}"]
+        page.fill("#modelSearch", "1214")
+        assert page.is_disabled("#modelPick")
+        page.fill("#modelSearch", "missing")
+        assert not page.is_visible("#modelPicker")
+        assert "일치하는 모델이 없습니다" in page.inner_text("#modelResults")
+        page.fill("#modelSearch", " ExTrA ")
+        assert page.input_value("#modelPicker") == "extra"
+        assert page.inner_text("#modelMatches") == "1 / 3개"
+        expect()  # A search never transmits the query or changes the active model.
+        page.press("#modelSearch", "Enter")
         expect("modelAdd", value="extra")
-        opts.update(modelIDs="team/fast\nextra", model="extra")
+        opts.update(modelIDs=opts["modelIDs"] + "\nextra", model="extra")
         prefs()
         assert page.input_value("#model") == "extra"
-        page.select_option("#model", "team/fast")
+        page.fill("#modelSearch", "TEAM/")
+        page.click("#modelPick")
         expect("opt", key="model", value="team/fast")
         opts["model"] = "team/fast"
         prefs()
+        assert page.is_disabled("#modelPick")
+        page.click("#modelsFetch")
+        expect("modelsFetch")
+        assert not page.locator("#modelResults").count()
+        send("busy", job="modelsFetch")
+        send("busy", job="")
+        assert not page.locator("#modelResults").count()
         page.click("#modelRemove")
         expect("modelRemove", value="team/fast")
 
@@ -178,6 +208,60 @@ def run():
         row = dict(id=0, start=0, end=5, a="15대", b="50대", text="15대", status="check", reason="숫자 확인")
         doc = dict(id="sample", title="운영 회의", state="done", created=1700000000, quality="high",
                    language="ko", duration=5, rows=[row], peaks=[.1, .5])
+        send("state", session=dict(doc, state="ready", rows=[]), history=[])
+        page.check("#docConfig input[value=balanced]")
+        expect("opt", key="quality", value="balanced")
+        opts["quality"] = "balanced"
+        prefs(b=False)
+        assert "A만 설치" in page.inner_text("#docConfig")
+        assert page.is_visible("#docConfig [data-go=prepare]")
+        page.check("#docConfig input[value=fast]")
+        expect("opt", key="quality", value="fast")
+        opts["quality"] = "fast"
+        prefs(b=False)
+        assert not page.locator("#docConfig [data-go=prepare]").count()
+        go("transcribe", "#docConfig")
+        expect("transcribe", value="")
+        solo = dict(row, a="시작합니다", b="", bSkipped=True, text="시작합니다", status="solo", reason="단독")
+        send("state", session=dict(doc, quality="fast", rows=[solo]), history=[])
+        assert "Qwen" not in page.inner_text("#docHead")
+        assert page.inner_text("#rows .tag") == "단독 전사"
+        assert page.inner_text("[data-filter=pending]") == "재확인 0"
+        assert page.locator("#rows .candidate").count() == 1
+        assert not page.locator("#rows mark, #tools [data-go=review]").count()
+        go("minutes", "#docTools")
+        assert page.is_disabled("#sourceKind option[value=b]")
+        go("leaveMinutes")
+        empty = dict(solo, a="", text="", status="empty")
+        send("state", session=dict(doc, quality="fast", rows=[empty]), history=[])
+        assert page.inner_text("[data-filter=pending]") == "재확인 1"
+        send("state", session=dict(doc, quality="fast", rows=[solo]), history=[])
+        page.select_option("#tools [data-opt=quality]", "balanced")
+        expect("opt", key="quality", value="balanced")
+        opts["quality"] = "balanced"
+        prefs()
+        assert "Qwen" not in page.inner_text("#docHead")
+        go("transcribe", "#tools")
+        expect("transcribe", value="")
+        mixed = dict(doc, quality="balanced", duration=10, rows=[solo, dict(row, id=1, start=5, end=10)])
+        send("state", session=mixed, history=[])
+        assert page.inner_text("[data-filter=pending]") == "재확인 1"
+        go("minutes", "#docTools")
+        page.select_option("#sourceKind", "b")
+        second = page.input_value("#documentText")
+        assert "50대" in second and "인식 결과 없음" not in second
+        go("leaveMinutes")
+        page.click("[data-filter=pending]")
+        assert page.locator("#rows .segment").count() == 1
+        assert page.locator("#rows .candidate").count() == 2
+        page.fill("#query", "15")
+        send("state", session=dict(doc, quality="light"), history=[])
+        assert page.input_value("#query") == ""
+        assert page.locator("[data-filter=all].on").count() == 1
+        assert "Nano" in page.inner_text("#docHead")
+        assert "Qwen3-ASR 0.6B" in page.inner_text("#docHead")
+        opts["quality"] = "high"
+        prefs()
         send("state", session=doc, history=[doc])
         go("review")
         expect("review", value="")

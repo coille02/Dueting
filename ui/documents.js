@@ -111,14 +111,15 @@
     if (!Array.isArray(session.rows) || !session.rows.length) return '';
     const selected = kind === 'final';
     for (const row of session.rows) {
-      const flag = selected && !['match', 'manual'].includes(row.status) ? ' · 재확인' : '';
+      if (kind === 'b' && row.bSkipped) continue;
+      const flag = selected && !['match', 'manual', 'solo'].includes(row.status) ? ' · 재확인' : '';
       const tag = clock(row.start) + flag;
       const text = clean(row[selected ? 'text' : kind]).trim();
       const empty = jira ? '(인식 결과 없음)' : '[인식 결과 없음]';
       const body = text ? text.split('\n').map(literal).join('\n') : empty;
       blocks.push((jira ? '*' + tag + '*\n' : '**' + tag + '**  \n') + body);
     }
-    return blocks.join('\n\n') + '\n';
+    return blocks.length === 1 ? '' : blocks.join('\n\n') + '\n';
   }
 
   const docs = Object.freeze({minutesTemplate, template, render});

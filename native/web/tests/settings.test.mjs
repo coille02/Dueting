@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Settings, credentialRequest, defaults, models, validSecret } from '../src/settings.ts'
+import { Settings, credentialRequest, defaults, modelHint, models, searchModels, validSecret } from '../src/settings.ts'
 
 const endpoint = 'https://ai.example.test'
 const jira = {
@@ -40,11 +40,88 @@ test('server model candidates are filtered, de-duplicated and scoped to the auth
   settings.fetched(['x'])
   assert.equal(settings.snapshot().candidates, null)
   settings.render(options, '키체인')
+  settings.receive({ type: 'busy', job: 'modelsFetch' })
   settings.fetched([null, custom, 'invalid id', 'dup', 'dup', '<script>', 'x'.repeat(201)])
+  settings.receive({ type: 'busy', job: '' })
   assert.deepEqual(settings.snapshot().candidates, [custom, 'dup'])
   assert.deepEqual(settings.snapshot().active, ['a', custom])
   assert.equal(models(Array.from({ length: 501 }, (_, i) => 'model' + i)).length, 500)
   settings.render({ ...options, baseURL: 'https://other.example.test' }, '키체인')
+  assert.equal(settings.snapshot().candidates, null)
+})
+
+test('search keeps original IDs, matches literal substrings and selects existing or new models', () => {
+  const settings = new Settings()
+  const id = 'Vendor/Custom+Model.v2'
+  settings.render({ baseURL: endpoint, model: defaults[0] }, '키체인')
+  settings.receive({ type: 'busy', job: 'modelsFetch' })
+  settings.fetched([defaults[1], id, defaults[0]])
+  assert.equal(settings.chooseCandidate(id), null)
+  settings.receive({ type: 'busy', job: '' })
+  const { candidates } = settings.snapshot()
+  assert.deepEqual(searchModels(candidates, '  DeEpSEEK  '), [defaults[1], defaults[0]])
+  assert.deepEqual(searchModels(candidates, 'CUSTOM+'), [id])
+  assert.deepEqual(searchModels(candidates, '.*'), [])
+  assert.deepEqual(searchModels(candidates, ''), candidates)
+  assert.deepEqual(settings.chooseCandidate(id), { action: 'modelAdd', value: id })
+  assert.deepEqual(settings.chooseCandidate(defaults[1]), { action: 'opt', key: 'model', value: defaults[1] })
+  assert.equal(settings.chooseCandidate(defaults[0]), null)
+  assert.equal(settings.chooseCandidate('not-listed'), null)
+  assert.equal(settings.snapshot().selected, defaults[0])
+})
+
+test('specialized model hints leave the exact server IDs selectable', () => {
+  const ids = ['vendor/Model-OCR', 'Team-Embedding-8B', 'embeddings/v2', 'democracy', 'chat']
+  assert.deepEqual(ids.map(modelHint), ['OCR', '임베딩', '임베딩', '', ''])
+  assert.deepEqual(models(ids), ids)
+})
+
+test('full registries can switch to an existing ID but cannot add a new one', () => {
+  const settings = new Settings()
+  const ids = Array.from({ length: 500 }, (_, i) => 'team/' + i)
+  settings.render({ baseURL: endpoint, model: ids[0], modelIDs: ids.join('\n') }, '키체인')
+  settings.receive({ type: 'busy', job: 'modelsFetch' })
+  settings.fetched([ids[1], 'other'])
+  settings.receive({ type: 'busy', job: '' })
+  assert.equal(settings.chooseCandidate('other'), null)
+  assert.deepEqual(settings.chooseCandidate(ids[1]), { action: 'opt', key: 'model', value: ids[1] })
+})
+
+test('failed refresh, stale responses, endpoint and credential changes invalidate the server list', () => {
+  const settings = new Settings()
+  const options = { baseURL: endpoint, model: defaults[0] }
+  const begin = () => settings.receive({ type: 'busy', job: 'modelsFetch' })
+  const finish = () => settings.receive({ type: 'busy', job: '' })
+  const load = () => {
+    begin()
+    settings.fetched(['new'])
+    finish()
+    assert.deepEqual(settings.snapshot().candidates, ['new'])
+  }
+  settings.render(options, '키체인')
+  load()
+  begin()
+  finish()
+  settings.fetched(['late'])
+  assert.equal(settings.snapshot().candidates, null)
+  assert.equal(settings.chooseCandidate('new'), null)
+  load()
+  settings.render(options, '환경 변수')
+  assert.equal(settings.snapshot().candidates, null)
+  begin()
+  settings.render({ ...options, baseURL: 'https://second.example.test' }, '환경 변수')
+  settings.fetched(['stale'])
+  finish()
+  assert.equal(settings.snapshot().candidates, null)
+  settings.render(options, '키체인')
+  load()
+  settings.clearCandidates()
+  assert.equal(settings.snapshot().candidates, null)
+  load()
+  settings.render({ ...options, caFile: 'custom.pem' }, '키체인')
+  assert.equal(settings.snapshot().candidates, null)
+  load()
+  settings.render(options, '')
   assert.equal(settings.snapshot().candidates, null)
 })
 

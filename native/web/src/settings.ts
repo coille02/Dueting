@@ -1,5 +1,5 @@
 export type Command = { action: string; [key: string]: unknown }
-export type Options = { baseURL?: string; model: string; modelIDs?: string }
+export type Options = { baseURL?: string; caFile?: string; model: string; modelIDs?: string }
 export type JiraSettings = {
   mode?: 'off' | 'direct' | 'n8n'
   baseURL?: string
@@ -27,6 +27,19 @@ export const validModel = (id: unknown): id is string =>
 
 export function models(ids: unknown[]): string[] {
   return [...new Set(ids.filter(validModel))].slice(0, limit)
+}
+
+export function searchModels(ids: string[], query: string): string[] {
+  const term = query.trim().toLowerCase()
+  return term ? ids.filter(id => id.toLowerCase().includes(term)) : ids
+}
+
+// The discovery API supplies names, not a capabilities manifest.
+export function modelHint(id: string) {
+  const parts = id.toLowerCase().split(/[^a-z0-9]+/)
+  if (parts.includes('ocr')) return 'OCR'
+  if (parts.includes('embedding') || parts.includes('embeddings')) return '임베딩'
+  return ''
 }
 
 export function validSecret(action: CredentialAction, secret: string) {
@@ -59,6 +72,9 @@ type View = {
 // store, React state, browser storage or a replayable command history.
 export class Settings {
   private endpoint = ''
+  private keySource = ''
+  private caFile = ''
+  private listing = false
   private jira: JiraSettings = {}
   private listeners = new Set<() => void>()
   private view: View = {
@@ -80,21 +96,43 @@ export class Settings {
 
   receive(event: { type: string; jira?: JiraSettings; job?: string }) {
     if (event.type === 'prefs') this.jira = event.jira || {}
-    if (event.type === 'busy') this.update({ busy: Boolean(event.job) })
+    if (event.type === 'busy') {
+      this.listing = event.job === 'modelsFetch' && this.view.canQuery
+      this.update({ busy: Boolean(event.job), candidates: this.listing ? null : this.view.candidates })
+    }
   }
 
   render = (opts: Options, keySource: string) => {
     const endpoint = opts.baseURL || ''
+    const caFile = opts.caFile || ''
     const canQuery = Boolean(endpoint && keySource)
-    const candidates = canQuery && this.endpoint === endpoint ? this.view.candidates : null
+    const sameServer = canQuery && this.endpoint === endpoint &&
+      this.keySource === keySource && this.caFile === caFile
+    if (!sameServer) this.listing = false
     const active = opts.modelIDs === undefined ? defaults : models(opts.modelIDs.split(/\r?\n/))
     const selected = active.includes(opts.model) ? opts.model : (active[0] || '')
     this.endpoint = endpoint
-    this.update({ active, selected, candidates, canQuery })
+    this.keySource = keySource
+    this.caFile = caFile
+    this.update({ active, selected, candidates: sameServer ? this.view.candidates : null, canQuery })
+  }
+
+  clearCandidates() {
+    this.listing = false
+    this.update({ candidates: null })
   }
 
   fetched = (ids: unknown[]) => {
-    if (this.view.canQuery) this.update({ candidates: models(Array.isArray(ids) ? ids : []) })
+    if (!this.listing) return
+    this.listing = false
+    this.update({ candidates: models(Array.isArray(ids) ? ids : []) })
+  }
+
+  chooseCandidate(id: string): Command | null {
+    const { active, selected, candidates, busy } = this.view
+    if (busy || selected === id || !candidates?.includes(id)) return null
+    if (active.includes(id)) return { action: 'opt', key: 'model', value: id }
+    return active.length < limit ? { action: 'modelAdd', value: id } : null
   }
 
   open(action: CredentialAction): boolean {

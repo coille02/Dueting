@@ -60,6 +60,24 @@ fn local_comparison_preserves_originals() {
 }
 
 #[test]
+fn skipped_qwen_is_not_a_disagreement_or_an_ai_review_candidate() {
+    let mut req = request("review");
+    let rows = vec![
+        json!({"a":"이번 회의에서 논의했습니다.", "b":"", "bSkipped":true}),
+        json!({"a":"", "b":"", "bSkipped":true}),
+        row("응답 없음", ""),
+    ];
+    let result = compare(&rows);
+    assert_eq!(result[0]["text"], rows[0]["a"]);
+    assert_eq!(result[0]["status"], "solo");
+    assert_eq!(result[1]["status"], "empty");
+    assert_eq!(result[2]["status"], "single");
+    req["rows"] = json!(result);
+    let reviewed = dispatch(&req, &|_| {}, &offline).unwrap();
+    assert_eq!(reviewed["rows"], req["rows"]);
+}
+
+#[test]
 fn risky_differences_stay_local() {
     let pairs = [
         ("화요일 11시", "화요일 17시"),
@@ -170,6 +188,69 @@ fn discovery_has_no_meeting_data_and_returns_only_unique_valid_ids() {
     })
     .unwrap();
     assert_eq!(result, json!({"models":["Model/test","ModelB"]}));
+}
+
+#[test]
+fn gateway_auth_failures_use_fixed_messages_and_only_match_explicit_codes() {
+    let auth = "사내 API 키와 모델 사용 권한을 확인하세요.";
+    let rejected = "사내 API 요청이 거절되었습니다. 접속 환경과 모델 설정을 확인하세요.";
+    for listing in [true, false] {
+        for body in [
+            r#"{"code":"API_UNAUTHORIZED","message":"private details"}"#,
+            r#"{"error":{"code":"API_UNAUTHORIZED","message":"private details"}}"#,
+            r#"{"errorCode":"API_UNAUTHORIZED"}"#,
+            r#"{"error_code":"API_UNAUTHORIZED"}"#,
+            r#"{"error":"API_UNAUTHORIZED"}"#,
+        ] {
+            assert_eq!(api::response_body(400, listing, body.as_bytes()), Err(auth));
+        }
+        for body in [
+            r#"{"code":"API_INVALID_REQUEST","message":"API_UNAUTHORIZED"}"#,
+            r#"{"code":"API_UNAUTHORIZED_PROXY"}"#,
+            r#"{"code":"API_UNAUTHORIZED","code":"other"}"#,
+            r#"{"data":{"code":"API_UNAUTHORIZED"}}"#,
+            "API_UNAUTHORIZED",
+        ] {
+            assert_eq!(
+                api::response_body(400, listing, body.as_bytes()),
+                Err(rejected)
+            );
+        }
+        let body = br#"{"code":"API_UNAUTHORIZED"}"#.as_slice();
+        assert_eq!(api::response_body(500, listing, body), Err(rejected));
+        assert_eq!(api::response_body(200, listing, body), Ok(body.to_vec()));
+    }
+    let oversized = format!(
+        r#"{{"code":"API_UNAUTHORIZED","message":"{}"}}"#,
+        "x".repeat(8192)
+    );
+    assert_eq!(
+        api::response_body(400, true, oversized.as_bytes()),
+        Err(rejected)
+    );
+}
+
+#[test]
+fn openai_model_list_and_selection_use_the_same_api_base() {
+    let mut req = request("modelsFetch");
+    req["opts"]["baseURL"] = "https://ai.example.org/v1/".into();
+    let listed = dispatch(&req, &|_| {}, &|session, body| {
+        assert!(body.is_none());
+        assert_eq!(session.url.as_str(), "https://ai.example.org/v1/models");
+        Ok(json!({"object":"list", "data":[
+            {"object":"model", "id":"team/fast", "created":1234, "owned_by":"team"},
+            {"object":"model", "id":"team/review", "owned_by":"team"}
+        ]}).to_string().into_bytes())
+    }).unwrap();
+    assert_eq!(listed["models"], json!(["team/fast", "team/review"]));
+    req["job"] = "ping".into();
+    req["opts"]["model"] = listed["models"][1].clone();
+    req["opts"]["modelIDs"] = "team/fast\nteam/review".into();
+    dispatch(&req, &|_| {}, &|session, body| {
+        assert_eq!(session.url.as_str(), "https://ai.example.org/v1/chat/completions");
+        assert_eq!(body.unwrap()["model"], "team/review");
+        Ok(votes("A"))
+    }).unwrap();
 }
 
 #[test]

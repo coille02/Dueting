@@ -13,6 +13,9 @@ pub const DEFAULT_MODELS: [&str; 4] = [
 ];
 pub const MAX_MODELS: usize = 500;
 const MAX_RESPONSE: usize = 512 * 1024;
+const MAX_ERROR: usize = 8 * 1024;
+const UNAUTHORIZED: &str = "사내 API 키와 모델 사용 권한을 확인하세요.";
+const REJECTED: &str = "사내 API 요청이 거절되었습니다. 접속 환경과 모델 설정을 확인하세요.";
 const BAD_URL: &str = "HTTPS 기본 URL을 확인하세요. /chat/completions는 앱이 붙입니다.";
 const BAD_CA: &str = "신뢰할 CA 인증서 파일을 확인하세요.";
 const NETWORK: &str = "사내 API에 연결하지 못했습니다. 사내망이나 VPN을 확인하세요.";
@@ -216,22 +219,40 @@ pub(super) fn https(session: &Session, payload: Option<Value>) -> Safe<Vec<u8>> 
                 NETWORK
             }
         })?;
-    match response.status().as_u16() {
-        200 => (),
+    response_body(response.status().as_u16(), listing, response)
+}
+
+pub(super) fn response_body(status: u16, listing: bool, body: impl Read) -> Safe<Vec<u8>> {
+    let limit = match status {
+        200 => MAX_RESPONSE,
+        400 => MAX_ERROR,
         404 | 405 | 501 if listing => {
             return Err("서버에서 모델 목록을 조회할 수 없습니다. 모델 ID를 직접 추가하세요.")
         }
-        401 | 403 => return Err("사내 API 키와 모델 사용 권한을 확인하세요."),
+        401 | 403 => return Err(UNAUTHORIZED),
         429 => return Err("사내 API 호출 한도에 도달했습니다. 잠시 후 다시 시도하세요."),
-        _ => return Err("사내 API 요청이 거절되었습니다. 접속 환경과 모델 설정을 확인하세요."),
-    }
+        _ => return Err(REJECTED),
+    };
     let mut bytes = Vec::new();
-    response
-        .take((MAX_RESPONSE + 1) as u64)
+    body.take((limit + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| NETWORK)?;
-    if bytes.len() > MAX_RESPONSE {
-        return Err("사내 모델 응답이 너무 큽니다.");
+    if bytes.len() > limit {
+        return Err(if status == 400 {
+            REJECTED
+        } else {
+            "사내 모델 응답이 너무 큽니다."
+        });
+    }
+    if status == 400 {
+        let error = strict::parse(&bytes).ok_or(REJECTED)?;
+        let code = ["/code", "/errorCode", "/error_code", "/error/code", "/error"]
+            .into_iter()
+            .find_map(|path| error.pointer(path).and_then(Value::as_str));
+        return Err(match code {
+            Some("API_UNAUTHORIZED") => UNAUTHORIZED,
+            _ => REJECTED,
+        });
     }
     Ok(bytes)
 }

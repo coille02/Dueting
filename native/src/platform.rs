@@ -39,7 +39,7 @@ pub fn choose_ca() -> Option<String> {
 }
 pub fn models() -> Option<String> {
     FileDialog::new()
-        .set_title("두 모델이 들어 있는 상위 폴더 선택")
+        .set_title("전사 모델이 들어 있는 상위 폴더 선택")
         .pick_folder()?
         .into_os_string()
         .into_string()
