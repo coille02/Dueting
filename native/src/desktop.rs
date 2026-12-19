@@ -1,6 +1,5 @@
-// Serialize edits and disk/network work on one worker. Cancel never waits on it.
 use super::*;
-use std::sync::{atomic::AtomicUsize, mpsc};
+use std::sync::{atomic::AtomicUsize, mpsc, Mutex};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 enum Message {
@@ -32,6 +31,52 @@ fn dispatch(message: Value, state: tauri::State<'_, Arc<Bridge>>) -> Result<(), 
     Ok(())
 }
 
+type Updates = Mutex<Option<update::Release>>;
+const UPDATE_BUSY: &str = "업데이트 작업을 마치고 다시 시도하세요.";
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Res<Option<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let updates = app.state::<Updates>();
+        let mut slot = updates.try_lock().map_err(|_| UPDATE_BUSY)?;
+        *slot = None;
+        *slot = update::check()?;
+        Ok(slot.as_ref().map(|r| r.tag.clone()))
+    })
+    .await
+    .map_err(|_| UPDATE_BUSY)?
+}
+
+#[tauri::command]
+async fn download_update(app: tauri::AppHandle, tag: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let updates = app.state::<Updates>();
+        let slot = updates.try_lock().map_err(|_| UPDATE_BUSY)?;
+        let release = slot
+            .as_ref()
+            .filter(|r| r.tag == tag)
+            .ok_or("업데이트를 다시 확인하세요.")?;
+        let cache = app
+            .path()
+            .app_cache_dir()
+            .map_err(|_| "캐시 폴더를 열 수 없습니다.")?;
+        let dmg = release.download(&cache.join("Updates"))?;
+        platform::open(dmg.to_str().ok_or("설치 파일 경로를 읽을 수 없습니다.")?)
+    })
+    .await
+    .map_err(|_| UPDATE_BUSY)?
+}
+
+#[tauri::command]
+fn open_releases(updates: tauri::State<'_, Updates>) -> Res<()> {
+    let page = updates
+        .try_lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(update::Release::page))
+        .unwrap_or(update::releases_page()?);
+    platform::open(&page)
+}
+
 pub fn run() {
     let smoke = std::env::args().nth(1).as_deref() == Some("--ui-test");
     let (tx, rx) = mpsc::channel();
@@ -44,7 +89,13 @@ pub fn run() {
     let worker = bridge.clone();
     let app = tauri::Builder::default()
         .manage(bridge.clone())
-        .invoke_handler(tauri::generate_handler![dispatch])
+        .manage(Updates::default())
+        .invoke_handler(tauri::generate_handler![
+            dispatch,
+            check_update,
+            download_update,
+            open_releases
+        ])
         .setup(move |app| {
             let handle = app.handle().clone();
             let events = handle.clone();

@@ -60,7 +60,7 @@ fn local_comparison_preserves_originals() {
 }
 
 #[test]
-fn skipped_qwen_is_not_a_disagreement_or_an_ai_review_candidate() {
+fn a_single_decoder_does_not_trigger_disagreement_or_ai_review() {
     let mut req = request("review");
     let rows = vec![
         json!({"a":"이번 회의에서 논의했습니다.", "b":"", "bSkipped":true}),
@@ -71,6 +71,10 @@ fn skipped_qwen_is_not_a_disagreement_or_an_ai_review_candidate() {
     assert_eq!(result[0]["text"], rows[0]["a"]);
     assert_eq!(result[0]["status"], "solo");
     assert_eq!(result[1]["status"], "empty");
+    for row in &result[..2] {
+        let reason = row["reason"].as_str().unwrap();
+        assert!(!reason.contains("Cohere") && !reason.contains("Qwen"));
+    }
     assert_eq!(result[2]["status"], "single");
     req["rows"] = json!(result);
     let reviewed = dispatch(&req, &|_| {}, &offline).unwrap();

@@ -1,5 +1,6 @@
 import { ModelManager } from './ModelManager'
 import { CredentialPrompt } from './CredentialPrompt'
+import { Updates } from './Updates'
 
 // React mounts the fixed document structure once. The shared controller owns
 // the updates to the transcript, history, waveform and editor DOM below.
@@ -26,7 +27,7 @@ function Workspace() {
       <div className="links">
         <button data-go="demo"><span data-icon="book"></span>대조 예시 보기</button>
         <button data-go="reveal"><span data-icon="folder"></span>저장 폴더 열기</button>
-        <button data-go="settings"><span data-icon="settings"></span>설정<span className="keyhint">⌘ ,</span></button>
+        <button data-go="settings"><span data-icon="settings"></span>설정<span className="updateBadge">새 버전</span><span className="keyhint">⌘ ,</span></button>
       </div>
     </aside>
     <main>
@@ -151,8 +152,14 @@ function Settings() {
             <button className="small primary" data-go="jiraCheck">연결 확인</button></div>
         </div>
       </section>
+      <hr />
+      <Updates />
      </div>
-     <div className="footer"><span>Dueting Rust 2.0.0 · 빌드 7</span><button className="primary" data-go="prefsDone">완료</button></div>
+     <div className="footer">
+       <span>Dueting Rust 2.0.0 · 빌드 8</span>
+       <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
+       <button className="primary" data-go="prefsDone">완료</button>
+     </div>
     </dialog>
   )
 }

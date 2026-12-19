@@ -13,6 +13,8 @@ DIST = Path(__file__).resolve().parents[1] / "dist"
 ORIGIN = "https://dueting.test/"
 MOCK = """
 window.commands = [];
+window.updateCalls = [];
+window.latest = "v2.0.0-preview.5";
 window.__TAURI_INTERNALS__ = {
     transformCallback(fn) {
         window.emit = payload => fn({event: "dueting", id: 1, payload});
@@ -22,6 +24,13 @@ window.__TAURI_INTERNALS__ = {
         if (cmd === "plugin:event|listen" && args.event === "dueting") {
             window.subscribed = true;
             return 1;
+        }
+        if (["check_update", "download_update", "open_releases"].includes(cmd)) {
+            updateCalls.push({cmd, ...args});
+            if (cmd === window.failUpdate) throw new Error("private-error");
+            if (cmd === "check_update") return window.latest;
+            if (cmd === "download_update") return new Promise(resolve => window.finishDownload = resolve);
+            return;
         }
         if (cmd !== "dispatch" || !window.subscribed) throw new Error("Unexpected command");
         commands.push(args.message);
@@ -57,6 +66,60 @@ def mount(page):
     return failures
 
 
+def check_updates(page):
+    failures = mount(page)
+    assert page.evaluate("updateCalls") == []
+    page.click("aside [data-go=settings]")
+    page.click("#prefs .updateLink")
+    assert page.locator("#updates").evaluate("el => el === document.activeElement")
+    automatic = page.get_by_role("checkbox", name="앱을 시작할 때 자동으로 확인")
+    check = page.get_by_role("button", name="업데이트 확인")
+    status = page.locator("#updates [role=status]")
+    assert not automatic.is_checked()
+    page.evaluate("window.latest = null")
+    check.click()
+    status.get_by_text("새 버전이 없습니다").wait_for()
+    page.evaluate("window.failUpdate = 'check_update'")
+    check.click()
+    status.get_by_text("확인할 수 없습니다").wait_for()
+    assert "private-error" not in page.content()
+    page.get_by_role("button", name="릴리스 페이지 열기").click()
+    assert page.evaluate("updateCalls") == [dict(cmd="check_update"), dict(cmd="check_update"),
+                                             dict(cmd="open_releases")]
+    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.5'")
+    check.click()
+    offer = page.get_by_role("button", name="DMG 받기 및 열기")
+    offer.wait_for()
+    page.wait_for_function("""() => {
+        const body = document.querySelector('#prefs .modalBody').getBoundingClientRect()
+        const button = document.querySelector('.updateOffer button').getBoundingClientRect()
+        return button.top >= body.top && button.bottom <= body.bottom
+    }""")
+    automatic.check()
+    page.reload()
+    page.wait_for_selector("aside .updateBadge")
+    assert not page.is_visible("dialog")
+    assert page.evaluate("updateCalls") == [dict(cmd="check_update")]
+    page.click("aside [data-go=settings]")
+    assert automatic.is_checked()
+    assert "v2.0.0-preview.5" in status.inner_text()
+    page.evaluate("window.failUpdate = 'download_update'")
+    page.get_by_role("button", name="DMG 받기 및 열기").click()
+    status.get_by_text("준비하지 못했습니다").wait_for()
+    assert "private-error" not in page.content()
+    page.evaluate("window.failUpdate = null")
+    page.get_by_role("button", name="다시 시도", exact=True).click()
+    assert check.is_disabled() and status.locator("button").is_disabled()
+    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.5")] * 2
+    page.evaluate("finishDownload()")
+    status.get_by_text("응용 프로그램 폴더", exact=False).wait_for()
+    automatic.uncheck()
+    page.reload()
+    page.wait_for_function("window.commands.length === 1")
+    assert page.evaluate("updateCalls") == []
+    assert not failures, failures
+
+
 def run():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROME_BIN"))
@@ -84,6 +147,13 @@ def run():
         send("state", session={}, history=[])
         assert "9.00 GB" in page.inner_text("#homeConfig")
         assert page.is_checked("#homeConfig input[value=balanced]")
+        page.check("#homeConfig input[value=qwen]")
+        expect("opt", key="quality", value="qwen")
+        opts["quality"] = "qwen"
+        prefs(False, False)
+        assert "4.70 GB" in page.inner_text("#homeConfig")
+        assert "Qwen3-ASR 1.7B" in page.inner_text("#homeConfig")
+        assert "Cohere" not in page.inner_text("#homeConfig .modelPair")
         page.check("#homeConfig input[value=fast]")
         expect("opt", key="quality", value="fast")
         opts["quality"] = "fast"
@@ -232,6 +302,11 @@ def run():
         go("minutes", "#docTools")
         assert page.is_disabled("#sourceKind option[value=b]")
         go("leaveMinutes")
+        send("state", session=dict(doc, quality="qwen", rows=[solo]), history=[])
+        assert "Qwen3-ASR 1.7B" in page.inner_text("#docHead")
+        assert "Cohere" not in page.inner_text("#tools")
+        assert "Qwen3-ASR 1.7B" in page.locator("#rows .candidate").text_content()
+        assert not page.locator("#tools [data-go=review]").count()
         empty = dict(solo, a="", text="", status="empty")
         send("state", session=dict(doc, quality="fast", rows=[empty]), history=[])
         assert page.inner_text("[data-filter=pending]") == "재확인 1"
@@ -313,8 +388,9 @@ def run():
         go("publish")
         expect("publish", id="sample", description="h2. 검토 완료", summary="[회의록] 운영 회의",
                target=jira["target"], quick=False)
+        check_updates(browser.new_page(offline=True, viewport={"width": 920, "height": 575}))
         browser.close()
-        print("Compiled Tauri UI, model list, secret prompts, recording, editing and Jira flow passed")
+        print("Compiled Tauri UI, updates, model list, secret prompts, recording, editing and Jira flow passed")
 
 
 if __name__ == "__main__":
