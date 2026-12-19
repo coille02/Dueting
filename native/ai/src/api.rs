@@ -6,10 +6,10 @@ use std::{collections::HashSet, fs, io::Read, sync::LazyLock, time::Duration};
 
 pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
 pub const DEFAULT_MODELS: [&str; 4] = [
+    DEEPSEEK_1214,
     "DeepSeek-V4.1-Flash-NVFP4",
     "GLM-5.3-NVFP4",
     "GLM-5.3-Flash-NVFP4",
-    DEEPSEEK_1214,
 ];
 pub const MAX_MODELS: usize = 500;
 const MAX_RESPONSE: usize = 512 * 1024;

@@ -19,7 +19,7 @@ export type CredentialRequest = {
 }
 
 export const defaults = [
-  'DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4', 'DeepSeek-V4.1-Flash-1214',
+  'DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash-NVFP4', 'GLM-5.3-NVFP4', 'GLM-5.3-Flash-NVFP4',
 ]
 export const limit = 500
 export const validModel = (id: unknown): id is string =>

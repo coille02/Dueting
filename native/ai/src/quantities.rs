@@ -86,16 +86,23 @@ fn quantities(text: &str) -> Vec<Quantity<'_>> {
     for caps in NUMBER.captures_iter(text) {
         let token = caps.get(0).unwrap();
         let rest = &text[token.end()..];
-        let unit = counter(rest);
+        let unit = match counter(rest) {
+            "사람" => "명",
+            "달" => "개월",
+            unit => unit,
+        };
         let sign = caps.name("sign").map_or("", |s| s.as_str().trim());
         let magnitude = if let Some(digits) = caps.name("digits") {
             digits.as_str().to_owned()
         } else {
-            let homonym = rest.starts_with(unit)
-                && matches!(
-                    (token.as_str(), unit),
-                    ("한", "도") | ("세", "대") | ("세", "월") | ("열", "차")
-                );
+            let homonym = match (token.as_str(), unit) {
+                ("한", "일") => true,
+                ("한", "시") => rest.trim_start().starts_with("시대"),
+                ("한", "도") | ("세", "대") | ("세", "월") | ("열", "차") => {
+                    rest.starts_with(unit)
+                }
+                _ => false,
+            };
             if unit.is_empty() || homonym {
                 continue;
             }
@@ -186,6 +193,23 @@ impl<'a> Quantities<'a> {
             .match_indices(text)
             .any(|(start, _)| boundary(start) && boundary(start + text.len()))
     }
+
+    pub(crate) fn contains_deadline(&self, text: &str) -> bool {
+        if self.contains_literal(text) {
+            return true;
+        }
+        // Change only the proposed spelling so offsets still refer to the original source.
+        static ONCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b한 ?번").unwrap());
+        ONCE.find_iter(text).any(|m| {
+            if !valid_ending(&text[m.end()..]) {
+                return false;
+            }
+            let spelling = if m.as_str() == "한번" { "한 번" } else { "한번" };
+            let mut alternate = text.to_owned();
+            alternate.replace_range(m.range(), spelling);
+            self.contains_literal(&alternate)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +241,44 @@ mod tests {
         assert!(!Quantities::new("2만원대").supports("2억원대"));
         assert!(Quantities::new("한 시간 반복").supports("1시간"));
         assert!(Quantities::new("두 시간반").supports("2시간 반"));
+    }
+
+    #[test]
+    fn work_and_era_are_not_dates_or_times() {
+        for text in ["한 일을 확인", "한 일이 없다", "한 일은 기록", "한 시대의 변화"] {
+            assert!(Quantities::new("").supports(text), "{text}");
+            let source = Quantities::new(text);
+            assert!(!source.supports("1일") && !source.supports("1시"), "{text}");
+        }
+        for text in ["1일", "한 시", "한 시간", "한 주", "한 번", "한 사람"] {
+            assert!(!Quantities::new("").supports(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn person_and_month_counters_are_interchangeable_only_in_summaries() {
+        for (source, claim) in [("한 사람", "1명"), ("두 개월", "2달")] {
+            assert!(Quantities::new(source).supports(claim));
+            assert!(Quantities::new(claim).supports(source));
+            assert!(!Quantities::new(source).contains_literal(claim));
+        }
+        let source = Quantities::new("한 사람, 두 개월, 한 번, 세 건, 두 시간");
+        for claim in ["두 명", "한 달", "2달러", "1회", "3개", "120분"] {
+            assert!(!source.supports(claim), "{claim}");
+        }
+    }
+
+    #[test]
+    fn deadline_spacing_is_limited_to_once_and_keeps_original_time_boundaries() {
+        let source = Quantities::new("다음에 한번 오전 9시 30분까지 확인");
+        assert!(source.contains_deadline("다음에 한 번 오전 9시 30분"));
+        assert!(!source.contains_literal("다음에 한 번"));
+        assert!(!source.contains_deadline("다음에 한 번 오전 9시"));
+        assert!(!source.contains_deadline("다음에 두 번"));
+        assert!(Quantities::new("다음에 한 번만").contains_deadline("다음에 한번만"));
+        assert!(!Quantities::new("다음에 한\n번").contains_deadline("다음에 한번"));
+        assert!(!Quantities::new("다음에 한 번 1 2일").contains_deadline("다음에 한번 12일"));
+        assert!(!Quantities::new("한 번역가").contains_deadline("한번역가"));
     }
 
     #[test]

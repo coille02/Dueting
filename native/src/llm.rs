@@ -83,9 +83,7 @@ impl Controller {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| MODELS.join("\n"));
-        let requested = saved["active"]
-            .as_str()
-            .unwrap_or_else(|| s(&self.opts, "model"));
+        let requested = saved["active"].as_str().unwrap_or(MODELS[0]);
         let active = if list.lines().any(|id| id == requested) {
             requested
         } else {
@@ -294,6 +292,27 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_new_server_uses_the_default_without_replacing_other_server_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(
+            tmp.path().to_owned(),
+            Arc::new(|_| {}),
+            Arc::new(false.into()),
+        )
+        .unwrap();
+        let select = |app: &mut Controller, key: &str, value: &str| {
+            app.dispatch(&json!({"action":"opt", "key":key, "value":value})).unwrap();
+        };
+        select(&mut app, "baseURL", "https://a.invalid");
+        select(&mut app, "model", "GLM-5.3-Flash-NVFP4");
+        select(&mut app, "baseURL", "https://b.invalid");
+        assert_eq!(app.opts["model"], DEEPSEEK_1214);
+        select(&mut app, "baseURL", "https://a.invalid");
+        assert_eq!(app.opts["model"], "GLM-5.3-Flash-NVFP4");
+    }
 
     #[test]
     fn defaults_and_user_model_ids_follow_the_api_format() {
