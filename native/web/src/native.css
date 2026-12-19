@@ -4,7 +4,15 @@
 #modelManager summary { color: var(--dark); font-weight: 600 }
 #modelManager .inline { margin: 10px 0 5px }
 #modelInput { flex: 1; font: 12px ui-monospace, monospace; padding: 8px 10px }
-#modelPicker { flex: 1; min-width: 0 }
+#modelManager > .inline, #modelResults { margin-bottom: 10px }
+#modelResults { padding: 1px 12px 6px; border: 1px solid var(--line); border-radius: 10px }
+#modelSearch { flex: 1; padding: 7px 10px; font-size: 13px }
+#modelMatches { white-space: nowrap; font-variant-numeric: tabular-nums }
+#modelPicker:not([hidden]) { display: block; width: 100%; padding: 4px; margin-top: 8px; overflow-x: auto }
+#modelPicker option { padding: 4px 7px; border-radius: 4px; font-weight: 400 }
+#modelPicker option:checked { background: var(--light); color: var(--dark); font-weight: 600 }
+#modelResults small { overflow-wrap: anywhere; margin: 0 }
+#modelPick { margin-left: auto }
 #modelStatus { margin: 0 }
 #modelFeedback, #credentialDialog [role="alert"], #credentialDialog .sensitive { color: #a13c1d }
 #credentialDialog { width: min(470px, 90vw) }

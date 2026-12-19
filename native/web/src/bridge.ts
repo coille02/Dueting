@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { mount } from 'virtual:dueting-controller'
 import { Settings, type Command, type CredentialRequest } from './settings'
+import { qualities } from './transcription'
 
 type NativeEvent = Parameters<Settings['receive']>[0] & Record<string, unknown>
 declare global {
@@ -9,12 +10,6 @@ declare global {
 }
 
 export const settings = new Settings()
-
-const qualities = {
-  high: ['정확도 우선', 'Cohere Transcribe 2', 'Qwen3-ASR 1.7B', '9.00'],
-  standard: ['균형', 'Cohere Transcribe 2', 'Qwen3-ASR 0.6B', '6.18'],
-  light: ['경량', 'Transcribe 2 Nano', 'Qwen3-ASR 0.6B', '2.80'],
-}
 
 function warn(message: string) {
   window.receive({ type: 'warning', message })
@@ -34,6 +29,7 @@ export function submitCredential(request: CredentialRequest, secret: string) {
     warn('연결 설정이 바뀌었습니다. 주소와 인증 정보를 확인한 뒤 다시 시도하세요.')
     return
   }
+  if (request.action === 'key') settings.clearCandidates()
   dispatch({ ...request, value: '', secret })
 }
 
@@ -43,6 +39,7 @@ export function postMessage(message: Command) {
     if (!settings.open(action)) warn('먼저 연결 주소와 인증 설정을 확인해 주세요.')
     return
   }
+  if (action === 'forget' || action === 'modelsFetch') settings.clearCandidates()
   dispatch(message)
 }
 

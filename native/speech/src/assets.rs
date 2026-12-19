@@ -89,6 +89,7 @@ impl Model {
         &self,
         root: &Path,
         slot: usize,
+        count: usize,
         cancel: &AtomicBool,
         emit: &dyn Fn(Value),
     ) -> Result<(), String> {
@@ -100,7 +101,7 @@ impl Model {
         progress(
             emit,
             &format!("{} 파일 확인 중", self.label),
-            slot as f64 / 2.0,
+            slot as f64 / count as f64,
         );
         for asset in self.files {
             check_cancel(cancel)?;
@@ -140,7 +141,7 @@ impl Model {
                         progress(
                             emit,
                             &format!("{} 다운로드 중 · {pct}%", self.label),
-                            (slot as f64 + pct as f64 / 100.0) / 2.0,
+                            (slot as f64 + pct as f64 / 100.0) / count as f64,
                         );
                     }
                 })?;
@@ -159,13 +160,13 @@ impl Model {
 
 pub(super) fn prepare(
     root: &Path,
-    pair: &[Model; 2],
+    models: &[Model],
     cancel: &AtomicBool,
     emit: &dyn Fn(Value),
 ) -> Result<(), String> {
     let mut failures = vec![];
-    for (i, model) in pair.iter().enumerate() {
-        if let Err(message) = model.prepare(root, i, cancel, emit) {
+    for (i, model) in models.iter().enumerate() {
+        if let Err(message) = model.prepare(root, i, models.len(), cancel, emit) {
             check_cancel(cancel)?;
             failures.push(format!("{} 준비 실패. {message}", model.label));
         }
@@ -173,7 +174,7 @@ pub(super) fn prepare(
     if !failures.is_empty() {
         return Err(failures.join(" "));
     }
-    progress(emit, "두 모델 준비 완료", 1.0);
+    progress(emit, "전사 모델 준비 완료", 1.0);
     Ok(())
 }
 

@@ -1,21 +1,65 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import { postMessage, settings } from './bridge'
-import { limit, validModel } from './settings'
+import { limit, modelHint, searchModels, validModel } from './settings'
+
+function ServerModels({ ids }: { ids: string[] }) {
+  const { active, selected, busy } = useSyncExternalStore(settings.subscribe, settings.snapshot)
+  const [query, setQuery] = useState('')
+  const [picked, setPicked] = useState('')
+  const matches = searchModels(ids, query)
+  const choice = matches.includes(picked) ? picked : matches[0] || ''
+  const registered = new Set(active)
+  const full = !registered.has(choice) && active.length >= limit
+  const current = choice === selected
+  const hint = modelHint(choice)
+
+  function apply() {
+    const command = settings.chooseCandidate(choice)
+    if (command) postMessage(command)
+  }
+
+  function onEnter(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.repeat && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      apply()
+    }
+  }
+
+  return <div id="modelResults">
+    <div className="inline">
+      <input id="modelSearch" type="search" aria-label="서버 모델 검색" placeholder="모델 ID 검색"
+             aria-controls="modelPicker" aria-describedby="modelMatches" autoComplete="off"
+             autoCapitalize="none" spellCheck={false} disabled={busy} value={query}
+             onChange={e => { setQuery(e.target.value); setPicked('') }} onKeyDown={onEnter} />
+      <small id="modelMatches" role="status">{matches.length} / {ids.length}개</small>
+    </div>
+    <select id="modelPicker" aria-label="서버에서 조회한 모델" size={4} value={choice}
+            disabled={busy || !choice} title={choice} hidden={!choice}
+            onChange={e => setPicked(e.target.value)} onKeyDown={onEnter}>
+      {matches.map(id => <option key={id} value={id}>
+        {id === selected ? '사용 중' : registered.has(id) ? '등록됨' : '신규'} · {id}{modelHint(id) && ` (${modelHint(id)})`}
+      </option>)}
+    </select>
+    {hint && <small role="status">이름에 {hint} 표시가 있습니다. 회의록 작성은 대화형 모델을 권장합니다.</small>}
+    {!choice ? <small>일치하는 모델이 없습니다. 다른 검색어를 입력하세요.</small>
+      : <div className="inline">
+        <small>{full ? '등록 한도에 도달했습니다. 목록에서 모델을 먼저 삭제하세요.' : choice}</small>
+        <button id="modelPick" className="small primary" disabled={busy || current || full}
+                onClick={apply}>{current ? '사용 중' : registered.has(choice) ? '선택' : '추가하고 선택'}</button>
+      </div>}
+  </div>
+}
 
 export function ModelManager() {
   const { active, selected, busy, candidates, canQuery } =
     useSyncExternalStore(settings.subscribe, settings.snapshot)
   const [input, setInput] = useState('')
   const [feedback, setFeedback] = useState('')
-  const [picked, setPicked] = useState('')
   const details = useRef<HTMLDetailsElement>(null)
-  const available = (candidates || []).filter(id => !active.includes(id))
-  const choice = available.includes(picked) ? picked : available[0] || ''
   const status = !canQuery ? '조회하려면 사내 API 주소와 키를 등록하세요.'
-    : !candidates ? '목록에서 필요한 모델만 골라 추가합니다.'
+    : !candidates ? '사내 API에서 사용 가능한 모델을 조회합니다.'
     : !candidates.length ? '조회된 모델이 없습니다. ID를 직접 입력하세요.'
-    : available.length ? `추가할 수 있는 모델 ${available.length}개`
-    : '조회한 모델이 모두 목록에 있습니다.'
+    : '검색어는 이 Mac에서만 처리합니다.'
 
   useEffect(() => {
     if (!active.length && details.current) details.current.open = true
@@ -50,6 +94,14 @@ export function ModelManager() {
       </select>
     </div>
     <div id="modelManager">
+      <div className="inline">
+        <button className="small" id="modelsFetch" disabled={busy || !canQuery}
+                onClick={() => postMessage({ action: 'modelsFetch' })}>
+          {candidates ? '서버 목록 새로고침' : '서버 모델 조회'}
+        </button>
+        <small id="modelStatus" role="status">{status}</small>
+      </div>
+      {candidates && candidates.length > 0 && <ServerModels ids={candidates} />}
       <details ref={details}>
         <summary>모델 목록 관리 <span id="modelCount">· {active.length}개</span></summary>
         <div className="inline">
@@ -75,19 +127,6 @@ export function ModelManager() {
                   onClick={() => add(input.trim())}>추가</button>
         </div>
         <small id="modelFeedback" role="status">{feedback}</small>
-        <div className="inline">
-          <button className="small" id="modelsFetch" disabled={busy || !canQuery}
-                  onClick={() => postMessage({ action: 'modelsFetch' })}>서버 목록 조회</button>
-          <small id="modelStatus" role="status">{status}</small>
-        </div>
-        <div className="inline" id="modelResults" hidden={!available.length}>
-          <select id="modelPicker" aria-label="서버에서 조회한 모델" disabled={busy}
-                  value={choice} title={choice} onChange={e => setPicked(e.target.value)}>
-            {available.map(id => <option key={id}>{id}</option>)}
-          </select>
-          <button id="modelPick" className="small primary" disabled={busy || !choice}
-                  onClick={() => add(choice)}>선택 추가</button>
-        </div>
       </details>
     </div>
   </>

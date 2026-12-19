@@ -101,6 +101,9 @@ impl Controller {
             emit,
             cancel,
         };
+        if !dueting_speech::is_quality(s(&ctl.opts, "quality")) {
+            ctl.opts["quality"] = llm::defaults()["quality"].clone();
+        }
         if let Some(url) = std::env::var("DUETING_BASE_URL")
             .ok()
             .and_then(|v| validate_url(&v).ok())
@@ -285,7 +288,7 @@ impl Controller {
             self.ready = result["ready"].clone();
             self.prefs();
             if job == "prepare" {
-                self.notice("두 모델을 준비했습니다.")
+                self.notice("선택한 전사 모드에 필요한 모델을 준비했습니다.")
             }
         }
         Ok(())
@@ -376,7 +379,7 @@ impl Controller {
             "opt" if !matches!(s(m, "key"), "model" | "baseURL") => {
                 let key = s(m, "key");
                 match key {
-                    "quality" if matches!(value, "light" | "standard" | "high") => (),
+                    "quality" if dueting_speech::is_quality(value) => (),
                     "language" if matches!(value, "ko" | "en" | "auto") => (),
                     "glossary" => (),
                     _ => return Err("설정값을 확인하세요.".into()),
@@ -556,6 +559,18 @@ fn self_test() -> Res<()> {
     if doc["rows"][0]["status"] != "manual" || doc["minutes"] != "## 안건\n테스트" {
         return Err(MISSING.into());
     }
+    app.current["quality"] = json!("fast");
+    app.current["rows"] = json!(dueting_ai::compare(&[
+        json!({"id":0,"start":0.0,"end":1.0,"a":"회의를 시작합니다.","b":"","bSkipped":true}),
+    ]));
+    app.save()?;
+    let solo = app.load(id.as_str().unwrap())?;
+    if solo["rows"][0]["status"] != "solo" || solo["rows"][0]["text"] != "회의를 시작합니다."
+        || md.join("원문-B.md").exists() || !md.join("원문-A.md").is_file()
+    {
+        return Err("단독 전사 결과를 확인할 수 없습니다.".into());
+    }
+    println!("PASS: single-model transcript, saved session and Markdown");
     println!("PASS: WAV import, local comparison, edit, Markdown and session reload");
     Ok(())
 }
@@ -583,6 +598,25 @@ mod tests {
     fn full_local_roundtrip() {
         self_test().unwrap()
     }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn transcription_mode_survives_restart_and_respects_existing_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || {
+            Controller::new(tmp.path().to_owned(), Arc::new(|_| {}), Arc::new(false.into())).unwrap()
+        };
+        let mut app = open();
+        assert_eq!(app.opts["quality"], "balanced");
+        for mode in ["fast", "balanced", "light", "standard", "high"] {
+            app.dispatch(&json!({"action":"opt", "key":"quality", "value":mode})).unwrap();
+            app = open();
+            assert_eq!(app.opts["quality"], mode);
+        }
+        assert!(app.dispatch(&json!({"action":"opt", "key":"quality", "value":"bad"})).is_err());
+        assert_eq!(open().opts["quality"], "high");
+    }
+
     #[test]
     fn server_validation() {
         for url in [

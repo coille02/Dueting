@@ -47,7 +47,7 @@ function Workspace() {
           <div className="welcome">
             <div id="illustration" aria-hidden="true"></div>
             <h1>회의 내용을 기록하세요</h1>
-            <p>같은 음성을 두 모델로 전사하고, 두 결과가 다른 구간을 모아 볼 수 있습니다.</p>
+            <p>Mac에서 음성을 전사하고, 필요한 구간은 두 모델의 결과를 비교하세요.</p>
             <div className="actions">
               <button data-go="record" className="primary big"><span className="dot"></span>녹음 시작</button>
               <button data-go="pick" className="big"><span data-icon="file"></span>파일 가져오기</button>
@@ -110,7 +110,7 @@ function Settings() {
       <p>대조 시에는 검토할 원문과 용어집을, 회의록 작성 시에는 선택 전사문을, 회의록 수정 시에는 작성 중인 문서를 확인 후 보냅니다. 녹음은 보내지 않습니다.</p>
       <div className="group"><label htmlFor="baseURL">사내 API 기본 URL</label>
       <input className="endpoint" id="baseURL" type="url" autoComplete="off" placeholder="https://ai.example.com/v1" maxLength={2048} spellCheck="false" />
-      <small>주소에는 키를 넣지 마세요. 앱에서 /chat/completions를 붙입니다. 주소를 바꾸면 해당 주소의 키를 따로 등록합니다.</small></div>
+      <small>예를 들어 주소가 /v1로 끝나면 /v1/models에서 모델을 조회하고 /v1/chat/completions로 요청합니다. API 키는 아래에서 따로 등록하세요.</small></div>
       <ModelManager />
       <div className="settingRow"><div><b>API 키</b><small id="keyState"></small></div>
         <button className="small" data-go="key" id="keyBtn">키 등록</button><button className="small" data-go="forget" id="forgetBtn">삭제</button><button className="small" data-go="ping" id="pingBtn">연결 테스트</button>
@@ -152,7 +152,7 @@ function Settings() {
         </div>
       </section>
      </div>
-     <div className="footer"><span>Dueting Rust 2.0.0 · 빌드 6</span><button className="primary" data-go="prefsDone">완료</button></div>
+     <div className="footer"><span>Dueting Rust 2.0.0 · 빌드 7</span><button className="primary" data-go="prefsDone">완료</button></div>
     </dialog>
   )
 }
@@ -166,7 +166,7 @@ function ExportDialog() {
       <button className="format" data-export="txt"><b>TXT</b>선택된 전사문만</button>
       <button className="format" data-export="md"><b>Markdown</b>시간과 재확인 표시 포함</button>
       <button className="format" data-export="srt"><b>SRT</b>음성 구간별 자막</button>
-      <button className="format" data-export="json"><b>JSON</b>두 원문과 수정 결과, 구간 정보 포함</button>
+      <button className="format" data-export="json"><b>JSON</b>인식 원문과 수정 결과, 구간 정보 포함</button>
      </div>
     </dialog>
   )

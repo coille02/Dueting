@@ -31,7 +31,7 @@ pub(super) fn upgrade_model_lists(saved: &mut Value) {
 
 pub fn defaults() -> Value {
     json!({
-        "language":"ko", "quality":"high", "models":"", "caFile":"", "baseURL":"",
+        "language":"ko", "quality":"balanced", "models":"", "caFile":"", "baseURL":"",
         "model":MODELS[0], "modelIDs":MODELS.join("\n"), "glossary":""
     })
 }
@@ -83,9 +83,7 @@ impl Controller {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| MODELS.join("\n"));
-        let requested = saved["active"]
-            .as_str()
-            .unwrap_or_else(|| s(&self.opts, "model"));
+        let requested = saved["active"].as_str().unwrap_or(MODELS[0]);
         let active = if list.lines().any(|id| id == requested) {
             requested
         } else {
@@ -212,7 +210,7 @@ impl Controller {
             "modelsFetch" => (
                 "모델 목록을 조회할까요?",
                 format!(
-                    "{url}\n\n이 서버의 /models에 인증 요청만 보냅니다. 현재 목록은 유지됩니다."
+                    "GET {url}/models\n\n등록된 키로 모델 목록만 조회합니다. 녹음과 전사문, 검색어는 보내지 않습니다."
                 ),
             ),
             "ping" => (
@@ -295,12 +293,33 @@ impl Controller {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_new_server_uses_the_default_without_replacing_other_server_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(
+            tmp.path().to_owned(),
+            Arc::new(|_| {}),
+            Arc::new(false.into()),
+        )
+        .unwrap();
+        let select = |app: &mut Controller, key: &str, value: &str| {
+            app.dispatch(&json!({"action":"opt", "key":key, "value":value})).unwrap();
+        };
+        select(&mut app, "baseURL", "https://a.invalid");
+        select(&mut app, "model", "GLM-5.3-Flash-NVFP4");
+        select(&mut app, "baseURL", "https://b.invalid");
+        assert_eq!(app.opts["model"], DEEPSEEK_1214);
+        select(&mut app, "baseURL", "https://a.invalid");
+        assert_eq!(app.opts["model"], "GLM-5.3-Flash-NVFP4");
+    }
+
     #[test]
     fn defaults_and_user_model_ids_follow_the_api_format() {
         let opts = defaults();
         assert_eq!(s(&opts, "modelIDs").lines().count(), 4);
-        assert!(s(&opts, "modelIDs").lines().any(|id| id == "DeepSeek-V4.1-Flash-1214"));
-        assert_eq!(opts["model"], MODELS[0]);
+        assert_eq!(opts["model"], "DeepSeek-V4.1-Flash-1214");
+        assert_eq!(s(&opts, "modelIDs").lines().next(), Some(DEEPSEEK_1214));
         assert!(MODELS.iter().all(|id| valid_id(id)));
         assert!(valid_id("team/Model-v4.2:fp8+it@r_7"));
         for bad in ["", "-bad", "M\nN", "bad id", "가", &"a".repeat(201)] {

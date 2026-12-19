@@ -21,8 +21,8 @@ document.querySelectorAll('[data-icon]').forEach(el=>el.innerHTML=icon(el.datase
 const native=window.webkit?.messageHandlers?.native;
 const qualities={high:['정확도 우선','Cohere Transcribe 2','Qwen3-ASR 1.7B','5.04'],standard:['균형','Cohere Transcribe 2','Qwen3-ASR 0.6B','3.58'],light:['경량','Transcribe 2 Nano','Qwen3-ASR 0.6B','1.58']};
 const languages={ko:'한국어',en:'영어',auto:'자동 감지'};
-const statuses={check:'확인 필요',match:'일치',manual:'직접 확정',single:'한쪽만 인식',empty:'인식 안 됨',suggested:'AI 추천'};
-const pending=r=>!['manual','match'].includes(r.status);
+const statuses={check:'확인 필요',match:'일치',manual:'직접 확정',solo:'단독 전사',single:'한쪽만 인식',empty:'인식 안 됨',suggested:'AI 추천'};
+const pending=r=>!['manual','match','solo'].includes(r.status);
 const pad=x=>String(x).padStart(2,'0');
 function time(t,full=false){
   const n=Math.max(0,Math.floor(t||0));
@@ -30,7 +30,7 @@ function time(t,full=false){
 }
 const stamp=sec=>new Date(sec*1000).toLocaleDateString('ko-KR',{year:'numeric',month:'short',day:'numeric'});
 let scrubbing=false;
-let doc={},historyList=[],opts={quality:'high',language:'ko',model:$('model').value,glossary:''};
+let doc={},historyList=[],opts={quality:qualities.balanced?'balanced':'high',language:'ko',model:$('model').value,glossary:''};
 let ready={},hasKey='',rec=false,job='',filter='all',query='',playing=false,position=0,editing=null,toastTimer;
 const meter=Array(112).fill(.01);
 function toast(t){
@@ -68,16 +68,35 @@ function illustration(){
 function renderHistory(){
  $('history').innerHTML=historyList.map(x=>`<button class="${doc.id===x.id?'active':''}" data-go="load" data-value="${esc(x.id)}">${icon('sound')}<div class="entry">${esc(x.title)}<small>${stamp(x.created)} · ${time(x.duration)}</small></div></button>`).join('')||'<div class="placeholder">녹음하거나 가져온 파일이<br>여기에 표시됩니다.</div>';
 }
+function modeSelect(){
+ return `<select class="modeSelect" aria-label="전사 모드" data-opt="quality">${Object.entries(qualities).map(([k,v])=>`<option value="${k}" ${k===opts.quality?'selected':''}>${v[0]}</option>`).join('')}</select>`;
+}
+function modeState(){
+ const q=qualities[opts.quality],dual=!!q[2];
+ const complete=ready.a&&(!dual||ready.b), available=ready.a||(dual&&ready.b);
+ return {q,dual,complete,available,partial:available&&!complete};
+}
 function config(place){
- const q=qualities[opts.quality],both=ready.a&&ready.b, any=ready.a||ready.b;
+ const {q,dual,complete,available,partial}=modeState();
  const label=(k,s)=>`<div class="modelName"><span class="letter ${k}">${k.toUpperCase()}</span>${s}<span class="mini ${ready[k]?'ok':''}">${ready[k]?'준비됨':'미설치'}</span></div>`;
- const choose=`<select aria-label="로컬 모델 조합" data-opt="quality">${Object.entries(qualities).map(([k,v])=>`<option value="${k}" ${k===opts.quality?'selected':''}>${v[0]}</option>`).join('')}</select>`;
+ const modes=['fast','balanced','high'];
+ const quick=qualities.fast&&place!=='prefs'&&modes.includes(opts.quality);
+ const choices=quick?`<div class="modeChoices" role="radiogroup" aria-label="전사 모드">${modes.map(k=>
+   `<label class="${opts.quality===k?'active':''}"><input type="radio" data-opt="quality" name="mode-${place}" value="${k}" ${opts.quality===k?'checked':''}>${qualities[k][0]}<small>${qualities[k][4]}</small></label>`
+ ).join('')}</div>`:'';
  const prepare=`<button class="small ${place!=='home'?'primary':''}" data-go="prepare">${icon('down')}모델 받기</button>`;
+ const hint=partial?`현재 ${ready.a?'A':'B'}만 설치되어 대조할 수 없습니다.`:
+   opts.quality==='balanced'?'숫자, 약어, 인식 누락 등이 있는 구간만 Qwen으로 다시 전사합니다.':'';
+ const info=complete?`${languages[opts.language]} · ${q[4]||'이 Mac에서 순서대로 전사합니다.'}`:
+   `${dual?'두 모델 합계':'모델 용량'} 약 ${q[3]} GB · Hugging Face에서 받습니다.`;
+ const start=partial?'설치된 한 모델만 사용':qualities.fast?`${q[0]} 시작`:'두 모델로 전사';
  return `<div class="config">
- <div class="configTop"><strong>로컬 전사 모델</strong><div>${choose}${place==='prefs'?'':`<button class="icon" title="전사 설정" data-go="settings">${icon('settings')}</button>`}</div></div>
- <div class="modelPair">${label('a',q[1])}${label('b',q[2])}</div>
- <div class="configBottom"><div>${both?`${languages[opts.language]} · 이 Mac에서 순서대로 전사합니다.`:`두 모델 합계 약 ${q[3]} GB · Hugging Face에서 받습니다.`}</div>
- <div class="inline">${!both?prepare:''}${place==='doc'&&any?`<button class="small primary" data-go="transcribe">${both?'두 모델로 전사':'설치된 한 모델만 사용'}</button>`:''}${place==='prefs'?'<button class="small" data-go="status">다시 확인</button>':''}${place==='home'&&both?`<button class="small" data-go="settings">용어집 편집</button>`:''}</div></div></div>`;
+ <div class="configTop"><strong>로컬 전사 모델</strong><div>${quick?'':modeSelect()}${place==='prefs'?'':`<button class="icon" title="전사 설정" data-go="settings">${icon('settings')}</button>`}</div></div>
+ ${choices}
+ <div class="modelPair">${label('a',q[1])}${dual?label('b',q[2]):''}</div>
+ ${hint?`<p class="modeHint">${hint}</p>`:''}
+ <div class="configBottom"><div>${info}</div>
+ <div class="inline">${!complete?prepare:''}${place==='doc'&&available?`<button class="small primary" data-go="transcribe">${start}</button>`:''}${place==='prefs'?'<button class="small" data-go="status">다시 확인</button>':''}${place==='home'&&complete?`<button class="small" data-go="settings">용어집 편집</button>`:''}</div></div></div>`;
 }
 function renderPrefs(){
  $('homeConfig').innerHTML=config('home');
@@ -124,9 +143,13 @@ function renderDoc(reset=true){
  if(!doc.id){view('home');return}
  view('document');
  const raw=doc.state==='raw';
- const q=qualities[doc.quality]||qualities[opts.quality];
+ const q=qualities[doc.quality]||qualities.high;
+ const skipped=doc.rows.filter(r=>r.bSkipped).length;
+ const engines=[q[1],skipped===doc.rows.length?'':q[2]].filter(Boolean).join(' / ');
+ const bSource=$('sourceKind').querySelector('[value=b]');
+ bSource.textContent=skipped&&skipped<doc.rows.length?'B 전사 원문 · 대조 구간만':'B 전사 원문';
  $('docHead').innerHTML=`<div class="titleRow"><h1>${esc(doc.title)}</h1>${doc.demo?'':`<button title="제목 변경" class="icon" data-go="rename">${icon('edit')}</button>`}</div>
- <small>${doc.demo?'연습용 문장입니다. 변경은 저장되지 않으며 원음은 없습니다.':`${stamp(doc.created)} · ${time(doc.duration)}${doc.rows?.length?` · ${q[1]} / ${q[2]} · ${languages[doc.language]||''}`:''}`}</small>
+ <small>${doc.demo?'연습용 문장입니다. 변경은 저장되지 않으며 원음은 없습니다.':`${stamp(doc.created)} · ${time(doc.duration)}${doc.rows?.length?` · ${q[0]} · ${engines} · ${languages[doc.language]||''}`:''}`}</small>
  ${doc.state==='partial'?'<p>중단 시점까지 저장한 결과입니다. 다시 전사하면 처음부터 진행합니다.</p>':''}`;
  $('player').hidden=raw||doc.demo;
  $('duration').textContent=time(doc.duration);$('seek').max=doc.duration||1;playback();
@@ -139,13 +162,19 @@ function renderTools(){
  if(!rows.length){$('tools').innerHTML='';return}
  const check=rows.filter(r=>r.status==='suggested').length;
  const tabs=[['all','전체',rows.length],['pending','재확인',left],['suggested','AI 추천',check]];
- $('tools').innerHTML=(!doc.demo?`<div class="toolRow">
- <button class="small primary" data-go="${hasKey&&opts.model?'review':'settings'}">${icon('spark')}${hasKey&&opts.model?'사내 AI로 대조':'사내 AI 설정'}</button>
- <span class="dim">${esc(opts.model)}</span>
+ const solo=rows.filter(r=>r.bSkipped).length;
+ const review=solo===rows.length?'':`<button class="small primary" data-go="${hasKey&&opts.model?'review':'settings'}">${icon('spark')}${hasKey&&opts.model?'사내 AI로 대조':'사내 AI 설정'}</button>
+ <span class="dim">${esc(opts.model)}</span>`;
+ const {available,partial}=modeState();
+ const retry=qualities.fast&&!available?'<button class="small" data-go="prepare">모델 받기</button>':
+   `<button class="small" data-go="transcribe">다시 전사${partial?` · ${ready.a?'A':'B'}만`:''}</button>`;
+ const info=solo?`전체 ${rows.length}개 구간 중 ${solo}개는 Cohere로만 전사했습니다.`:
+   left?'재확인 구간에는 AI 추천도 포함됩니다. 추천이 없으면 A를 우선 표시합니다.':'모든 구간이 일치하거나 직접 확정되었습니다.';
+ $('tools').innerHTML=(!doc.demo?`<div class="toolRow">${review}
  <button class="icon" data-go="settings" title="설정">${icon('settings')}</button><span class="spacer"></span>
- <button class="small" data-go="transcribe">다시 전사</button></div>`:'')+
+ ${qualities.fast?modeSelect():''}${retry}</div>`:'')+
  `<div class="toolRow">${tabs.map(([key,title,n])=>`<button class="pill ${filter===key?'on':''}" data-filter="${key}">${title} ${n}</button>`).join('')}<span class="spacer"></span><input type="search" placeholder="전사문 검색" aria-label="전사문 검색" id="query" value="${esc(query)}"></div>`+
- `<small>${left?'재확인 구간에는 AI 추천도 포함됩니다. 추천이 없으면 A를 우선 표시합니다.':'모든 구간이 일치하거나 직접 확정되었습니다.'}</small>`;
+ `<small>${info}</small>`;
  $('query').disabled=editing!==null;
  $('query').oninput=e=>{query=e.target.value;renderRows()};
 }
@@ -169,7 +198,7 @@ function renderRows(){
  if(!matches.length){$('rows').innerHTML=doc.rows?.length?'<p>해당하는 구간이 없습니다.</p>':'';return}
  const q=qualities[doc.quality]||qualities.high;
  $('rows').innerHTML=matches.map(r=>{
-   const choice=(k,other,label)=>`<div class="candidate ${r.text===r[k]?'chosen':''}"><b><span class="letter ${k}">${k.toUpperCase()}</span>${label}</b><div>${r[k]?diff(r[k],r[other]):'인식 결과 없음'}</div>${r[k]?`<button class="small" data-pick="${k}">${k.toUpperCase()}로 확정</button>`:''}</div>`;
+   const choice=(k,other,label)=>`<div class="candidate ${r.text===r[k]?'chosen':''}"><b><span class="letter ${k}">${k.toUpperCase()}</span>${label}</b><div>${!r[k]?'인식 결과 없음':r.bSkipped?esc(r[k]):diff(r[k],r[other])}</div>${r[k]?`<button class="small" data-pick="${k}">${k.toUpperCase()}로 확정</button>`:''}</div>`;
    const idx=Number(r.id);
    return `<article class="segment" data-id="${idx}"><div class="segmentTop">
    ${doc.demo?`<span class="time">${time(r.start)}</span>`:`<button title="해당 구간 재생" class="time" data-go="segment">${icon('play')}${time(r.start)} – ${time(r.end)}</button>`}
@@ -177,8 +206,8 @@ function renderRows(){
    <span class="spacer"></span><button class="small" data-go="edit">${icon('edit')}수정</button></div>
    <div class="result">${esc(r.text||'인식 결과 없음')}</div>
    <div class="editing" hidden></div>
-   <details ${pending(r)?'open':''}><summary>원문 대조 · ${esc(r.reason)}${r.status==='suggested'&&r.reviewModel?' · '+esc(r.reviewModel):''}</summary>
-   <div class="candidates">${choice('a','b',q[1])}${choice('b','a',q[2])}</div></details></article>`;
+   <details ${pending(r)?'open':''}><summary>${r.bSkipped?'전사 원문':'원문 대조'} · ${esc(r.reason)}${r.status==='suggested'&&r.reviewModel?' · '+esc(r.reviewModel):''}</summary>
+   <div class="candidates${r.bSkipped?' solo':''}">${choice('a','b',q[1])}${r.bSkipped?'':choice('b','a',q[2])}</div></details></article>`;
  }).join('');
  if(editing!==null)editRow(editing);
 }
@@ -234,7 +263,7 @@ window.receive=function receive(e){
    case 'modelList':ModelList.fetched(e.ids);break;
    case 'draft':case 'minutesError':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
    case 'state':{
-     const same=doc.id===e.session.id;historyList=e.history;doc=e.session;rec=false;
+     const same=doc.id===e.session.id&&doc.quality===e.session.quality;historyList=e.history;doc=e.session;rec=false;
      renderDoc(!same);Publishing.event(e);break;
    }
    case 'busy':busy(e.job);break;

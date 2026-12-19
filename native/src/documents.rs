@@ -107,9 +107,12 @@ fn markdown(doc: &Value, kind: &str) -> Option<String> {
     }
     let mut has_text = false;
     for row in rows {
+        if kind == "b" && row["bSkipped"] == true {
+            continue;
+        }
         let body = clean(s(row, field));
         let time = clock(&row["start"], false);
-        let flag = if selected && !matches!(s(row, "status"), "match" | "manual") {
+        let flag = if selected && !matches!(s(row, "status"), "match" | "manual" | "solo") {
             " · 재확인"
         } else {
             ""
@@ -273,6 +276,20 @@ mod tests {
         let roundtrip: Value = serde_json::from_str(&export(&doc, "json").unwrap()).unwrap();
         assert_eq!(roundtrip, doc);
         assert!(export(&doc, "invalid").is_err());
+    }
+
+    #[test]
+    fn optional_comparison_preserves_real_missing_segments_only() {
+        let mut doc = session();
+        doc["rows"][0]["status"] = json!("solo");
+        doc["rows"][0]["bSkipped"] = json!(true);
+        let selected = markdown(&doc, "final").unwrap();
+        assert!(!selected.contains("00:00:01 · 재확인"));
+        let b = markdown(&doc, "b").unwrap();
+        assert!(!b.contains("00:00:01"));
+        assert!(b.contains("01:00:00"));
+        doc["rows"][1]["b"] = json!("");
+        assert!(markdown(&doc, "b").is_none());
     }
 
     #[test]
