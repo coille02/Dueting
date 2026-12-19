@@ -79,13 +79,14 @@ function modeState(){
 function config(place){
  const {q,dual,complete,available,partial}=modeState();
  const label=(k,s)=>`<div class="modelName"><span class="letter ${k}">${k.toUpperCase()}</span>${s}<span class="mini ${ready[k]?'ok':''}">${ready[k]?'준비됨':'미설치'}</span></div>`;
- const modes=['fast','balanced','high'];
+ const modes=['fast','balanced','high','qwen'];
  const quick=qualities.fast&&place!=='prefs'&&modes.includes(opts.quality);
  const choices=quick?`<div class="modeChoices" role="radiogroup" aria-label="전사 모드">${modes.map(k=>
    `<label class="${opts.quality===k?'active':''}"><input type="radio" data-opt="quality" name="mode-${place}" value="${k}" ${opts.quality===k?'checked':''}>${qualities[k][0]}<small>${qualities[k][4]}</small></label>`
  ).join('')}</div>`:'';
  const prepare=`<button class="small ${place!=='home'?'primary':''}" data-go="prepare">${icon('down')}모델 받기</button>`;
  const hint=partial?`현재 ${ready.a?'A':'B'}만 설치되어 대조할 수 없습니다.`:
+   opts.quality==='qwen'?'기술 용어가 많은 회의의 초안을 Qwen으로만 작성합니다. 숫자와 단위는 원음으로 확인하세요.':
    opts.quality==='balanced'?'숫자, 약어, 인식 누락 등이 있는 구간만 Qwen으로 다시 전사합니다.':'';
  const info=complete?`${languages[opts.language]} · ${q[4]||'이 Mac에서 순서대로 전사합니다.'}`:
    `${dual?'두 모델 합계':'모델 용량'} 약 ${q[3]} GB · Hugging Face에서 받습니다.`;
@@ -168,7 +169,7 @@ function renderTools(){
  const {available,partial}=modeState();
  const retry=qualities.fast&&!available?'<button class="small" data-go="prepare">모델 받기</button>':
    `<button class="small" data-go="transcribe">다시 전사${partial?` · ${ready.a?'A':'B'}만`:''}</button>`;
- const info=solo?`전체 ${rows.length}개 구간 중 ${solo}개는 Cohere로만 전사했습니다.`:
+ const info=solo?`전체 ${rows.length}개 구간 중 ${solo}개는 ${esc((qualities[doc.quality]||qualities.high)[1])} 단독 전사입니다.`:
    left?'재확인 구간에는 AI 추천도 포함됩니다. 추천이 없으면 A를 우선 표시합니다.':'모든 구간이 일치하거나 직접 확정되었습니다.';
  $('tools').innerHTML=(!doc.demo?`<div class="toolRow">${review}
  <button class="icon" data-go="settings" title="설정">${icon('settings')}</button><span class="spacer"></span>

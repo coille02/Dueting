@@ -1,8 +1,9 @@
 //! Pinned public Hugging Face snapshots. Weight digests come from LFS,
 //! other digests from the Git blobs of these same commits.
-use super::{Asset, Model};
+use super::{Asset, Decoder, Model};
 
 pub(super) const SMALL: Model = Model {
+    decoder: Decoder::Qwen,
     name: "Qwen3-ASR-0.6B",
     label: "Qwen3-ASR 0.6B",
     owner: "Qwen",
@@ -42,6 +43,7 @@ pub(super) const SMALL: Model = Model {
 };
 
 pub(super) const LARGE: Model = Model {
+    decoder: Decoder::Qwen,
     name: "Qwen3-ASR-1.7B",
     label: "Qwen3-ASR 1.7B",
     owner: "Qwen",
@@ -91,6 +93,7 @@ pub(super) const LARGE: Model = Model {
 };
 
 pub(super) const NANO: Model = Model {
+    decoder: Decoder::Cohere,
     name: "cohere-transcribe-2.0-nano",
     label: "Cohere Transcribe 2.0 Nano",
     owner: "CohereLabs",
@@ -125,6 +128,7 @@ pub(super) const NANO: Model = Model {
 };
 
 pub(super) const FULL: Model = Model {
+    decoder: Decoder::Cohere,
     name: "cohere-transcribe-2.0",
     label: "Cohere Transcribe 2.0",
     owner: "CohereLabs",

@@ -18,7 +18,13 @@ struct Asset {
     sha256: &'static str,
 }
 
+enum Decoder {
+    Cohere,
+    Qwen,
+}
+
 struct Model {
+    decoder: Decoder,
     name: &'static str,
     label: &'static str,
     owner: &'static str,
@@ -37,6 +43,7 @@ impl Plan {
         use catalog::*;
         match quality {
             "fast" => Some(Self::Fast([FULL])),
+            "qwen" => Some(Self::Fast([LARGE])),
             "balanced" => Some(Self::Balanced([FULL, LARGE])),
             "high" => Some(Self::Both([FULL, LARGE])),
             // Preserve the original model choices of existing installations.
@@ -178,8 +185,12 @@ fn transcribe(
         let fraction = |done: usize| (slot as f64 + done as f64 / n as f64) / models.len() as f64;
         progress(emit, &format!("{label} 불러오는 중"), fraction(0));
         let selected: Vec<_> = indices.iter().map(|&i| spans[i]).collect();
+        let engine = match model.decoder {
+            Decoder::Cohere => "a",
+            Decoder::Qwen => "b",
+        };
         let input = json!({
-            "engine":key,"root":root.join(model.name),"wav":wav,"language":language,
+            "engine":engine,"root":root.join(model.name),"wav":wav,"language":language,
             "glossary":opts["glossary"].as_str().unwrap_or_default(),"segments":selected
         });
         let mut pending = false;
@@ -230,6 +241,7 @@ mod tests {
     // two-process protocol without a GPU, a network or any model weights.
     fn fixture(name: &'static str) -> Model {
         Model {
+            decoder: if name == "A" { Decoder::Cohere } else { Decoder::Qwen },
             name,
             label: name,
             owner: "test",
@@ -303,6 +315,29 @@ esac"#,
         assert_eq!(result["rows"][0]["a"], "");
         assert_eq!(result["rows"][0]["b"], "회의록");
         assert!(events.borrow().iter().any(|v| v["type"] == "warning"));
+    }
+
+    #[test]
+    fn qwen_alone_uses_the_qwen_decoder_and_saves_the_first_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut plan = Plan::parse("qwen").unwrap();
+        let Plan::Fast([model]) = &mut plan else { panic!("expected one model") };
+        model.files = fixture("B").files;
+        install(root.path(), model);
+        assert_eq!(plan.ready(root.path(), &cancel), [true, false]);
+        let wav = segments::audio(2, |_| 8);
+        let child = sidecar::script(
+            r#"
+case "$line" in
+    *'"engine":"b"'*'/Qwen3-ASR-1.7B"'*) echo '{"index":0,"text":"Jenkins 배포"}' ;;
+    *) exit 9 ;;
+esac"#,
+        );
+        let result = transcribe(&json!({"wav":wav.path()}), root.path(), &plan, &child, &cancel, &|_| {}).unwrap();
+        assert_eq!(result["rows"], json!([{
+            "id":0, "start":0.0, "end":2.0, "a":"Jenkins 배포", "b":"", "bSkipped":true
+        }]));
     }
 
     #[test]
@@ -455,6 +490,7 @@ esac"#));
             ("light", 2_796_166_238),
             ("standard", 6_178_842_392),
             ("fast", 4_298_282_992),
+            ("qwen", 4_703_054_030),
             ("balanced", 9_001_337_022),
             ("high", 9_001_337_022),
         ] {

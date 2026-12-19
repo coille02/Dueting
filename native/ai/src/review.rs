@@ -94,9 +94,9 @@ fn evaluate(row: &Value) -> (Value, bool) {
     };
     let (status, reason, candidate) = if row["bSkipped"] == true && y.is_empty() {
         if x.is_empty() {
-            ("empty", "Cohere가 인식한 내용이 없습니다. 원음을 확인하세요.", false)
+            ("empty", "인식한 내용이 없습니다. 원음을 확인하세요.", false)
         } else {
-            ("solo", "Cohere로만 전사한 구간입니다.", false)
+            ("solo", "한 모델로만 전사한 구간입니다.", false)
         }
     } else if x.is_empty() && y.is_empty() {
         ("empty", "두 모델 모두 인식한 내용이 없습니다.", false)

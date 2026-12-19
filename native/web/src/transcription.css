@@ -1,6 +1,6 @@
 .modeChoices {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
   margin: 10px 0 12px;
 }
@@ -30,6 +30,9 @@
 .candidates.solo { grid-template-columns: 1fr }
 .modeSelect { max-width: 12em; font-size: 12px; min-height: 30px; padding: 4px 7px }
 #home .config .modelPair { margin: 9px 0 12px }
+@media (max-height:610px) {
+  #home #illustration { display: none }
+}
 @media (max-height:740px) {
   #home { gap: 18px; padding-block: 18px }
   #illustration { width: min(80%, 340px); margin-bottom: 8px }
