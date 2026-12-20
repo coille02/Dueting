@@ -1,0 +1,109 @@
+name: Publish Dueting preview 6
+on:
+  push:
+    branches: ['ci/release-v2.0.0-preview.6']
+    paths: ['.github/workflows/publish-preview-6.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency: dueting-release-preview-6
+jobs:
+  publish:
+    if: github.repository == 'coille02/Dueting' && github.ref == 'refs/heads/ci/release-v2.0.0-preview.6'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      COMMIT: 'cf4c368e36a5563dca1907136b0d905556532d84'
+      TAG: 'v2.0.0-preview.6'
+      DMG: Dueting-2.0.0-arm64.dmg
+      LEGACY: Dueting-Rust-2.0.0-arm64.dmg
+      API: repos/coille02/Dueting
+    steps:
+      - name: Verify merged build 10 and both release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "$API/git/ref/heads/rust-mac" --jq '.object.sha')" = "$COMMIT"
+          gh api "$API/actions/runs/50654812863" | jq -e --arg sha "$COMMIT" '
+            .head_sha==$sha and .head_branch=="rust-mac" and .conclusion=="success"'
+          gh api "$API/actions/artifacts/17377799538/zip" > build.zip
+          echo '00ab5b328c875544137fd76015c291a4a10badf9b0ddc0be55ee8f74b3e5d969  build.zip' | sha256sum -c -
+          unzip -q build.zip "$DMG" SHA256SUMS.txt
+          echo 'fc05f6b89aea2ab5e146e9aab72030725b6eb40bcf8ec7bc8ac4989a3d58ed6b  SHA256SUMS.txt' | sha256sum -c -
+          echo '8f11990f126aeb25257198817e971e072501cf94a06dcf23ce86a4784e9d37af  Dueting-2.0.0-arm64.dmg' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          cp -- "$DMG" "$LEGACY"
+          sha256sum "$DMG" "$LEGACY" > SHA256SUMS.txt
+          cmp "$DMG" "$LEGACY"
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish verified assets on the merged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          **Dueting 2.0.0 · 빌드 10 · Apple Silicon · macOS 15 이상**
+
+          [Dueting-2.0.0-arm64.dmg](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.6/Dueting-2.0.0-arm64.dmg) · [앱 체크섬](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.6/SHA256SUMS.txt) · [KoASR Nano 오프라인 모델](https://github.com/coille02/Dueting/releases/tag/models-koasr-nano-v1)
+
+          ## 바뀐 점
+
+          - 앱과 설치 이미지 이름을 **Dueting**으로 변경했습니다. 기존 2.x 설정과 녹음, 모델, 개인 용어집은 같은 위치에서 읽습니다.
+          - 홈에서 **KoASR Nano**를 선택해 한국어 중심의 경량 모델로 전사할 수 있습니다. **KoASR 대조**는 Cohere Transcribe 2.0과 KoASR Nano의 결과를 전체 구간별로 비교합니다. 기존 선택과 새 설치의 기본값인 균형은 유지했습니다.
+          - **모델 받기**로 고정된 원본 파일 5개를 받거나 GitHub에서 모델 전용 TAR 파일을 받아 풀어 주세요. 오프라인에서는 **설정 → 모델 폴더**에서 `koasr-nano-450m`의 상위 폴더를 선택합니다. 단독은 약 0.94 GB, 대조는 Cohere를 포함해 약 5.24 GB입니다. 설치한 모델은 **모델 검사 및 복구**로 확인할 수 있습니다.
+
+          ## 업데이트와 설치
+
+          1. 빌드 8·9에서는 **설정 → 앱 업데이트 → 업데이트 확인 → DMG 받기 및 열기**를 누르세요. 직접 받을 때는 새 이름의 DMG와 앱 체크섬을 같은 폴더에 두고 `grep '  Dueting-2.0.0-arm64.dmg$' SHA256SUMS.txt | shasum -a 256 -c -`로 OK를 확인합니다. 예전 이름의 DMG는 이전 앱에서 업데이트를 찾기 위한 동일한 파일입니다. 한 개만 설치하세요.
+          2. 작업을 저장하고 앱을 종료한 뒤 **Dueting.app**을 응용 프로그램 폴더에 복사하세요. 이름이 바뀌어 기존 **Dueting Rust.app**이 남을 수 있습니다. 새 앱에서 기록을 확인한 뒤 이전 앱만 정리하세요. 예전 1.1의 Dueting.app을 보관 중이면 덮어쓰지 않도록 위치를 확인하세요.
+          3. 임시 서명한 미리보기 버전입니다. Apple Developer ID 서명과 공증은 받지 않았습니다. 같은 빌드 번호의 브랜치 시험본은 이번 DMG로 직접 교체하세요.
+
+          ## 검증 범위
+
+          macOS 15에서 DMG 서명과 화면 실행, 녹음 파일 가져오기, 저장·재열기를 확인했습니다. 별도의 가상 GPU 호환 설정을 사용한 [한국어 합성 음성 시험](https://github.com/coille02/Dueting/actions/runs/50653539565)에서 KoASR 단독과 대조의 KoASR 원문은 4구간 모두 일치했습니다. 기존 Cohere Q8은 첫 구간 이후 세 구간을 비우는 문제가 있었습니다. 이제 한 번 이상 인식한 뒤 빈 결과가 나오면 Q8을 해제하고 그 구간부터 BF16으로 한 번 다시 시도합니다. 전환 시 로딩 시간과 메모리 사용량이 늘어날 수 있습니다. 수정 후 같은 음성의 네 구간 모두 두 모델의 원문을 확인했습니다. 특히 PG사, 웹훅 등은 잘못 인식할 수 있습니다.
+
+          [빌드 소스](https://github.com/coille02/Dueting/commit/cf4c368e36a5563dca1907136b0d905556532d84) · [Mac 빌드 및 설치본 검증](https://github.com/coille02/Dueting/actions/runs/50654812863) · [설치 안내](https://github.com/coille02/Dueting/blob/cf4c368e36a5563dca1907136b0d905556532d84/README.md) · [KoASR 원본 모델](https://huggingface.co/minpeter/koasr-nano-450m/tree/240abb4284e1c9bee8cf8364929459a58eb0d265)
+          NOTES
+          gh api "$API/git/matching-refs/tags/$TAG" | jq -e --arg tag "refs/tags/$TAG" 'all(.[]; .ref != $tag)'
+          id=$(gh api "$API/releases?per_page=100" | jq -r --arg tag "$TAG" --arg sha "$COMMIT" '
+            .[] | select(.tag_name==$tag) |
+            if .draft and .target_commitish==$sha and .author.login=="github-actions[bot]"
+            then .id else error("Release exists") end')
+          if [[ -z "$id" ]]; then
+            id=$(gh api "$API/releases" -X POST -f tag_name="$TAG" -f target_commitish="$COMMIT" \
+              -f name='Dueting 2.0.0 · 빌드 10 · Apple Silicon 테스트판' -F body=@notes.md -F draft=true -F prerelease=true -f make_latest=false --jq '.id')
+          fi
+          [[ "$id" =~ ^[0-9]+$ ]]
+          for file in "$DMG" "$LEGACY" SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if gh api "$API/releases/$id/assets" | jq -e --arg file "$file" --arg digest "$digest" \
+              'any(.[]; .name==$file and .state=="uploaded" and .digest==$digest)' >/dev/null; then
+              continue
+            fi
+            curl -q -fsS --connect-timeout 20 -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Content-Type: application/octet-stream' -X POST --upload-file "$file" -o /dev/null \
+              "https://uploads.github.com/$API/releases/$id/assets?name=$file"
+          done
+          gh api "$API/releases/$id/assets" > assets.json
+          jq -e 'length==3 and all(.[]; .state=="uploaded")' assets.json
+          diff -u <(sha256sum "$DMG" "$LEGACY" SHA256SUMS.txt | sort) \
+            <(jq -r '.[] | (.digest | ltrimstr("sha256:"))+"  "+.name' assets.json | sort)
+          gh api "$API/releases/$id" -X PATCH -F draft=false -F prerelease=true -f make_latest=false \
+            -f target_commitish="$COMMIT" -F body=@notes.md --jq '.html_url'
+          test "$(gh api "$API/git/ref/tags/$TAG" --jq '.object.sha')" = "$COMMIT"
+      - name: Verify all public downloads without authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir public
+          for file in "$DMG" "$LEGACY" SHA256SUMS.txt; do
+            curl -q --retry 5 --retry-all-errors -fsSL --proto '=https' --max-time 70 \
+              "https://github.com/coille02/Dueting/releases/download/$TAG/$file" -o "public/$file"
+            cmp "$file" "public/$file"
+          done
+          cd public
+          sha256sum -c SHA256SUMS.txt
+          sha256sum "$DMG" "$LEGACY" SHA256SUMS.txt
