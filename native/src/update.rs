@@ -11,7 +11,7 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 
-const CURRENT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-preview.5");
+const CURRENT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-preview.6");
 const DEFAULT_REPO: &str = "https://github.com/coille02/Dueting";
 const SUMS: &str = "SHA256SUMS.txt";
 const NETWORK: &str = "GitHub에 연결할 수 없습니다. 네트워크와 저장소 접근 권한을 확인하세요.";
@@ -93,7 +93,7 @@ fn candidate(page: &str, item: &Value) -> Option<(Version, Release)> {
             .parse::<u64>()
             .ok()?;
     }
-    let dmg = format!("Dueting-Rust-{}.{}.{}-arm64.dmg", v.major, v.minor, v.patch);
+    let suffix = format!("{}.{}.{}-arm64.dmg", v.major, v.minor, v.patch);
     let assets = item["assets"].as_array()?;
     let uploaded = |name: &str| {
         assets
@@ -101,7 +101,15 @@ fn candidate(page: &str, item: &Value) -> Option<(Version, Release)> {
             .find(|a| a["state"] == "uploaded" && a["name"] == name)
     };
     uploaded(SUMS)?;
-    let image = uploaded(&dmg)?;
+    // Builds 8–9 used the old filename. Prefer the current one when both are present.
+    let dmg = format!("Dueting-{suffix}");
+    let (dmg, image) = if let Some(image) = uploaded(&dmg) {
+        (dmg, image)
+    } else {
+        let legacy = format!("Dueting-Rust-{suffix}");
+        let image = uploaded(&legacy)?;
+        (legacy, image)
+    };
     let size = image["size"].as_u64()?;
     if !(1..=512 * 1024 * 1024).contains(&size) {
         return None;
@@ -353,6 +361,28 @@ mod tests {
             select(&page, &list, installed).unwrap().unwrap().tag,
             "v2.1.0"
         );
+    }
+
+    #[test]
+    fn renamed_installer_takes_precedence_and_verifies_its_own_checksum() {
+        let mut release = item("v2.0.0-preview.6");
+        let old = "Dueting-Rust-2.0.0-arm64.dmg";
+        let new = "Dueting-2.0.0-arm64.dmg";
+        let sums = format!("{SHA}  {new}\n{SHA}  {old}\n");
+        let legacy = candidate("", &release).unwrap().1;
+        assert_eq!(legacy.dmg, old);
+        assert_eq!(legacy.checksum(&sums).unwrap(), SHA);
+        let mut renamed = release["assets"][0].clone();
+        renamed["name"] = json!(new);
+        release["assets"].as_array_mut().unwrap().push(renamed);
+        let preferred = candidate("", &release).unwrap().1;
+        assert_eq!(preferred.dmg, new);
+        assert_eq!(preferred.checksum(&sums).unwrap(), SHA);
+        assert!(preferred.checksum(&format!("{SHA}  {old}")).is_err());
+        release["assets"].as_array_mut().unwrap().remove(0);
+        assert_eq!(candidate("", &release).unwrap().1.dmg, new);
+        release["tag_name"] = json!("models-koasr-nano-v1");
+        assert!(candidate("", &release).is_none());
     }
 
     #[test]

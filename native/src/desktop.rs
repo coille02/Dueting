@@ -114,6 +114,7 @@ pub fn run() {
             let home = if let Some(t) = &tmp {
                 t.path().to_owned()
             } else {
+                // Keep the 2.x profile across the rename. The 1.x app uses "Dueting".
                 app.path().data_dir()?.join("Dueting Rust")
             };
             let mut ctl = Controller::new(home, emit, worker.cancel.clone())

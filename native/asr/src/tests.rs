@@ -109,3 +109,40 @@ fn generates_temporary_tokenizer_without_changing_source() {
     assert!(stage.path().join("model.safetensors").is_symlink());
     assert_eq!(assets::qwen_text(" <asr_text> 안녕하세요"), "안녕하세요");
 }
+
+#[test]
+fn retries_only_the_first_empty_after_speech_and_reuses_the_new_engine() {
+    let owner = Rc::new(());
+    let q8_handle = owner.clone();
+    let q8 = Box::new(move |samples: &[f32]| {
+        let _alive = &q8_handle;
+        Ok(if samples[0] == 1.0 { "승인" } else { " " }.into())
+    });
+    let mut decode = retry_empty_q8(q8, move || {
+        assert_eq!(Rc::strong_count(&owner), 1);
+        Ok(Box::new(move |samples| {
+            Ok(if samples[0] == 3.0 {
+                String::new()
+            } else {
+                format!("복구 {}", samples[0])
+            })
+        }))
+    });
+    assert_eq!(decode(&[0.0]).unwrap(), " ");
+    assert_eq!(decode(&[1.0]).unwrap(), "승인");
+    assert_eq!(decode(&[2.0]).unwrap(), "복구 2");
+    assert_eq!(decode(&[3.0]).unwrap(), "");
+    assert_eq!(decode(&[4.0]).unwrap(), "복구 4");
+}
+
+#[test]
+fn reports_reload_failures_and_does_not_mask_engine_errors() {
+    let mut fails = retry_empty_q8(Box::new(|_| Err("decode")), || panic!("unexpected retry"));
+    assert_eq!(fails(&[1.0]), Err("decode"));
+    let mut reload = retry_empty_q8(
+        Box::new(|samples| Ok(if samples[0] == 1.0 { "승인" } else { "" }.into())),
+        || Err("out of memory"),
+    );
+    assert_eq!(reload(&[1.0]).unwrap(), "승인");
+    assert_eq!(reload(&[0.5]), Err("out of memory"));
+}

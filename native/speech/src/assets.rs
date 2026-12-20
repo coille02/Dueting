@@ -66,6 +66,14 @@ impl Asset {
 }
 
 impl Model {
+    pub(super) fn weights_verified(&self, root: &Path, cancel: &AtomicBool) -> bool {
+        let folder = root.join(self.name);
+        self.files
+            .iter()
+            .filter(|asset| asset.name.ends_with(".safetensors"))
+            .all(|asset| asset.verified(&folder.join(asset.name), cancel))
+    }
+
     pub(super) fn ready(&self, root: &Path, cancel: &AtomicBool) -> bool {
         let folder = root.join(self.name);
         // An unexpected shard index could redirect the runtime away from

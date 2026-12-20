@@ -1,10 +1,11 @@
-name: Dueting Rust for Mac
+name: Dueting for Mac
 on:
   push:
     paths: &checks
       - '.github/workflows/rust-mac.yml'
       - 'native/ci/**'
       - 'native/Info.plist'
+      - 'native/tauri.conf.json'
       - 'native/ai/**'
       - 'native/asr/**'
       - 'native/speech/**'
@@ -107,10 +108,15 @@ jobs:
           sw_vers
           shasum -a 256 -c SHA256SUMS.txt
           mount_dir="$(mktemp -d)"
-          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" Dueting-Rust-2.0.0-arm64.dmg
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" Dueting-2.0.0-arm64.dmg
           trap 'hdiutil detach "$mount_dir"' EXIT
-          app="$mount_dir/Dueting Rust.app"
+          app="$mount_dir/Dueting.app"
           codesign --verify --deep --strict --verbose=2 "$app"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist"
+          plist="$app/Contents/Info.plist"
+          for key in CFBundleDisplayName CFBundleName CFBundleExecutable; do
+            test "$(/usr/libexec/PlistBuddy -c "Print :$key" "$plist")" = 'Dueting'
+          done
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = 'local.dueting.rust'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist"
           "$app/Contents/MacOS/Dueting" --self-test
           "$app/Contents/MacOS/Dueting" --ui-test | grep 'PASS: Tauri webview'

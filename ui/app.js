@@ -79,12 +79,15 @@ function modeState(){
 function config(place){
  const {q,dual,complete,available,partial}=modeState();
  const label=(k,s)=>`<div class="modelName"><span class="letter ${k}">${k.toUpperCase()}</span>${s}<span class="mini ${ready[k]?'ok':''}">${ready[k]?'준비됨':'미설치'}</span></div>`;
- const modes=['fast','balanced','high','qwen'];
+ const modes=['fast','balanced','high','qwen','koasr','koasr_dual'];
  const quick=qualities.fast&&place!=='prefs'&&modes.includes(opts.quality);
  const choices=quick?`<div class="modeChoices" role="radiogroup" aria-label="전사 모드">${modes.map(k=>
    `<label class="${opts.quality===k?'active':''}"><input type="radio" data-opt="quality" name="mode-${place}" value="${k}" ${opts.quality===k?'checked':''}>${qualities[k][0]}<small>${qualities[k][4]}</small></label>`
  ).join('')}</div>`:'';
- const prepare=`<button class="small ${place!=='home'?'primary':''}" data-go="prepare">${icon('down')}모델 받기</button>`;
+ const repair=complete&&place==='prefs'&&['koasr','koasr_dual'].includes(opts.quality);
+ const prepare=`<button class="small ${place!=='home'?'primary':''}" data-go="prepare">${icon('down')}${repair?'모델 검사 및 복구':'모델 받기'}</button>`;
+ const offline=place==='prefs'&&((opts.quality==='koasr'&&!ready.a)||(opts.quality==='koasr_dual'&&!ready.b))?
+   '<p class="modeHint">오프라인 설치 시 아래에서 koasr-nano-450m의 상위 폴더를 선택하세요.</p>':'';
  const hint=partial?`현재 ${ready.a?'A':'B'}만 설치되어 대조할 수 없습니다.`:
    opts.quality==='qwen'?'기술 용어가 많은 회의의 초안을 Qwen으로만 작성합니다. 숫자와 단위는 원음으로 확인하세요.':
    opts.quality==='balanced'?'숫자, 약어, 인식 누락 등이 있는 구간만 Qwen으로 다시 전사합니다.':'';
@@ -95,9 +98,10 @@ function config(place){
  <div class="configTop"><strong>로컬 전사 모델</strong><div>${quick?'':modeSelect()}${place==='prefs'?'':`<button class="icon" title="전사 설정" data-go="settings">${icon('settings')}</button>`}</div></div>
  ${choices}
  <div class="modelPair">${label('a',q[1])}${dual?label('b',q[2]):''}</div>
- ${hint?`<p class="modeHint">${hint}</p>`:''}
+ ${hint?`<p class="modeHint">${hint}</p>`:''}${offline}
+ ${repair?'<p class="modeHint">검사 후 손상된 파일만 Hugging Face에서 다시 받습니다.</p>':''}
  <div class="configBottom"><div>${info}</div>
- <div class="inline">${!complete?prepare:''}${place==='doc'&&available?`<button class="small primary" data-go="transcribe">${start}</button>`:''}${place==='prefs'?'<button class="small" data-go="status">다시 확인</button>':''}${place==='home'&&complete?`<button class="small" data-go="settings">용어집 편집</button>`:''}</div></div></div>`;
+ <div class="inline">${!complete||repair?prepare:''}${place==='doc'&&available?`<button class="small primary" data-go="transcribe">${start}</button>`:''}${place==='prefs'?'<button class="small" data-go="status">다시 확인</button>':''}${place==='home'&&complete?`<button class="small" data-go="settings">용어집 편집</button>`:''}</div></div></div>`;
 }
 function renderPrefs(){
  $('homeConfig').innerHTML=config('home');
