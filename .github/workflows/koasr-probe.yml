@@ -1,0 +1,76 @@
+name: Check KoASR Nano against the build 9 Apple Silicon decoder
+on:
+  push:
+    branches: ['ci/koasr-nano-build9']
+    paths: ['.github/workflows/koasr-probe.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - name: Check Metal and extract the tested build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice()?.name ?? "unavailable")'
+          gh api repos/coille02/Dueting/actions/artifacts/17371420410/zip > build.zip
+          echo '20a8967199d4fd81cfa10cc21b2211edf9cbcd3abc5e9f9f91c574f4871722cb  build.zip' | shasum -a 256 -c -
+          unzip -q build.zip
+          shasum -a 256 -c SHA256SUMS.txt
+          mkdir disk
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/disk" Dueting-Rust-2.0.0-arm64.dmg
+          codesign --verify --deep --strict "disk/Dueting Rust.app"
+          cp "disk/Dueting Rust.app/Contents/MacOS/dueting-asr" .
+          hdiutil detach "$PWD/disk"
+      - name: Compare original and temporary remapped checkpoint on synthetic speech
+        shell: bash
+        run: |
+          set -euo pipefail
+          if say -v '?' | grep -q 'ko_KR'; then
+            say -v "$(say -v '?' | awk '/ko_KR/ {print $1; exit}')" -o speech.aiff '오늘은 결제 시스템을 점검합니다. 승인은 아직 보류 중입니다.' || say -o speech.aiff 'This is a short test of the payment service.'
+          else
+            say -o speech.aiff 'This is a short test of the payment service.'
+          fi
+          afconvert -f WAVE -d LEI16@16000 -c 1 speech.aiff speech.wav
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, struct, hashlib, wave, subprocess, shutil
+          root=Path('original').resolve()
+          remap=Path('remapped').resolve()
+          rev='240abb4284e1c9bee8cf8364929459a58eb0d265'
+          files={"model.safetensors":[938983204,"68f5f7a89aa8fb9c9075014e2d27032c2c989abaafe801183f0fc771eeee7379"],"processor_config.json":[1187,"c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"],"config.json":[2398,"cccfc47e78729d7486b82bf105b0ed7de5296f9f9845c4cadc33982ff9dbc970"],"tokenizer.json":[1816684,"e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"],"alignment_tokenizer/tokenizer.json":[1639617,"f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"]}
+          for name,(size,digest) in files.items():
+              f=root/name
+              f.parent.mkdir(exist_ok=True,parents=True)
+              subprocess.run(['curl','--proto','=https','--retry','3','--max-time','180','-fsSL','https://huggingface.co/minpeter/koasr-nano-450m/resolve/'+rev+'/'+name,'-o',str(f)],check=True)
+              assert f.stat().st_size==size
+              with f.open('rb') as s:
+                  h=hashlib.sha256()
+                  for block in iter(lambda:s.read(1024*1024),b''): h.update(block)
+                  assert h.hexdigest()==digest
+              (remap/name).parent.mkdir(exist_ok=True,parents=True)
+              if name!='model.safetensors': shutil.copyfile(f,remap/name)
+          name='model.safetensors'
+          with (root/name).open('rb') as f,(remap/name).open('xb') as out:
+              n=struct.unpack('<Q',f.read(8))[0]
+              header=json.loads(f.read(n))
+              alt={k.removeprefix('model.'):v for k,v in header.items()}
+              assert len(alt)==len(header)
+              print('changed keys',sum(k.startswith('model.') for k in header))
+              encoded=json.dumps(alt,separators=(',',':')).encode()
+              encoded+=b' '*(-len(encoded)%8)
+              out.write(struct.pack('<Q',len(encoded))+encoded)
+              shutil.copyfileobj(f,out)
+          wav=Path('speech.wav').resolve()
+          with wave.open(str(wav)) as w: end=w.getnframes()
+          for folder in (root,remap):
+              req=dict(engine='a',root=str(folder),wav=str(wav),language='ko',segments=[[0,end]])
+              r=subprocess.run(['./dueting-asr'],input=json.dumps(req)+'\n',text=True,capture_output=True,timeout=90)
+              print(folder.name,r.returncode,r.stdout[:400])
+          PY
