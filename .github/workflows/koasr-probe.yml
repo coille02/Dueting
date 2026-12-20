@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 24
     steps:
       - uses: actions/checkout@v4
@@ -54,13 +54,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if say -v '?' | grep -q 'ko_KR'; then
-            voice="$(say -v '?' | awk '/ko_KR/ && !seen++ {print $1}')"
+          say -v '?' > voices.txt
+          if grep -q 'ko_KR' voices.txt; then
+            grep 'ko_KR' voices.txt
+            voice="$(python3 -c 'voices=[l.split("ko_KR")[0].strip() for l in open("voices.txt") if "ko_KR" in l];print(next((v for v in voices if "Yuna" in v or "유나" in v),voices[0]))')"
             echo "Synthetic speech locale ko_KR, $voice"
-            say -v "$voice" -o speech.aiff '오늘은 결제 시스템을 점검합니다. 승인은 아직 보류 중입니다.'
+            say -v "$voice" -r 155 -o speech.aiff '안녕하세요. 오늘은 결제 시스템을 점검합니다. 승인은 아직 보류 중입니다. 주문 내역을 다시 확인해 주세요.'
           else
-            echo 'No Korean system voice. Using synthetic English audio for loading only.'
-            say -o speech.aiff 'This is a short test of the payment service.'
+            echo 'No Korean system voice available'; exit 1
           fi
           afconvert -f WAVE -d LEI16@16000 -c 1 speech.aiff speech.wav
           python3 - <<'PY'
@@ -93,10 +94,14 @@ jobs:
               out.write(struct.pack('<Q',len(encoded))+encoded)
               shutil.copyfileobj(f,out)
           wav=Path('speech.wav').resolve()
-          with wave.open(str(wav)) as w: end=w.getnframes()
+          with wave.open(str(wav)) as w:
+              end=w.getnframes()
+              peak=max(map(abs,struct.unpack('<%dh'%end,w.readframes(end))))
+              print('Korean test length and peak', end/16000, peak, flush=True)
+              assert 4 < end/16000 <= 25 and peak>2000
           def run(folder):
               req=dict(engine='a',root=str(folder),wav=str(wav),language='ko',segments=[[0,end]])
-              r=subprocess.run(['./dueting-asr'],input=json.dumps(req)+'\n',text=True,capture_output=True,timeout=90)
+              r=subprocess.run(['./dueting-asr'],input=json.dumps(req)+'\n',text=True,capture_output=True,timeout=170)
               print(folder.name,r.returncode,r.stdout[:400],r.stderr[-900:],flush=True)
           for folder in (root,remap): run(folder)
           baseline=Path('baseline').resolve()
