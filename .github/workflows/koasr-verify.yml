@@ -1,0 +1,172 @@
+name: Verify both models and all four engineering meeting segments after Q8 recovery
+on:
+  push:
+    branches: ['ci/koasr-verify-build10']
+    paths: ['.github/workflows/koasr-verify.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public model download and extract pinned model files
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://github.com/coille02/Dueting/releases/download/models-koasr-nano-v1'
+          for file in SHA256SUMS.txt Dueting-KoASR-Nano-450M.tar; do
+            curl --proto '=https' --proto-redir '=https' --retry 3 --max-time 240 -fsSL "$url/$file" -o "$file"
+          done
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          from pathlib import Path
+          import hashlib, shutil, sys, tarfile
+
+          # minpeter/koasr-nano-450m snapshot 240abb4284e1c9bee8cf8364929459a58eb0d265
+          files = {
+              "model.safetensors": (938983204, "68f5f7a89aa8fb9c9075014e2d27032c2c989abaafe801183f0fc771eeee7379"),
+              "processor_config.json": (1187, "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"),
+              "config.json": (2398, "cccfc47e78729d7486b82bf105b0ed7de5296f9f9845c4cadc33982ff9dbc970"),
+              "tokenizer.json": (1816684, "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
+              "alignment_tokenizer/tokenizer.json": (1639617, "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"),
+          }
+
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(1024*1024), b""):
+                      h.update(block)
+              return h.hexdigest()
+
+          root = Path("koasr-nano-450m")
+          if sys.argv[1] == "before":
+              archive = Path("Dueting-KoASR-Nano-450M.tar")
+              checksums = [s.split() for s in Path("SHA256SUMS.txt").read_text().splitlines()]
+              expected = [row[0] for row in checksums if len(row)==2 and row[1].lstrip("*")==archive.name]
+              actual = digest(archive)
+              if expected != [actual]:
+                  sys.exit(f"Missing or invalid archive checksum, got {actual}, expected {expected}")
+              print("Verified public archive", actual)
+              with tarfile.open(archive, "r:") as tar:
+                  for name, (size, _) in files.items():
+                      path = root / name
+                      member = tar.getmember(str(path))
+                      if not member.isfile() or member.size != size:
+                          sys.exit(f"Wrong type or length in archive for {name}")
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      with tar.extractfile(member) as src, path.open("xb") as out:
+                          shutil.copyfileobj(src, out)
+          for name, (size, expected) in files.items():
+              p = root / name
+              if p.is_symlink() or p.stat().st_size != size or digest(p) != expected:
+                  sys.exit(f"Invalid model file {sys.argv[1]} inference: {name}")
+          print(f"Verified lengths and SHA-256 for all five model files {sys.argv[1]} inference")
+          PY
+          python3 "$RUNNER_TEMP/check.py" before
+      - name: Build the checked-out decoder in a clean Apple Silicon VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice()?.name ?? "unavailable")'
+          if ! xcrun -sdk macosx metal -v || ! xcrun -f metallib; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          # This VM exposes Metal residency selectors but cannot create a residency set.
+          # Use the library's non-residency path only in this ephemeral Cargo checkout.
+          export CARGO_HOME="$RUNNER_TEMP/diagnostic-cargo"
+          cargo +stable fetch --locked --manifest-path native/asr/Cargo.toml --target aarch64-apple-darwin
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess
+          root = Path(os.environ["CARGO_HOME"]) / "git" / "checkouts"
+          [p] = root.glob("cohere-transcribe-rs-*/*/crates/metal-runtime/src/context.rs")
+          revision = subprocess.check_output(["git","rev-parse","HEAD"],cwd=p.parent,text=True).strip()
+          assert revision == "4f4a7fc845ad36a4a1f572b8f70180268fba8d51", revision
+          old = "if !self.supports_residency_sets {"
+          text = p.read_text()
+          assert text.count(old) == 1
+          p.write_text(text.replace(old,'if !self.supports_residency_sets || self.device_name().contains("Paravirtual") {'))
+          PY
+          MACOSX_DEPLOYMENT_TARGET=15.0 cargo +stable build --release --locked --manifest-path native/asr/Cargo.toml
+          git diff --exit-code -- native/asr
+      - name: Build a test caller for the unchanged speech controller
+        run: |
+          set -euo pipefail
+          mkdir -p harness
+          cp native/speech/Cargo.toml native/Cargo.lock harness/
+          cp -R native/speech/src harness/
+          cat > harness/src/main.rs <<'RS'
+          use serde_json::json;
+          use std::{env, sync::atomic::AtomicBool, time::Instant};
+          fn main() {
+              let mode=env::args().nth(1).unwrap();
+              let dir=env::current_dir().unwrap();
+              let exe=dir.join("native/asr/target/release/dueting-asr");
+              let sources=json!({"models":dir,"quality":mode,"language":"ko"});
+              for job in ["prepare","transcribe"] {
+                  let start=Instant::now();
+                  let req=json!({"job":job,"wav":dir.join("meeting.wav"),"opts":sources});
+                  let response=dueting_speech::run(&req,&exe,&AtomicBool::new(false),&|e| {
+                     if e["type"]=="warning" {println!("WARNING {}",e["message"]);}
+                  }).unwrap();
+                  println!("{mode} {job} took {:.3} seconds",start.elapsed().as_secs_f64());
+                  if job=="prepare" {
+                      assert_eq!(response["ready"]["a"],true);
+                      assert_eq!(response["ready"]["b"],mode=="koasr_dual");
+                      continue;
+                  }
+                  let rows=response["rows"].as_array().unwrap();
+                  for r in rows {println!("TRANSCRIPT {mode} {r}");}
+                  assert!(rows.len()>=3);
+                  for r in rows {
+                      assert!(!r["a"].as_str().unwrap().is_empty());
+                      assert_eq!(r["b"].as_str().unwrap().is_empty(),mode=="koasr");
+                  }
+                  std::fs::write(format!("{mode}.json"), response.to_string()).unwrap();
+              }
+          }
+          RS
+          cargo +stable build --release --manifest-path harness/Cargo.toml
+          git diff --exit-code -- native/asr native/speech
+      - name: Synthesize a fictional Korean engineering meeting and run local KoASR Nano
+        run: |
+          set -euo pipefail
+          cat > script.txt <<'TXT'
+          오늘은 결제 장애와 정산 배치 일정을 확인하겠습니다. 어제 오후 두 시 십오 분부터 결제 승인 요청이 지연됐습니다.
+          승인 대기 건수는 열두 건이고, 결제 취소는 세 건입니다. 환불 금액은 십오만 원입니다. 아직 정산을 완료하지 않았습니다.
+          피지사에서 보내는 웹훅이 중복으로 들어왔습니다. 주문 번호와 멱등성 키를 기준으로 중복 여부를 확인해 주세요.
+          쿠버네티스 클러스터에 있는 인그레스와 에이피아이 게이트웨이의 타임아웃 설정을 비교하겠습니다.
+          카프카 소비 지연은 줄었지만 오픈서치 색인 속도가 느립니다. 프로메테우스 지표와 그라파나 대시보드를 같이 확인해 주세요.
+          보안팀은 접근 권한과 감사 로그를 점검해 주세요. 개인 정보가 포함된 원본은 외부로 전송하지 않습니다.
+          금감원 보고 여부는 준법 감시 담당자가 검토 중입니다. 보험과 증권 관련 거래는 이번 조치 대상에서 제외합니다.
+          오늘 배포는 승인하지 않았습니다. 내일 오전 열 시에 다시 검토하고 오류율이 일 퍼센트를 넘으면 바로 롤백하겠습니다.
+          TXT
+          say -v Yuna -r 155 -o meeting.aiff -f script.txt
+          afconvert -f WAVE -d LEI16@16000 -c 1 meeting.aiff meeting.wav
+          python3 -c 'import wave; w=wave.open("meeting.wav"); s=w.getnframes()/w.getframerate(); print(f"Meeting audio {s:.3f}s"); assert s>=50'
+          harness/target/release/dueting-speech koasr
+      - name: Run production two-pass routing for Cohere and KoASR on the same audio
+        run: |
+          set -euo pipefail
+          harness/target/release/dueting-speech koasr_dual
+          python3 - <<'PY'
+          import json
+          def rows(k):
+              with open(k+".json") as f: return json.load(f)["rows"]
+          single=rows("koasr")
+          dual=rows("koasr_dual")
+          assert [(r["start"], r["end"]) for r in single]==[(r["start"],r["end"]) for r in dual]
+          assert len(single)==len(dual)==4
+          assert all(a["a"] and a["a"]==b["b"] for a,b in zip(single,dual))
+          for r,word in zip(dual,["결제","게이트웨이","보안","승인"]):
+              assert word in r["a"] and word in r["b"],r
+          print("Aligned segments",len(dual),"identical KoASR results",sum(a["a"]==b["b"] for a,b in zip(single,dual)))
+          PY
+      - name: Verify original model hashes after inference
+        if: always() && hashFiles('koasr-nano-450m/config.json') != ''
+        run: python3 "$RUNNER_TEMP/check.py" after
