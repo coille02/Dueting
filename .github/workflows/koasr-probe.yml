@@ -1,0 +1,137 @@
+name: Check build 10 KoASR Nano on synthetic Korean speech
+on:
+  push:
+    branches: ['ci/koasr-nano-build10']
+    paths: ['.github/workflows/koasr-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify public model download and extract pinned model files
+        shell: bash
+        run: |
+          set -euo pipefail
+          url='https://github.com/coille02/Dueting/releases/download/models-koasr-nano-v1'
+          for file in SHA256SUMS.txt Dueting-KoASR-Nano-450M.tar; do
+            curl --proto '=https' --proto-redir '=https' --retry 3 --max-time 240 -fsSL "$url/$file" -o "$file"
+          done
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          from pathlib import Path
+          import hashlib, shutil, sys, tarfile
+
+          # minpeter/koasr-nano-450m snapshot 240abb4284e1c9bee8cf8364929459a58eb0d265
+          files = {
+              "model.safetensors": (938983204, "68f5f7a89aa8fb9c9075014e2d27032c2c989abaafe801183f0fc771eeee7379"),
+              "processor_config.json": (1187, "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"),
+              "config.json": (2398, "cccfc47e78729d7486b82bf105b0ed7de5296f9f9845c4cadc33982ff9dbc970"),
+              "tokenizer.json": (1816684, "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"),
+              "alignment_tokenizer/tokenizer.json": (1639617, "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"),
+          }
+
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for block in iter(lambda: f.read(1024*1024), b""):
+                      h.update(block)
+              return h.hexdigest()
+
+          root = Path("koasr-nano-450m")
+          if sys.argv[1] == "before":
+              archive = Path("Dueting-KoASR-Nano-450M.tar")
+              checksums = [s.split() for s in Path("SHA256SUMS.txt").read_text().splitlines()]
+              expected = [row[0] for row in checksums if len(row)==2 and row[1].lstrip("*")==archive.name]
+              actual = digest(archive)
+              if expected != [actual]:
+                  sys.exit(f"Missing or invalid archive checksum, got {actual}, expected {expected}")
+              print("Verified public archive", actual)
+              with tarfile.open(archive, "r:") as tar:
+                  for name, (size, _) in files.items():
+                      path = root / name
+                      member = tar.getmember(str(path))
+                      if not member.isfile() or member.size != size:
+                          sys.exit(f"Wrong type or length in archive for {name}")
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      with tar.extractfile(member) as src, path.open("xb") as out:
+                          shutil.copyfileobj(src, out)
+          for name, (size, expected) in files.items():
+              p = root / name
+              if p.is_symlink() or p.stat().st_size != size or digest(p) != expected:
+                  sys.exit(f"Invalid model file {sys.argv[1]} inference: {name}")
+          print(f"Verified lengths and SHA-256 for all five model files {sys.argv[1]} inference")
+          PY
+          python3 "$RUNNER_TEMP/check.py" before
+      - name: Build the checked-out decoder in a clean Apple Silicon VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice()?.name ?? "unavailable")'
+          if ! xcrun -sdk macosx metal -v || ! xcrun -f metallib; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          # This VM exposes Metal residency selectors but cannot create a residency set.
+          # Use the library's non-residency path only in this ephemeral Cargo checkout.
+          export CARGO_HOME="$RUNNER_TEMP/diagnostic-cargo"
+          cargo +stable fetch --locked --manifest-path native/asr/Cargo.toml --target aarch64-apple-darwin
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess
+          root = Path(os.environ["CARGO_HOME"]) / "git" / "checkouts"
+          [p] = root.glob("cohere-transcribe-rs-*/*/crates/metal-runtime/src/context.rs")
+          revision = subprocess.check_output(["git","rev-parse","HEAD"],cwd=p.parent,text=True).strip()
+          assert revision == "4f4a7fc845ad36a4a1f572b8f70180268fba8d51", revision
+          old = "if !self.supports_residency_sets {"
+          text = p.read_text()
+          assert text.count(old) == 1
+          p.write_text(text.replace(old,'if !self.supports_residency_sets || self.device_name().contains("Paravirtual") {'))
+          PY
+          MACOSX_DEPLOYMENT_TARGET=15.0 cargo +stable build --release --locked --manifest-path native/asr/Cargo.toml
+          git diff --exit-code -- native/asr
+      - name: Transcribe Korean system speech from unmodified KoASR Nano files
+        shell: bash
+        run: |
+          set -euo pipefail
+          say -v '?' > voices.txt
+          grep -E '^Yuna[[:space:]]+ko_KR' voices.txt || { echo '::error::Korean Yuna voice missing'; exit 1; }
+          say -v Yuna -r 155 -o speech.aiff '안녕하세요. 오늘은 결제 시스템을 점검합니다. 승인은 아직 보류 중입니다. 주문 내역을 다시 확인해 주세요.'
+          afconvert -f WAVE -d LEI16@16000 -c 1 speech.aiff speech.wav
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, struct, subprocess, sys, time, unicodedata, wave
+          wav = Path("speech.wav").resolve()
+          root = Path("koasr-nano-450m").resolve()
+          with wave.open(str(wav)) as w:
+              end = w.getnframes()
+              assert (w.getframerate(),w.getnchannels(),w.getsampwidth()) == (16000,1,2), w.getparams()
+              peak = max(map(abs,struct.unpack(f"<{end}h",w.readframes(end))))
+              seconds = end/16000
+              print(f"Yuna ko_KR audio {seconds:.3f}s, peak {peak}", flush=True)
+              if not (4 < seconds <= 25 and peak > 2000):
+                  sys.exit("Synthetic Korean speech length or amplitude outside expected range")
+          req = dict(engine="a",root=str(root),wav=str(wav),language="ko",segments=[[0,end]])
+          start = time.monotonic()
+          r = subprocess.run(["native/asr/target/release/dueting-asr"],input=json.dumps(req)+"\n",
+                             text=True,capture_output=True,timeout=180)
+          elapsed = time.monotonic() - start
+          print(f"VM decoder including startup {elapsed:.3f}s, RTF {elapsed/seconds:.3f}")
+          print(r.stdout[:800],r.stderr[-900:],flush=True)
+          r.check_returncode()
+          result = json.loads(r.stdout)
+          if result.get("index") != 0 or not isinstance(result.get("text"), str):
+              sys.exit("Wrong decoder response, expected exactly the requested segment")
+          text = unicodedata.normalize("NFC",result["text"])
+          missing = [word for word in ["결제", "보류"] if word not in text]
+          if missing:
+              sys.exit(f"Missing Korean test words {missing} in {text!r}")
+          print("Korean transcription verified, including 결제 and 보류")
+          PY
+      - name: Verify original model hashes after inference
+        if: always() && hashFiles('koasr-nano-450m/config.json') != ''
+        run: python3 "$RUNNER_TEMP/check.py" after
