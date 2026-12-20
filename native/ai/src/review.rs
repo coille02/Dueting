@@ -130,6 +130,8 @@ fn evaluate(row: &Value) -> (Value, bool) {
         ("check", "두 전사문이 다릅니다. 원음을 확인하세요.", true)
     };
     let mut out = row.as_object().cloned().unwrap_or_default();
+    // A new A/B selection must not restore a stale pre-correction candidate.
+    out.remove("beforeGlossary");
     out.insert("text".into(), text.into());
     out.insert("status".into(), status.into());
     out.insert("reason".into(), reason.into());
@@ -140,6 +142,25 @@ fn evaluate(row: &Value) -> (Value, bool) {
 /// This API has no endpoint, transport or credentials.
 pub fn compare(rows: &[Value]) -> Vec<Value> {
     rows.iter().map(|row| evaluate(row).0).collect()
+}
+
+/// Relevant hints must come only from rows eligible for the next review.
+pub fn review_context(rows: &[Value], key: &str) -> String {
+    let mut text = String::new();
+    for row in rows {
+        if row["status"] == "manual" || !evaluate(row).1 {
+            continue;
+        }
+        let a = row["a"].as_str().unwrap_or_default();
+        let b = row["b"].as_str().unwrap_or_default();
+        if !sensitive(a, key) && !sensitive(b, key) {
+            text.push_str(a);
+            text.push('\n');
+            text.push_str(b);
+            text.push('\n');
+        }
+    }
+    text
 }
 
 fn vote(session: &Session, items: &[Value], glossary: &str) -> Safe<Vec<char>> {
@@ -263,7 +284,7 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
         if !row.is_object() {
             return Err("비교할 전사문을 확인하세요.");
         }
-        prior |= row["status"] == "suggested";
+        prior |= row["status"] == "suggested" || row["beforeGlossary"].is_string();
         let (mut checked, candidate) = if row["status"] == "manual" {
             (row.clone(), false)
         } else {

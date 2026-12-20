@@ -1,3 +1,4 @@
+import { Glossary } from './Glossary'
 import { ModelManager } from './ModelManager'
 import { CredentialPrompt } from './CredentialPrompt'
 import { Updates } from './Updates'
@@ -101,14 +102,16 @@ function Settings() {
       <div className="settingRow"><div><b>회의 언어</b><small>한국어 중심 회의는 한국어로 지정하세요.</small></div>
         <select aria-label="회의 언어" id="language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select>
       </div>
-      <div className="group">
-        <label htmlFor="glossary">용어집</label>
-        <textarea id="glossary" maxLength={2000} rows={2} placeholder="예) Ceph, RADOS Gateway, OpenSearch, Kubernetes, 가산 IDC"></textarea>
-        <small>쉼표나 줄바꿈으로 구분합니다. 사내 AI로 대조할 때 용어집 전체를 함께 보냅니다. 로컬 전사에는 적용되지 않습니다.</small>
-      </div>
+      <Glossary />
       <hr />
       <h3><span data-icon="spark"></span>사내 LLM 대조</h3>
-      <p>대조 시에는 검토할 원문과 용어집을, 회의록 작성 시에는 선택 전사문을, 회의록 수정 시에는 작성 중인 문서를 확인 후 보냅니다. 녹음은 보내지 않습니다.</p>
+      <p>대조 요청 시 검토할 두 원문과 아래 참고 용어를 보냅니다. 회의록 작성 시 선택 전사문에 포함된 교정 용어도 전송됩니다. 녹음은 보내지 않습니다.</p>
+      <div className="group">
+        <label htmlFor="glossary">AI 대조용 참고 용어</label>
+        <textarea id="glossary" maxLength={2000} rows={2} spellCheck={false} autoComplete="off"
+          placeholder="예) Ceph, RADOS Gateway, OpenSearch, Kubernetes"></textarea>
+        <small>여기에 입력한 내용은 대조할 때 매번 전부 전송합니다. 쉼표나 줄바꿈으로 구분하세요. 최대 2,000자입니다.</small>
+      </div>
       <div className="group"><label htmlFor="baseURL">사내 API 기본 URL</label>
       <input className="endpoint" id="baseURL" type="url" autoComplete="off" placeholder="https://ai.example.com/v1" maxLength={2048} spellCheck="false" />
       <small>예를 들어 주소가 /v1로 끝나면 /v1/models에서 모델을 조회하고 /v1/chat/completions로 요청합니다. API 키는 아래에서 따로 등록하세요.</small></div>
@@ -156,7 +159,7 @@ function Settings() {
       <Updates />
      </div>
      <div className="footer">
-       <span>Dueting Rust 2.0.0 · 빌드 8</span>
+       <span>Dueting Rust 2.0.0 · 빌드 9</span>
        <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
        <button className="primary" data-go="prefsDone">완료</button>
      </div>

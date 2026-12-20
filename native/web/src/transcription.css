@@ -38,3 +38,6 @@
   #illustration { width: min(80%, 340px); margin-bottom: 8px }
   .actions { margin: 16px 0 10px }
 }
+
+.glossary-tools { flex-wrap:wrap; margin:10px 0; padding:8px 12px; background:#f5f7f9; border-radius:10px }
+.glossary-change { display:block; color:#785318; background:#fff7d8; padding:6px 10px; margin-bottom:8px; border-radius:7px; overflow-wrap:anywhere; white-space:pre-wrap }

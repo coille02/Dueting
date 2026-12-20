@@ -13,6 +13,8 @@ use uuid::Uuid;
 #[cfg(target_os = "macos")]
 mod desktop;
 mod documents;
+mod glossary;
+mod terminology;
 mod jira;
 mod llm;
 #[cfg(any(test, target_os = "macos"))]
@@ -61,7 +63,7 @@ fn read(path: &Path) -> Option<Value> {
 }
 fn merge_fields(mut defaults: Value, src: &Value) -> Value {
     for (k, v) in defaults.as_object_mut().unwrap() {
-        if src[k].is_string() {
+        if (src[k].is_string() && v.is_string()) || (src[k].is_boolean() && v.is_boolean()) {
             *v = src[k].clone()
         }
     }
@@ -228,7 +230,9 @@ impl Controller {
         {
             return Ok(());
         }
-        let mut opts = self.opts.clone();
+        // Keep the private dictionary and AI settings out of the ASR request.
+        let mut opts = json!({"quality": self.opts["quality"], "language": self.opts["language"],
+            "models": self.opts["models"]});
         if s(&opts, "models").is_empty() {
             opts["models"] = json!(self.home.join("Models"))
         }
@@ -249,6 +253,7 @@ impl Controller {
                         let mut d = self.current.clone();
                         d["rows"] = json!(dueting_ai::compare(rows));
                         d["state"] = json!("partial");
+                        d["glossaryApplied"] = false.into();
                         d["quality"] = opts["quality"].clone();
                         d["language"] = opts["language"].clone();
                         if self
@@ -272,6 +277,9 @@ impl Controller {
                 if transcribing && checkpoint {
                     if let Ok(d) = self.load(s(&self.current, "id")) {
                         self.current = d;
+                        if self.has_rows() && self.opts["localGlossary"] == true {
+                            terminology::apply(&mut self.current, &self.opts, true);
+                        }
                         self.save()?;
                     }
                 }
@@ -281,6 +289,7 @@ impl Controller {
         if transcribing {
             let rows = result["rows"].as_array().ok_or("전사 결과가 없습니다.")?;
             self.current["rows"] = json!(dueting_ai::compare(rows));
+            terminology::apply(&mut self.current, &self.opts, self.opts["localGlossary"] == true);
             self.current["state"] = json!("done");
             self.current["quality"] = opts["quality"].clone();
             self.current["language"] = opts["language"].clone();
@@ -378,12 +387,15 @@ impl Controller {
                 m["end"].as_f64(),
             )?,
             "status" | "prepare" | "transcribe" => self.speech(action)?,
+            "saveGlossary" => self.save_glossary(m)?,
+            "applyGlossary" | "undoGlossary" => self.update_glossary(m)?,
             "opt" if !matches!(s(m, "key"), "model" | "baseURL") => {
                 let key = s(m, "key");
                 match key {
                     "quality" if dueting_speech::is_quality(value) => (),
                     "language" if matches!(value, "ko" | "en" | "auto") => (),
-                    "glossary" => (),
+                    "glossary" if value.encode_utf16().count() <= 2000 => (),
+                    "glossary" => return Err("AI 대조용 용어는 2,000자까지 저장할 수 있습니다.".into()),
                     _ => return Err("설정값을 확인하세요.".into()),
                 }
                 self.opts[key] = json!(value.chars().take(2000).collect::<String>());
@@ -437,6 +449,7 @@ impl Controller {
                 row["reason"] = json!("원문을 보존하고 직접 확정한 문장입니다.");
                 if let Some(obj) = row.as_object_mut() {
                     obj.remove("reviewModel");
+                    obj.remove("beforeGlossary");
                 }
                 let event = json!({"type":"saved","row":row});
                 self.save()?;
@@ -572,6 +585,27 @@ fn self_test() -> Res<()> {
     {
         return Err("단독 전사 결과를 확인할 수 없습니다.".into());
     }
+    // Exercise the real command, persistence, snapshots and undo in the signed DMG.
+    app.dispatch(&json!({"action":"saveGlossary","custom":"DemoPay\t데모페이\t결제","enabled":true,
+                        "usePublic":true,"share":false}))?;
+    let original = "데모페이에서 쿠버네티스 배포를 보류합니다.";
+    app.current["rows"] = json!(dueting_ai::compare(&[
+        json!({"id":0,"start":0.0,"end":1.0,"a":original,"b":"","bSkipped":true}),
+    ]));
+    app.dispatch(&json!({"action":"applyGlossary","id":id}))?;
+    let corrected = app.load(id.as_str().unwrap())?;
+    if corrected["rows"][0]["text"] != "DemoPay에서 Kubernetes 배포를 보류합니다."
+        || corrected["rows"][0]["a"] != original
+        || !fs::read_to_string(md.join("원문-A.md")).map_err(|_| IO)?.contains(original)
+        || !fs::read_to_string(md.join("전사문.md")).map_err(|_| IO)?.contains("DemoPay")
+    {
+        return Err("용어 교정과 원문 보존 검증에 실패했습니다.".into());
+    }
+    app.dispatch(&json!({"action":"undoGlossary","id":id}))?;
+    if app.current["rows"][0]["text"] != original {
+        return Err("교정 되돌리기 오류".into());
+    }
+    println!("PASS: local glossary, original Markdown and undo");
     println!("PASS: single-model transcript, saved session and Markdown");
     println!("PASS: WAV import, local comparison, edit, Markdown and session reload");
     Ok(())

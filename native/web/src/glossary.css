@@ -1,0 +1,10 @@
+#localGlossaryPanel { background: var(--base); margin: 16px 0; border-radius: 10px; padding: 11px 13px }
+#localGlossaryPanel summary { color: var(--dark); font-weight: 650; font-size: 14px }
+#localGlossaryPanel fieldset { padding: 0; border: 0; margin: 0; min-width: 0 }
+#localGlossaryPanel .inline, #localGlossaryPanel label { margin-top: 12px; flex-wrap: wrap }
+#localGlossaryPanel label { display: flex; gap: 7px; align-items: center; font-size: 13px }
+#localGlossaryPanel input[type=checkbox] { margin: 0; accent-color: var(--teal) }
+#localGlossaryPanel small { overflow-wrap: anywhere }
+#localGlossaryPanel .glossaryCaution { color: #9b421a }
+#addGlossaryFile { margin-left: auto }
+#customGlossary { font-size: 13px; tab-size: 4 }
