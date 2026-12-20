@@ -33,6 +33,21 @@ jobs:
           p.write_text(s.replace(original, '.inspect_err(|err| eprintln!("probe: {err:?}"))'+original))
           PY
           rustup toolchain install stable --profile minimal --no-self-update
+          # Exercise the library's existing non-residency path only in this disposable VM.
+          # The Apple virtual GPU exposes the selectors but cannot create a residency set.
+          export CARGO_HOME="$RUNNER_TEMP/diagnostic-cargo"
+          cargo +stable fetch --locked --manifest-path native/asr/Cargo.toml --target aarch64-apple-darwin
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, subprocess
+          root=Path(os.environ["CARGO_HOME"])/"git"/"checkouts"
+          [p]=root.glob("cohere-transcribe-rs-*/*/crates/metal-runtime/src/context.rs")
+          assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=p.parent,text=True).strip()=="4f4a7fc845ad36a4a1f572b8f70180268fba8d51"
+          old="if !self.supports_residency_sets {"
+          text=p.read_text()
+          assert text.count(old)==1
+          p.write_text(text.replace(old,'if !self.supports_residency_sets || self.device_name().contains("Paravirtual") {'))
+          PY
           MACOSX_DEPLOYMENT_TARGET=15.0 cargo +stable build --release --locked --manifest-path native/asr/Cargo.toml
           cp native/asr/target/release/dueting-asr .
       - name: Compare original and temporary remapped checkpoint on synthetic speech
@@ -40,8 +55,11 @@ jobs:
         run: |
           set -euo pipefail
           if say -v '?' | grep -q 'ko_KR'; then
-            say -v "$(say -v '?' | awk '/ko_KR/ {print $1; exit}')" -o speech.aiff '오늘은 결제 시스템을 점검합니다. 승인은 아직 보류 중입니다.' || say -o speech.aiff 'This is a short test of the payment service.'
+            voice="$(say -v '?' | awk '/ko_KR/ && !seen++ {print $1}')"
+            echo "Synthetic speech locale ko_KR, $voice"
+            say -v "$voice" -o speech.aiff '오늘은 결제 시스템을 점검합니다. 승인은 아직 보류 중입니다.'
           else
+            echo 'No Korean system voice. Using synthetic English audio for loading only.'
             say -o speech.aiff 'This is a short test of the payment service.'
           fi
           afconvert -f WAVE -d LEI16@16000 -c 1 speech.aiff speech.wav
