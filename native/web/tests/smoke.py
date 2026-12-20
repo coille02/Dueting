@@ -166,6 +166,7 @@ def run():
         prefs(b=False)
         assert page.locator("#homeConfig .modelName").count() == 1
         assert not page.locator("#homeConfig [data-go=prepare]").count()
+        assert "모델 검사 및 복구" in page.locator("#modelConfig [data-go=prepare]").text_content()
         page.check("#homeConfig input[value=koasr_dual]")
         expect("opt", key="quality", value="koasr_dual")
         opts["quality"] = "koasr_dual"
@@ -205,6 +206,14 @@ def run():
         assert "Dueting 2.0.0 · 빌드 10" in page.inner_text("#prefs .footer")
         assert "앱 데이터 폴더의 Models" in page.inner_text("#models")
         assert "Dueting Rust" not in page.inner_text("body")
+        opts["quality"] = "koasr_dual"
+        prefs()
+        assert "모델 검사 및 복구" in page.inner_text("#modelConfig")
+        assert "Hugging Face" in page.inner_text("#modelConfig")
+        go("prepare", "#modelConfig")
+        expect("prepare", value="")
+        opts["quality"] = "high"
+        prefs()
         panel = page.locator("#localGlossaryPanel > summary")
         panel.click()
         assert not page.is_checked("#shareGlossary")

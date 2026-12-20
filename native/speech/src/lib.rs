@@ -191,7 +191,7 @@ fn transcribe(
             progress(emit, &format!("{label} 원본 가중치 확인 중"), fraction(0));
             if !model.weights_verified(root, cancel) {
                 check_cancel(cancel)?;
-                let message = format!("{label} 원본 가중치의 SHA-256이 일치하지 않습니다. 모델을 다시 받아 주세요.");
+                let message = format!("{label} 원본 가중치의 SHA-256이 일치하지 않습니다. 설정에서 모델 검사 및 복구를 누르거나 오프라인 모델을 교체해 주세요.");
                 if !received {
                     return Err(message);
                 }
