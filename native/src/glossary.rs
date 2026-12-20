@@ -66,18 +66,35 @@ fn key(s: &str) -> String {
 }
 
 // Check the whole suffix. "씨아이" must never consume the start of "씨아이디".
-fn boundary(tail: &str) -> bool {
+fn boundary(tail: &str, term: Option<&str>) -> bool {
     let suffix = tail
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
         .unwrap_or("");
+    // 사 means a provider in PG사. Never accept arbitrary compound words.
+    let suffix = if term == Some("PG") {
+        suffix.strip_prefix('사').unwrap_or(suffix)
+    } else {
+        suffix
+    };
     matches!(
         suffix,
         "" | "은" | "는" | "이" | "가" | "을" | "를" | "의" | "에" | "에서" | "에는"
             | "에서도" | "에서는" | "으로" | "로" | "로는" | "으로는" | "만" | "만큼"
             | "도" | "하고" | "와" | "과" | "나" | "이나" | "랑" | "이랑" | "까지" | "부터"
             | "보다" | "인" | "인데" | "인가요" | "입니다" | "이에요" | "예요" | "라고" | "이라는"
+            | "만으로" | "만으로는" | "만으로도" | "로만" | "으로만" | "만을" | "만의"
+            | "별" | "별로" | "별로는" | "별로도" | "별로만" | "부터는" | "까지는"
+            | "에서만" | "에서부터" | "마다" | "마다의"
     )
+}
+
+// Match the outside of the entire candidate, including multi-word aliases.
+// Keep hostnames and hyphenated identifiers intact but allow a final period.
+fn identifier_edge(mut chars: impl Iterator<Item = char>) -> bool {
+    let joiner = |c: &char| matches!(c, '-' | '.' | ':' | '+' | '_');
+    chars.next().as_ref().is_some_and(joiner)
+        && chars.skip_while(joiner).next().is_some_and(char::is_alphanumeric)
 }
 
 // The input is already space-folded, so this covers e.g. "삼천", "삼 천 원",
@@ -122,7 +139,7 @@ fn protected_meaning(alias: &str) -> bool {
         .any(|part| alias.contains(*part))
 }
 
-fn safe_alias(term: &str, alias: &str, context: &str) -> bool {
+fn safe_alias(term: &str, alias: &str, context: &str, after: &str) -> bool {
     // Only correct explicit Korean pronunciations into Latin-script product names.
     // Never turn a Korean decision, amount or negation into another Korean word.
     if !term.is_ascii()
@@ -138,8 +155,38 @@ fn safe_alias(term: &str, alias: &str, context: &str) -> bool {
     }
     let has = |list: &str| list.split('|').any(|word| context.contains(word));
     match alias {
-        "피지" | "피쥐" => !has("여행|피부|분비|모공|공화국|남태평양")
-            && has("결제|가맹|정산|카드|승인|매입|대행|수수료|세프|ceph|osd|오에스디|스토리지"),
+        "피지" | "피쥐" => {
+            // The provider suffix is stronger evidence than nearby card mentions.
+            // Do not strip spaces here: "피지 사진" is not "피지사".
+            if term == "PG" && after.starts_with('사') {
+                return true;
+            }
+            if alias == "피지" {
+                let tail = key(after);
+                if ["에서쓴", "에서카드", "에서사용", "에서해외", "에서결제", "에가", "로가",
+                    "로떠", "사진", "달러", "현지", "섬", "호텔", "항공"]
+                    .iter().any(|prefix| tail.starts_with(prefix))
+                    || has("여행|피부|분비|모공|공화국|남태평양|출국|입국|관광|숙박|환전|현지통화")
+                {
+                    return false;
+                }
+            }
+            has("결제|가맹|정산|카드|승인|매입|대행|수수료|세프|ceph|osd|오에스디|스토리지")
+        }
+        "프로메테우스" | "프로메시어스" | "타노스" | "알로이" | "앨로이" =>
+            !has("공연|영화|연극|피규어|장난감|인형|예매|신화|장갑|휠|합금|자전거")
+            && has(concat!(
+                "모니터링|지표|메트릭|매트릭|로그|트레이스|쿼리|수집|경보|알림|대시보드|",
+                "그라파나|로키|사이드카|스크레이프|장기보관|오브젝트스토리지|리모트라이트|",
+                "얼럿|블록|쿠버네티스|네임스페이스|파드|클러스터|배포|아르고시디|아르고씨디|",
+                "promql|grafana|loki|metric|scrape|alert|k8s|oom|오오엠"
+            )),
+        // A clue for one mention must not rename other traffic in the same row.
+        "트래픽" if term.eq_ignore_ascii_case("Traefik") => {
+            let tail = key(after);
+            ["인그레스컨트롤러", "헬름차트", "미들웨어"]
+                .iter().any(|prefix| tail.starts_with(prefix))
+        }
         "씨아이" | "시아이" => has("본인|중복|식별|인증|연계|마스킹|디아이|배포|빌드|젠킨스|jenkins|파이프라인|테스트"),
         "디아이" => has("본인|인증|식별|가입|마스킹|연계|씨아이|시아이"),
         "디알" | "디아르" => has("복구|훈련|재해|센터|전환|상장|종목|예탁|매매|주식|증권"),
@@ -218,7 +265,7 @@ impl Glossary {
                 break;
             }
             let end = pos + ch.len_utf8();
-            if candidate == &probe && boundary(&text[end..]) {
+            if candidate == &probe && boundary(&text[end..], target.as_deref()) {
                 best = Some((end, target.as_deref()));
             }
         }
@@ -249,13 +296,21 @@ impl Glossary {
                 continue;
             };
             skip = i + len;
+            if identifier_edge(before.chars().rev()) || identifier_edge(rest[len..].chars()) {
+                continue;
+            }
             let Some(term) = target else { continue };
             let matched = key(&rest[..len]);
             let alias = matched != key(term);
             if alias {
                 let start = before.char_indices().rev().nth(30).map_or(0, |(pos, _)| pos);
                 let end = rest[len..].char_indices().nth(30).map_or(text.len(), |(pos, _)| skip + pos);
-                if !safe_alias(term, &matched, &key(&text[start..end])) {
+                // AI review joins multiple candidates with newlines. Another
+                // speaker's line must not authorize an ambiguous substitution.
+                let left = text[start..i].rsplit(['\n','\r']).next().unwrap_or("");
+                let after = text[skip..end].split(['\n','\r']).next().unwrap_or("");
+                let context = &text[i - left.len()..skip + after.len()];
+                if !safe_alias(term, &matched, &key(context), after) {
                     continue;
                 }
             }
@@ -372,6 +427,41 @@ mod tests {
             mixed.correct("데모페이에서 에프디에스는 안 돼요. 삼천 원만 미승인."),
             "DemoPay에서 FDS는 안 돼요. 삼천 원만 미승인."
         );
+    }
+
+    #[test]
+    fn compounds_and_observability_names_need_the_right_context() {
+        let g = Glossary::new("Traefik\t트래픽", true);
+        for (input, expected) in [
+            ("티아이디만으로 조회", "TID만으로 조회"),
+            ("티아이디별로 조회", "TID별로 조회"),
+            ("피쥐사 한 곳의 정산 지연", "PG사 한 곳의 정산 지연"),
+            ("피지사별 카드 승인", "PG사별 카드 승인"),
+            ("타노스 쿼리", "Thanos 쿼리"),
+            ("배포 후 프로메테우스에서 확인", "배포 후 Prometheus에서 확인"),
+            ("알로이 로그 수집", "Alloy 로그 수집"),
+            ("오픈서치. 배포 완료", "OpenSearch. 배포 완료"),
+            ("피쥐사에 문의", "PG사에 문의"),
+            ("지라 티켓에 프로메테우스 경보", "지라 티켓에 Prometheus 경보"),
+            ("트래픽 인그레스 컨트롤러로 결제 트래픽을 전환합니다.",
+             "Traefik 인그레스 컨트롤러로 결제 트래픽을 전환합니다."),
+        ] {
+            assert_eq!(g.correct(input), expected);
+        }
+        for input in [
+            "피지에서 쓴 해외 카드 내역은 현지 통화로 표시돼요.",
+            "피지에서 카드를 긁었어요.", "피지에 가서 결제했어요.", "피지 사진으로 결제",
+            "svc--오픈서치", "오픈서치--prod", "피지 호텔에서 카드 승인", "피지사고 처리 결제",
+            "타노스 피규어", "프로메테우스 공연 티켓", "알로이 휠 교체",
+            "svc-오픈서치-02", "오픈서치-03.internal", "prod.오픈서치.local",
+            "api-오픈서치", "카드 결제 트래픽이 초당 200건 늘었습니다.",
+        ] {
+            assert_eq!(g.correct(input), input);
+        }
+        assert!(g.relevant("svc-오픈서치-02").is_empty());
+        assert!(!g.relevant("알로이\n로그 수집").contains("Alloy"));
+        assert!(!g.relevant("타노스 피규어").contains("Thanos"));
+        assert!(!g.relevant("피지에서 쓴 해외 카드").contains("PG"));
     }
 
     #[test]
