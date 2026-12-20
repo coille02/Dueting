@@ -44,6 +44,8 @@ impl Plan {
         match quality {
             "fast" => Some(Self::Fast([FULL])),
             "qwen" => Some(Self::Fast([LARGE])),
+            "koasr" => Some(Self::Fast([KOASR])),
+            "koasr_dual" => Some(Self::Both([FULL, KOASR])),
             "balanced" => Some(Self::Balanced([FULL, LARGE])),
             "high" => Some(Self::Both([FULL, LARGE])),
             // Preserve the original model choices of existing installations.
@@ -183,6 +185,20 @@ fn transcribe(
             continue;
         }
         let fraction = |done: usize| (slot as f64 + done as f64 / n as f64) / models.len() as f64;
+        // The KoASR adapter rewrites tensor names on a temporary copy. Check the
+        // original even for offline installs, once per run and never on status.
+        if model.name == catalog::KOASR.name {
+            progress(emit, &format!("{label} 원본 가중치 확인 중"), fraction(0));
+            if !model.weights_verified(root, cancel) {
+                check_cancel(cancel)?;
+                let message = format!("{label} 원본 가중치의 SHA-256이 일치하지 않습니다. 모델을 다시 받아 주세요.");
+                if !received {
+                    return Err(message);
+                }
+                warning(emit, &message);
+                continue;
+            }
+        }
         progress(emit, &format!("{label} 불러오는 중"), fraction(0));
         let selected: Vec<_> = indices.iter().map(|&i| spans[i]).collect();
         let engine = match model.decoder {
@@ -341,6 +357,51 @@ esac"#,
     }
 
     #[test]
+    fn koasr_runs_alone_or_as_a_distinct_full_second_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let mut single = Plan::parse("koasr").unwrap();
+        let mut dual = Plan::parse("koasr_dual").unwrap();
+        let Plan::Fast([nano]) = &mut single else { panic!("expected KoASR alone") };
+        let Plan::Both([full, second]) = &mut dual else { panic!("expected both models") };
+        for model in [nano, full, second] {
+            model.files = fixture("A").files;
+            install(root.path(), model);
+        }
+        let cancel = AtomicBool::new(false);
+        let wav = segments::audio(2, |_| 8);
+        let request = json!({"wav":wav.path()});
+        let child = sidecar::script(
+            r#"
+case "$line" in
+    *'"engine":"a"'*'/cohere-transcribe-2.0"'*) echo '{"index":0,"text":"승인 보류"}' ;;
+    *'"engine":"a"'*'/koasr-nano-450m"'*) echo '{"index":0,"text":"승인은 보류"}' ;;
+    *) exit 9 ;;
+esac"#,
+        );
+        let infer = |plan: &Plan, emit: &dyn Fn(Value)| {
+            transcribe(&request, root.path(), plan, &child, &cancel, emit)
+        };
+        let result = infer(&single, &|_| {}).unwrap();
+        assert_eq!(result["rows"][0]["a"], "승인은 보류");
+        assert_eq!(result["rows"][0]["b"], "");
+        assert_eq!(result["rows"][0]["bSkipped"], true);
+        let result = infer(&dual, &|_| {}).unwrap();
+        assert_eq!(result["rows"][0]["a"], "승인 보류");
+        assert_eq!(result["rows"][0]["b"], "승인은 보류");
+        assert!(result["rows"][0].get("bSkipped").is_none());
+
+        // Status is cheap, but a damaged same-size offline copy must never be loaded.
+        fs::write(root.path().join("koasr-nano-450m/model.safetensors"), "xyz").unwrap();
+        assert_eq!(single.ready(root.path(), &cancel), [true, false]);
+        assert!(infer(&single, &|_| {}).unwrap_err().contains("SHA-256"));
+        let events = RefCell::new(Vec::new());
+        let result = infer(&dual, &|v| events.borrow_mut().push(v)).unwrap();
+        assert_eq!(result["rows"][0]["a"], "승인 보류");
+        assert_eq!(result["rows"][0]["b"], "");
+        assert!(events.borrow().iter().any(|e| e["type"] == "warning"));
+    }
+
+    #[test]
     fn fast_and_unflagged_balanced_skip_the_second_process() {
         let root = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
@@ -491,6 +552,8 @@ esac"#));
             ("standard", 6_178_842_392),
             ("fast", 4_298_282_992),
             ("qwen", 4_703_054_030),
+            ("koasr", 942_443_090),
+            ("koasr_dual", 5_240_726_082),
             ("balanced", 9_001_337_022),
             ("high", 9_001_337_022),
         ] {

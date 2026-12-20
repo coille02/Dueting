@@ -14,7 +14,7 @@ ORIGIN = "https://dueting.test/"
 MOCK = """
 window.commands = [];
 window.updateCalls = [];
-window.latest = "v2.0.0-preview.6";
+window.latest = "v2.0.0-preview.7";
 window.__TAURI_INTERNALS__ = {
     transformCallback(fn) {
         window.emit = payload => fn({event: "dueting", id: 1, payload});
@@ -86,7 +86,7 @@ def check_updates(page):
     page.get_by_role("button", name="릴리스 페이지 열기").click()
     assert page.evaluate("updateCalls") == [dict(cmd="check_update"), dict(cmd="check_update"),
                                              dict(cmd="open_releases")]
-    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.6'")
+    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.7'")
     check.click()
     offer = page.get_by_role("button", name="DMG 받기 및 열기")
     offer.wait_for()
@@ -102,7 +102,7 @@ def check_updates(page):
     assert page.evaluate("updateCalls") == [dict(cmd="check_update")]
     page.click("aside [data-go=settings]")
     assert automatic.is_checked()
-    assert "v2.0.0-preview.6" in status.inner_text()
+    assert "v2.0.0-preview.7" in status.inner_text()
     page.evaluate("window.failUpdate = 'download_update'")
     page.get_by_role("button", name="DMG 받기 및 열기").click()
     status.get_by_text("준비하지 못했습니다").wait_for()
@@ -110,7 +110,7 @@ def check_updates(page):
     page.evaluate("window.failUpdate = null")
     page.get_by_role("button", name="다시 시도", exact=True).click()
     assert check.is_disabled() and status.locator("button").is_disabled()
-    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.6")] * 2
+    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.7")] * 2
     page.evaluate("finishDownload()")
     status.get_by_text("응용 프로그램 폴더", exact=False).wait_for()
     automatic.uncheck()
@@ -154,6 +154,28 @@ def run():
         assert "4.70 GB" in page.inner_text("#homeConfig")
         assert "Qwen3-ASR 1.7B" in page.inner_text("#homeConfig")
         assert "Cohere" not in page.inner_text("#homeConfig .modelPair")
+        page.check("#homeConfig input[value=koasr]")
+        expect("opt", key="quality", value="koasr")
+        opts["quality"] = "koasr"
+        prefs(False, False)
+        assert "0.94 GB" in page.inner_text("#homeConfig")
+        assert "KoASR Nano 450M" in page.inner_text("#homeConfig .modelPair")
+        assert "koasr-nano-450m" in page.locator("#modelConfig").text_content()
+        go("prepare", "#homeConfig")
+        expect("prepare", value="")
+        prefs(b=False)
+        assert page.locator("#homeConfig .modelName").count() == 1
+        assert not page.locator("#homeConfig [data-go=prepare]").count()
+        page.check("#homeConfig input[value=koasr_dual]")
+        expect("opt", key="quality", value="koasr_dual")
+        opts["quality"] = "koasr_dual"
+        prefs(a=False)
+        assert "5.24 GB" in page.inner_text("#homeConfig")
+        assert "B만 설치" in page.inner_text("#homeConfig")
+        assert "koasr-nano-450m" not in page.locator("#modelConfig").text_content()
+        prefs()
+        assert page.locator("#homeConfig .modelName .ok").count() == 2
+        assert not page.locator("#homeConfig [data-go=prepare]").count()
         page.check("#homeConfig input[value=fast]")
         expect("opt", key="quality", value="fast")
         opts["quality"] = "fast"
@@ -179,7 +201,10 @@ def run():
         expect("finish", value="")
         send("state", session={}, history=[])
         go("settings", "aside")
-        assert "Dueting Rust/Models" in page.inner_text("#models")
+        assert page.title() == "Dueting"
+        assert "Dueting 2.0.0 · 빌드 10" in page.inner_text("#prefs .footer")
+        assert "앱 데이터 폴더의 Models" in page.inner_text("#models")
+        assert "Dueting Rust" not in page.inner_text("body")
         panel = page.locator("#localGlossaryPanel > summary")
         panel.click()
         assert not page.is_checked("#shareGlossary")
@@ -333,6 +358,15 @@ def run():
         assert "Cohere" not in page.inner_text("#tools")
         assert "Qwen3-ASR 1.7B" in page.locator("#rows .candidate").text_content()
         assert not page.locator("#tools [data-go=review]").count()
+        send("state", session=dict(doc, quality="koasr", rows=[solo]), history=[])
+        assert "KoASR Nano 450M" in page.inner_text("#docHead")
+        assert "KoASR Nano 450M" in page.locator("#rows .candidate").text_content()
+        assert not page.locator("#tools [data-go=review]").count()
+        send("state", session=dict(doc, quality="koasr_dual"), history=[])
+        candidates = page.locator("#rows .candidate b").all_text_contents()
+        assert len(candidates) == 2
+        assert "Cohere Transcribe 2.0" in candidates[0] and "KoASR Nano 450M" in candidates[1]
+        assert page.is_visible("#tools [data-go=review]")
         empty = dict(solo, a="", text="", status="empty")
         send("state", session=dict(doc, quality="fast", rows=[empty]), history=[])
         assert page.inner_text("[data-filter=pending]") == "재확인 1"

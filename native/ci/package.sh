@@ -11,7 +11,7 @@ cd "$(dirname "$0")/../.."
 cargo build --manifest-path native/Cargo.toml --locked --release --features custom-protocol
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
-app="$stage/Dueting Rust.app"
+app="$stage/Dueting.app"
 bin="$app/Contents/MacOS"
 mkdir -p "$bin" "$app/Contents/Resources" out
 cp native/Info.plist "$app/Contents"
@@ -43,7 +43,7 @@ if "PASS: Tauri webview" not in p.stdout:
     raise SystemExit("The packaged UI did not dispatch boot")
 PY
 ln -s /Applications "$stage/Applications"
-dmg="Dueting-Rust-2.0.0-arm64.dmg"
-hdiutil create -ov -format UDZO -volname "Dueting Rust" -fs HFS+ -srcfolder "$stage" "out/$dmg"
+dmg="Dueting-2.0.0-arm64.dmg"
+hdiutil create -ov -format UDZO -volname "Dueting" -fs HFS+ -srcfolder "$stage" "out/$dmg"
 hdiutil verify "out/$dmg"
 (cd out && shasum -a 256 "$dmg" | tee SHA256SUMS.txt)

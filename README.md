@@ -1,22 +1,23 @@
-# Dueting Rust 2.0.0 · Apple Silicon 테스트판
+# Dueting 2.0.0 · 빌드 10 · Apple Silicon 테스트판
 
 Mac에서 회의를 녹음하거나 파일을 가져와 전사합니다. 한 모델로 빠르게 초안을 만들거나, 두 번째 모델로 일부 또는 모든 구간을 다시 인식할 수 있습니다. 원음을 들으며 고친 결과는 이 Mac에 저장합니다. 사내 LLM 대조와 회의록 작성, Jira 및 n8n 연결은 선택 사항입니다.
 
 ## 설치
 
-**[Dueting Rust 배포 목록](https://github.com/coille02/Dueting/releases)** · 설정 하단에서 빌드 번호를 확인할 수 있습니다.
+**[Dueting 배포 목록](https://github.com/coille02/Dueting/releases)** · 설정 하단에서 빌드 번호를 확인할 수 있습니다.
 
-1. **macOS 15 이상인 Apple Silicon Mac**에서 릴리스의 `Dueting-Rust-2.0.0-arm64.dmg`와 `SHA256SUMS.txt`를 같은 폴더에 받습니다.
-2. 두 파일을 받은 폴더에서 `shasum -a 256 -c SHA256SUMS.txt`로 DMG가 일치하는지 확인합니다. DMG를 열고 **Dueting Rust.app**을 **Applications**에 복사합니다. 설치한 Mac에는 Python, Node.js, Rust 개발 도구가 필요 없습니다.
+1. **macOS 15 이상인 Apple Silicon Mac**에서 릴리스의 `Dueting-2.0.0-arm64.dmg`와 `SHA256SUMS.txt`를 같은 폴더에 받습니다.
+2. 두 파일을 받은 폴더에서 `grep "  Dueting-2.0.0-arm64.dmg$" SHA256SUMS.txt | shasum -a 256 -c -`로 DMG가 일치하는지 확인합니다. DMG를 열고 **Dueting.app**을 **Applications**에 복사합니다. 설치한 Mac에는 Python, Node.js, Rust 개발 도구가 필요 없습니다.
 3. Apple Developer ID 서명과 공증을 받지 않은 임시 서명 빌드입니다. 회사의 설치 정책을 따르세요. 미확인 개발자 경고가 뜨면 출처와 무결성을 확인한 후 [Apple 설치 안내](https://support.apple.com/ko-kr/102445)를 참고하세요.
-4. 기존 1.1과 별도 앱으로 실행됩니다. 1.1용 `Install.command`는 이번 DMG 설치에 사용하지 않습니다. 기존 기록과 키체인 항목은 자동 이전되지 않습니다.
+4. 빌드 10에서는 앱 이름이 **Dueting**으로 바뀌었습니다. 이전 2.x가 설치돼 있다면 새 앱에서 녹음과 설정을 확인한 뒤 예전 `Dueting Rust.app`만 정리하세요. 번들 ID와 데이터 폴더를 그대로 사용하므로 기록이나 모델을 옮길 필요가 없습니다.
+5. 1.1과 이름이 같습니다. 이미 `Dueting.app`이 있으면 버전과 위치를 확인하고 1.1을 보존하려면 다른 폴더에 설치하세요. 1.1용 `Install.command`는 이번 DMG 설치에 사용하지 않습니다. 기존 기록과 키체인 항목은 자동 이전되지 않습니다.
 
 ## 빌드 8부터 업데이트하기
 
 빌드 7까지는 위 방법으로 새 DMG를 한 번 설치하세요. 기존 2.0.0 앱의 기록과 모델 폴더는 그대로 둡니다.
 
 1. **설정 → 앱 업데이트 → 업데이트 확인**을 누르세요. **앱을 시작할 때 자동으로 확인**을 켜면 새 버전이 있을 때 설정 옆에 표시합니다. 기본값은 꺼짐입니다. 버전을 조회할 때 GitHub에 녹음, 전사문, 사내 API 키를 보내지 않습니다.
-2. **DMG 받기 및 열기**를 누르면 앱이 파일 크기와 SHA-256을 검사합니다. 검증을 통과한 DMG만 엽니다. 작업을 저장하고 Dueting을 종료한 뒤 열린 DMG의 앱을 응용 프로그램 폴더에 복사해 교체하세요.
+2. **DMG 받기 및 열기**를 누르면 앱이 파일 크기와 SHA-256을 검사합니다. 검증을 통과한 DMG만 엽니다. 작업을 저장하고 Dueting을 종료한 뒤 열린 DMG의 앱을 응용 프로그램 폴더에 복사하세요. 빌드 8·9에서 처음 전환할 때는 이름이 달라 이전 앱이 남습니다.
 3. 사내망에서 조회나 다운로드가 차단되면 **릴리스 페이지 열기**로 브라우저에서 접속하거나 승인된 경로로 DMG와 체크섬을 옮기세요. 체크섬은 전송 오류를 확인합니다. 앱은 여전히 임시 서명판입니다.
 
 ## 첫 회의로 확인하기
@@ -29,6 +30,8 @@ Mac에서 회의를 녹음하거나 파일을 가져와 전사합니다. 한 모
 | 균형 | Cohere Transcribe 2.0 | Qwen3-ASR 1.7B로 일부 구간 대조 | 약 9.00 GB |
 | 정확도 우선 | Cohere Transcribe 2.0 | Qwen3-ASR 1.7B로 전체 대조 | 약 9.00 GB |
 | Qwen 단독 | Qwen3-ASR 1.7B | 사용 안 함 | 약 4.70 GB |
+| KoASR Nano | KoASR Nano 450M | 사용 안 함 | 약 0.94 GB |
+| KoASR 대조 | Cohere Transcribe 2.0 | KoASR Nano 450M으로 전체 대조 | 약 5.24 GB |
 | 기존 균형 | Cohere Transcribe 2.0 | Qwen3-ASR 0.6B로 전체 대조 | 약 6.18 GB |
 | 기존 경량 | Cohere Transcribe 2.0 Nano | Qwen3-ASR 0.6B로 전체 대조 | 약 2.80 GB |
 
@@ -42,6 +45,21 @@ Mac에서 회의를 녹음하거나 파일을 가져와 전사합니다. 한 모
 - **녹음** · 30초 정도 숫자와 제품명이 들어간 예문을 마이크로 녹음한 뒤 저장합니다. Mac의 시스템 출력은 별도 트랙으로 수집하지 않습니다. 파일 가져오기도 같은 방식으로 시험할 수 있습니다.
 - **대조** · 두 모델로 전사한 뒤 재확인 구간을 눌러 원음을 듣고 A, B 또는 직접 수정한 문장을 확정합니다. 다시 전사하면 수동 수정 내역이 교체될 수 있으니 중요한 결과는 먼저 내보내세요.
 - **파일 확인** · 기록의 **Markdown** 버튼을 누릅니다. 전사문과 인식 결과가 있는 모델별 원문이 자동 생성됩니다. 회의록 편집기에서 저장하면 `회의록.md`도 같은 폴더에 생깁니다. 앱의 음원과 기록은 `~/Library/Application Support/Dueting Rust/Sessions`에 있습니다.
+
+## 빌드 10 · KoASR Nano로 전사하기
+
+한국어 회의에서 영어 기술 용어와 금융 약어를 확인하려면 홈의 **KoASR Nano**를 선택합니다. **KoASR 대조**는 같은 구간을 Cohere와 KoASR로 각각 전사해 원문 A와 B에 저장합니다. 기존 경량 모드의 Cohere Nano와는 다른 모델입니다. 녹음에 맞는 모드를 고를 때는 두 결과와 원음을 함께 확인하세요.
+
+- 온라인에서는 **모델 받기**를 누릅니다. [KoASR Nano 450M V5.1.3](https://huggingface.co/minpeter/koasr-nano-450m/tree/240abb4284e1c9bee8cf8364929459a58eb0d265)의 원본 파일 5개를 받습니다.
+- 오프라인에서는 [GitHub 모델 릴리스](https://github.com/coille02/Dueting/releases/tag/models-koasr-nano-v1)의 `Dueting-KoASR-Nano-450M.tar`와 모델용 `SHA256SUMS.txt`를 앱 설치 파일과 다른 폴더에 받습니다. 해당 폴더에서 아래 명령을 실행합니다.
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt && tar -xf Dueting-KoASR-Nano-450M.tar
+```
+
+**설정 → 모델 폴더**에서 `koasr-nano-450m`을 담은 **상위 폴더**를 선택한 후 **다시 확인**을 누르세요. 기존 모델 폴더가 있다면 그 안에 `koasr-nano-450m`만 추가하면 됩니다. 두 모델로 대조하려면 같은 상위 폴더에 `cohere-transcribe-2.0`도 필요합니다.
+
+KoASR 전사를 시작할 때 원본 가중치의 SHA-256을 확인합니다. 엔진이 읽을 수 있도록 임시 복사본에서만 텐서 이름을 바꿉니다. 임시 파일용으로 약 1 GB의 여유 공간을 권장합니다. 모델 원본은 그대로 유지됩니다.
 
 ## 빌드 9 · 로컬 용어집
 
@@ -78,7 +96,7 @@ ExampleDB,이그잼플디비,인프라
 
 기본 저장소는 `https://github.com/coille02/Dueting`입니다. GitHub Enterprise Server로 옮긴 뒤에는 빌드 환경에 `DUETING_UPDATE_REPOSITORY=https://git.example.com/team/Dueting`을 설정하고 앱을 다시 빌드하세요. 사내 빌드를 한 번 설치하면 이후에는 해당 서버의 `/api/v3`에서만 릴리스를 조회합니다. 익명 읽기와 같은 호스트의 다운로드를 지원합니다. 로그인이 필요하면 브라우저로 릴리스 페이지를 여세요.
 
-최근 릴리스 100개 중 현재 태그보다 높은 정식판 `vX.Y.Z`와 미리보기 `vX.Y.Z-preview.N`을 비교합니다. 배포할 때 [CURRENT_TAG](native/src/update.rs)의 미리보기 번호, Cargo 버전, 앱의 빌드 번호와 배포 태그를 맞추세요. `Dueting-Rust-X.Y.Z-arm64.dmg`와 `SHA256SUMS.txt`가 모두 올라온 릴리스만 표시합니다. DMG 크기 제한은 512 MiB입니다. 초안과 모델 전용 태그는 제외합니다.
+최근 릴리스 100개 중 현재 태그보다 높은 정식판 `vX.Y.Z`와 미리보기 `vX.Y.Z-preview.N`을 비교합니다. 배포할 때 [CURRENT_TAG](native/src/update.rs)의 미리보기 번호, Cargo 버전, 앱의 빌드 번호와 배포 태그를 맞추세요. `Dueting-X.Y.Z-arm64.dmg`와 `SHA256SUMS.txt`를 배포합니다. 빌드 8·9도 업데이트를 찾도록 같은 DMG를 이전 이름 `Dueting-Rust-X.Y.Z-arm64.dmg`으로도 첨부하고 두 파일의 체크섬을 한 목록에 넣습니다. 빌드 10부터는 새 이름을 우선합니다. DMG 크기 제한은 512 MiB입니다. 초안과 모델 전용 태그는 제외합니다.
 
 공개 릴리스의 다운로드를 실제로 확인하려면 아래 명령을 실행하세요. 지정한 버전을 임시 폴더에서 검사한 뒤 삭제합니다. 앱을 실행하거나 설치하지 않습니다.
 

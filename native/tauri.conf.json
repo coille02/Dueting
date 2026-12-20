@@ -1,10 +1,10 @@
 {
-  "productName": "Dueting Rust",
+  "productName": "Dueting",
   "version": "2.0.0",
   "identifier": "local.dueting.rust",
   "build": { "frontendDist": "web/dist" },
   "app": {
-    "windows": [{ "label":"main","title":"Dueting Rust","width":1140,"height":730,"minWidth":920,"minHeight":575,"center":true }],
+    "windows": [{ "label":"main","title":"Dueting","width":1140,"height":730,"minWidth":920,"minHeight":575,"center":true }],
     "security": {
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'",
       "capabilities": [{ "identifier":"primary", "windows":["main"], "permissions":["core:event:allow-listen","core:event:allow-unlisten"] }]

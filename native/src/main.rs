@@ -644,7 +644,9 @@ mod tests {
         };
         let mut app = open();
         assert_eq!(app.opts["quality"], "balanced");
-        for mode in ["fast", "qwen", "balanced", "light", "standard", "high"] {
+        for mode in [
+            "fast", "qwen", "koasr", "koasr_dual", "balanced", "light", "standard", "high",
+        ] {
             app.dispatch(&json!({"action":"opt", "key":"quality", "value":mode})).unwrap();
             app = open();
             assert_eq!(app.opts["quality"], mode);

@@ -14,6 +14,8 @@ use std::{
 mod apple;
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 mod assets;
+#[cfg(all(unix, any(test, all(target_os = "macos", target_arch = "aarch64"))))]
+mod koasr;
 
 type Result<T> = std::result::Result<T, &'static str>;
 type Decoder = Box<dyn FnMut(&[f32]) -> Result<String>>;

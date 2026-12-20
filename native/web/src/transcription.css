@@ -1,6 +1,6 @@
 .modeChoices {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   margin: 10px 0 12px;
 }
@@ -30,13 +30,18 @@
 .candidates.solo { grid-template-columns: 1fr }
 .modeSelect { max-width: 12em; font-size: 12px; min-height: 30px; padding: 4px 7px }
 #home .config .modelPair { margin: 9px 0 12px }
-@media (max-height:610px) {
+@media (max-height:710px) {
   #home #illustration { display: none }
 }
-@media (max-height:740px) {
+@media (max-height:840px) {
   #home { gap: 18px; padding-block: 18px }
   #illustration { width: min(80%, 340px); margin-bottom: 8px }
   .actions { margin: 16px 0 10px }
+}
+
+@media (max-height:610px) {
+  #home { gap: 10px; padding-block: 10px }
+  .modeChoices label { padding-block: 6px }
 }
 
 .glossary-tools { flex-wrap:wrap; margin:10px 0; padding:8px 12px; background:#f5f7f9; border-radius:10px }

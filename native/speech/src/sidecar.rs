@@ -37,15 +37,17 @@ pub(super) fn infer(
     if !executable.is_absolute() {
         return Err(START.into());
     }
+    // The parent reclaims staged model files even if the child is killed
+    // mid-load and cannot run its own temporary-directory destructors.
+    let staging = tempfile::tempdir().map_err(|_| "전사 임시 폴더를 만들 수 없습니다.")?;
     let mut command = Command::new(executable);
     command
         .env_clear()
+        .env("TMPDIR", staging.path())
         .env("HF_HUB_OFFLINE", "1")
         .env("TOKENIZERS_PARALLELISM", "false");
-    for key in ["HOME", "TMPDIR"] {
-        if let Some(v) = std::env::var_os(key) {
-            command.env(key, v);
-        }
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
     }
     let mut process = Process(
         command
@@ -154,6 +156,26 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, ERROR);
         }
+    }
+
+    #[test]
+    fn cancellation_reclaims_the_child_staging_directory() {
+        let child = script(
+            r#"
+echo model > "$TMPDIR/weights" || exit 2
+printf '{"index":0,"text":"%s"}\n' "$TMPDIR"
+exec /bin/sleep 30"#,
+        );
+        let cancel = AtomicBool::new(false);
+        let mut staged = None;
+        let result = infer(&child, Value::Null, 2, &cancel, |_, text| {
+            let dir = std::path::PathBuf::from(text);
+            assert!(dir.join("weights").is_file());
+            staged = Some(dir);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(result.is_err());
+        assert!(!staged.unwrap().exists());
     }
 
     #[test]

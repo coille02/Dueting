@@ -30,7 +30,7 @@ export default defineConfig({
       // points. A different default could change the user's settings.
       const adaptations: [string | RegExp, string][] = [
         [bindings, ''],
-        ['Dueting/Models', 'Dueting Rust/Models'],
+        ['Dueting/Models', '앱 데이터 폴더의 Models'],
         ['hidden=write;', "hidden=!['prepare','transcribe'].includes(job);"],
         // React owns the model selector even when a background job finishes.
         ['#language, #model, #glossary', '#language, #glossary'],

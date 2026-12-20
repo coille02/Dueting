@@ -159,7 +159,7 @@ function Settings() {
       <Updates />
      </div>
      <div className="footer">
-       <span>Dueting Rust 2.0.0 · 빌드 9</span>
+       <span>Dueting 2.0.0 · 빌드 10</span>
        <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
        <button className="primary" data-go="prefsDone">완료</button>
      </div>

@@ -1,4 +1,4 @@
-use super::{Decoder, Engine, Job, Language, Result, assets};
+use super::{Decoder, Engine, Job, Language, Result, assets, koasr};
 use cohere_transcribe::{EngineConfig, Precision, TranscribeEngine, TranscriptMode};
 use objc2::rc::autoreleasepool;
 
@@ -17,8 +17,12 @@ pub(super) fn load(job: &Job) -> Result<Decoder> {
                     .with_model(model)
                     .with_precision(precision)
                     .with_progress(false);
-                let mut engine = TranscribeEngine::from_local(&job.root, cfg)
-                    .map_err(|_| "Cohere를 불러올 수 없습니다. 원본 모델, 두 토크나이저와 Metal 지원을 확인해 주세요.")?;
+                let stage = koasr::stage(&job.root, &config)?;
+                let root = stage.as_ref().map_or(job.root.as_path(), |d| d.path());
+                let mut engine = TranscribeEngine::from_local(root, cfg)
+                    .map_err(|_| "전사 모델을 불러올 수 없습니다. 원본 모델, 두 토크나이저와 Metal 지원을 확인해 주세요.")?;
+                // from_local reads both tokenizers and uploads the weights to Metal.
+                drop(stage);
                 let mut options = cohere_transcribe::TranscribeOptions::default();
                 options.language = match job.language {
                     Language::Ko => cohere_transcribe::Language::Ko,
@@ -29,9 +33,12 @@ pub(super) fn load(job: &Job) -> Result<Decoder> {
                 options.timestamps = false;
                 Ok(Box::new(move |samples| {
                     autoreleasepool(|_| {
-                        engine.transcribe_samples_16k(samples, &options)
+                        engine
+                            .transcribe_samples_16k(samples, &options)
                             .map(|result| result.text)
-                            .map_err(|_| "Cohere 전사 실패. 여유 메모리를 확인하거나 Nano 모델을 선택하세요.")
+                            .map_err(
+                                |_| "전사에 실패했습니다. 여유 메모리와 모델 파일을 확인하세요.",
+                            )
                     })
                 }))
             }

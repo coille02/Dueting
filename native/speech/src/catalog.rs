@@ -127,6 +127,41 @@ pub(super) const NANO: Model = Model {
     ],
 };
 
+pub(super) const KOASR: Model = Model {
+    decoder: Decoder::Cohere,
+    name: "koasr-nano-450m",
+    label: "KoASR Nano 450M",
+    owner: "minpeter",
+    revision: "240abb4284e1c9bee8cf8364929459a58eb0d265",
+    files: &[
+        Asset {
+            name: "processor_config.json",
+            bytes: 1187,
+            sha256: "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773",
+        },
+        Asset {
+            name: "config.json",
+            bytes: 2398,
+            sha256: "cccfc47e78729d7486b82bf105b0ed7de5296f9f9845c4cadc33982ff9dbc970",
+        },
+        Asset {
+            name: "alignment_tokenizer/tokenizer.json",
+            bytes: 1639617,
+            sha256: "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587",
+        },
+        Asset {
+            name: "tokenizer.json",
+            bytes: 1816684,
+            sha256: "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+        },
+        Asset {
+            name: "model.safetensors",
+            bytes: 938983204,
+            sha256: "68f5f7a89aa8fb9c9075014e2d27032c2c989abaafe801183f0fc771eeee7379",
+        },
+    ],
+};
+
 pub(super) const FULL: Model = Model {
     decoder: Decoder::Cohere,
     name: "cohere-transcribe-2.0",
