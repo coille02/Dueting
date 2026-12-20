@@ -9,25 +9,32 @@ permissions:
 jobs:
   probe:
     runs-on: macos-26
-    timeout-minutes: 12
+    timeout-minutes: 24
     steps:
-      - name: Check Metal and extract the tested build
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 'ea3e13f2c14af06f6e3691428fbaefae14e94f41'
+      - name: Add loader diagnostics to a temporary build for synthetic inputs
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
           swift -e 'import Metal; print("Metal:", MTLCreateSystemDefaultDevice()?.name ?? "unavailable")'
-          gh api repos/coille02/Dueting/actions/artifacts/17371420410/zip > build.zip
-          echo '20a8967199d4fd81cfa10cc21b2211edf9cbcd3abc5e9f9f91c574f4871722cb  build.zip' | shasum -a 256 -c -
-          unzip -q build.zip
-          shasum -a 256 -c SHA256SUMS.txt
-          mkdir disk
-          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/disk" Dueting-Rust-2.0.0-arm64.dmg
-          codesign --verify --deep --strict "disk/Dueting Rust.app"
-          cp "disk/Dueting Rust.app/Contents/MacOS/dueting-asr" .
-          hdiutil detach "$PWD/disk"
+          if ! xcrun -sdk macosx metal -v || ! xcrun -f metallib; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("native/asr/src/apple.rs")
+          s=p.read_text()
+          original=".map_err(|_| \"Cohere"
+          assert s.count(original)==2
+          p.write_text(s.replace(original, '.inspect_err(|err| eprintln!("probe: {err:?}"))'+original))
+          PY
+          rustup toolchain install stable --profile minimal --no-self-update
+          MACOSX_DEPLOYMENT_TARGET=15.0 cargo +stable build --release --locked --manifest-path native/asr/Cargo.toml
+          cp native/asr/target/release/dueting-asr .
       - name: Compare original and temporary remapped checkpoint on synthetic speech
         shell: bash
         run: |
@@ -69,8 +76,23 @@ jobs:
               shutil.copyfileobj(f,out)
           wav=Path('speech.wav').resolve()
           with wave.open(str(wav)) as w: end=w.getnframes()
-          for folder in (root,remap):
+          def run(folder):
               req=dict(engine='a',root=str(folder),wav=str(wav),language='ko',segments=[[0,end]])
               r=subprocess.run(['./dueting-asr'],input=json.dumps(req)+'\n',text=True,capture_output=True,timeout=90)
-              print(folder.name,r.returncode,r.stdout[:400])
+              print(folder.name,r.returncode,r.stdout[:400],r.stderr[-900:],flush=True)
+          for folder in (root,remap): run(folder)
+          baseline=Path('baseline').resolve()
+          for item,(size,digest) in {"model.safetensors":[912147414,"4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"],"processor_config.json":[1187,"c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"],"config.json":[1936,"257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95"],"tokenizer.json":[1816684,"e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"],"alignment_tokenizer/tokenizer.json":[1639617,"f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"]}.items():
+              f=baseline/item
+              f.parent.mkdir(exist_ok=True,parents=True)
+              if item in ['config.json','model.safetensors']:
+                  subprocess.run(['curl','--proto','=https','--retry','2','--max-time','180','-fsSL','https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/resolve/d99838e261282b5198596c33d7a106ca66230ff0/'+item,'-o',str(f)],check=True)
+              else:
+                  shutil.copyfile(root/item,f)
+              assert f.stat().st_size==size
+              with f.open('rb') as s:
+                  h=hashlib.sha256()
+                  for block in iter(lambda:s.read(1024*1024),b''): h.update(block)
+                  assert h.hexdigest()==digest
+          run(baseline)
           PY
