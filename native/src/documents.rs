@@ -117,7 +117,12 @@ fn markdown(doc: &Value, kind: &str) -> Option<String> {
         } else {
             ""
         };
-        text.push_str(&format!("\n\n**{time}{flag}**  \n"));
+        let corrected = if selected && row["beforeGlossary"].is_string() {
+            " · 용어 교정"
+        } else {
+            ""
+        };
+        text.push_str(&format!("\n\n**{time}{flag}{corrected}**  \n"));
         if body.is_empty() {
             text.push_str(EMPTY);
         } else {

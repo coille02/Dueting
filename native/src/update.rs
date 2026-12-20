@@ -11,7 +11,7 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 
-const CURRENT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-preview.4");
+const CURRENT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-preview.5");
 const DEFAULT_REPO: &str = "https://github.com/coille02/Dueting";
 const SUMS: &str = "SHA256SUMS.txt";
 const NETWORK: &str = "GitHub에 연결할 수 없습니다. 네트워크와 저장소 접근 권한을 확인하세요.";

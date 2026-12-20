@@ -11,6 +11,14 @@ declare global {
 
 export const settings = new Settings()
 
+type GlossaryListener = (event: NativeEvent) => void
+let glossaryListener: GlossaryListener | undefined
+
+export function watchGlossary(fn: GlossaryListener) {
+  glossaryListener = fn
+  return () => { glossaryListener = undefined }
+}
+
 function warn(message: string) {
   window.receive({ type: 'warning', message })
 }
@@ -18,8 +26,10 @@ function warn(message: string) {
 function dispatch(message: Command) {
   // The native app emits safe, localized errors via the event stream.
   // Never echo raw IPC rejection strings, which can contain request data.
-  void invoke('dispatch', { message }).catch(() =>
-    warn('앱과 통신할 수 없습니다. 작업 결과를 확인해 주세요.'))
+  void invoke('dispatch', { message }).catch(() => {
+    if (message.action === 'saveGlossary') glossaryListener?.({ type: 'error' })
+    warn('앱과 통신할 수 없습니다. 작업 결과를 확인해 주세요.')
+  })
 }
 
 export function submitCredential(request: CredentialRequest, secret: string) {
@@ -48,6 +58,7 @@ export async function start() {
   // prefs and state before the command promise has settled.
   await listen<NativeEvent>('dueting', ({ payload }) => {
     settings.receive(payload)
+    glossaryListener?.(payload)
     window.receive(payload)
   })
   mount({ postMessage }, qualities, settings)

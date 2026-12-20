@@ -32,7 +32,8 @@ pub(super) fn upgrade_model_lists(saved: &mut Value) {
 pub fn defaults() -> Value {
     json!({
         "language":"ko", "quality":"balanced", "models":"", "caFile":"", "baseURL":"",
-        "model":MODELS[0], "modelIDs":MODELS.join("\n"), "glossary":""
+        "model":MODELS[0], "modelIDs":MODELS.join("\n"), "glossary":"",
+        "customGlossary":"", "localGlossary":false, "publicGlossary":true, "shareGlossary":false
     })
 }
 
@@ -78,6 +79,8 @@ impl Controller {
     }
 
     pub fn select_profile(&mut self) {
+        // Imported terms may only be shared after opting in for this server.
+        self.opts["shareGlossary"] = false.into();
         let saved = &self.profiles[s(&self.opts, "baseURL")];
         let list = saved["list"]
             .as_str()
@@ -222,8 +225,10 @@ impl Controller {
                     return Err("대조할 전사문을 선택하세요.".into());
                 }
                 request["rows"] = json!(rows);
-                request["opts"]["glossary"] = s(&self.opts, "glossary").into();
-                ("사내 모델에 대조를 요청할까요?", format!("직접 확정하지 않은 불일치 구간의 두 후보와 용어집을 보냅니다. 녹음 파일은 이 요청에서 제외됩니다. 사내 전송이 허용된 내용인지 확인하세요.\n\n{url}\n{model}"))
+                let (hints, count) = terminology::review_hints(&self.opts, rows, "");
+                let length = hints.encode_utf16().count();
+                request["opts"]["glossary"] = hints.into();
+                ("사내 모델에 대조를 요청할까요?", format!("대조할 두 원문과 AI용 용어 {length}자를 보냅니다. 로컬에서 자동 선택한 표기 {count}개가 포함됩니다. 녹음 파일과 로컬 용어집 전체는 전송하지 않습니다.\n\n{url}\n{model}"))
             }
             "minutesDraft" | "minutesRevise" => {
                 if rows.is_empty() || s(m, "id").is_empty() || s(m, "id") != s(&self.current, "id")
@@ -237,7 +242,7 @@ impl Controller {
                             .filter_map(|r| r["text"].as_str().map(Value::from))
                             .collect(),
                     );
-                    ("회의록 초안을 작성할까요?", "선택된 전사문 전체")
+                    ("회의록 초안을 작성할까요?", "로컬 교정과 직접 편집이 반영된 전사문 전체")
                 } else {
                     request["minutes"] = s(m, "value").into();
                     ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
@@ -253,6 +258,14 @@ impl Controller {
             .or_else(|| platform::secret(&account))
             .filter(|v| !v.is_empty())
             .ok_or("설정에서 사내 API 키를 등록하세요.")?;
+        if job == "review" && self.opts["shareGlossary"] == true {
+            // The credential may exclude additional rows. Never send a wider
+            // selection than the one the user just confirmed.
+            let (hints, _) = terminology::review_hints(&self.opts, rows, &key);
+            if request["opts"]["glossary"] != hints {
+                return Err("인증 정보가 의심되는 구간이 있어 자동 용어 공유를 중단했습니다.".into());
+            }
+        }
         request["key"] = key.into();
         let result = match dueting_ai::run(&request, &|event| self.send(event)) {
             Err(message) if matches!(job, "minutesDraft" | "minutesRevise") => {
@@ -268,6 +281,8 @@ impl Controller {
                 .send(json!({"type":"draft","id":self.current["id"],"minutes":result["minutes"]})),
             "review" if result["keptPrevious"] != true => {
                 self.current["rows"] = result["rows"].clone();
+                let local = self.current["glossaryApplied"] == true && self.opts["localGlossary"] == true;
+                terminology::apply(&mut self.current, &self.opts, local);
                 if result["rows"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|r| r["status"] == "suggested"))

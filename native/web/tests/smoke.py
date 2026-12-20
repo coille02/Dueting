@@ -14,7 +14,7 @@ ORIGIN = "https://dueting.test/"
 MOCK = """
 window.commands = [];
 window.updateCalls = [];
-window.latest = "v2.0.0-preview.5";
+window.latest = "v2.0.0-preview.6";
 window.__TAURI_INTERNALS__ = {
     transformCallback(fn) {
         window.emit = payload => fn({event: "dueting", id: 1, payload});
@@ -86,7 +86,7 @@ def check_updates(page):
     page.get_by_role("button", name="릴리스 페이지 열기").click()
     assert page.evaluate("updateCalls") == [dict(cmd="check_update"), dict(cmd="check_update"),
                                              dict(cmd="open_releases")]
-    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.5'")
+    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.6'")
     check.click()
     offer = page.get_by_role("button", name="DMG 받기 및 열기")
     offer.wait_for()
@@ -102,7 +102,7 @@ def check_updates(page):
     assert page.evaluate("updateCalls") == [dict(cmd="check_update")]
     page.click("aside [data-go=settings]")
     assert automatic.is_checked()
-    assert "v2.0.0-preview.5" in status.inner_text()
+    assert "v2.0.0-preview.6" in status.inner_text()
     page.evaluate("window.failUpdate = 'download_update'")
     page.get_by_role("button", name="DMG 받기 및 열기").click()
     status.get_by_text("준비하지 못했습니다").wait_for()
@@ -110,7 +110,7 @@ def check_updates(page):
     page.evaluate("window.failUpdate = null")
     page.get_by_role("button", name="다시 시도", exact=True).click()
     assert check.is_disabled() and status.locator("button").is_disabled()
-    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.5")] * 2
+    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.6")] * 2
     page.evaluate("finishDownload()")
     status.get_by_text("응용 프로그램 폴더", exact=False).wait_for()
     automatic.uncheck()
@@ -180,6 +180,22 @@ def run():
         send("state", session={}, history=[])
         go("settings", "aside")
         assert "Dueting Rust/Models" in page.inner_text("#models")
+        panel = page.locator("#localGlossaryPanel > summary")
+        panel.click()
+        assert not page.is_checked("#shareGlossary")
+        page.check("#localGlossary")
+        page.set_input_files("#glossaryFile", {
+            "name":"sample.csv", "mimeType":"text/csv",
+            "buffer":"term,aliases,domain\nDemoPay,데모페이,결제".encode()
+        })
+        page.wait_for_function("document.querySelector('#customGlossary').value.includes('DemoPay')")
+        page.click("#saveGlossary")
+        custom = "DemoPay\t데모페이\t결제"
+        expect("saveGlossary", custom=custom, enabled=True, usePublic=True, share=False)
+        opts.update(localGlossary=True, publicGlossary=True, customGlossary=custom, shareGlossary=False)
+        prefs()
+        send("glossarySaved")
+        panel.click()
         new_model = "DeepSeek-V4.1-Flash-1214"
         opts["modelIDs"] = "team/fast\n" + new_model
         prefs()
@@ -294,6 +310,16 @@ def run():
         expect("transcribe", value="")
         solo = dict(row, a="시작합니다", b="", bSkipped=True, text="시작합니다", status="solo", reason="단독")
         send("state", session=dict(doc, quality="fast", rows=[solo]), history=[])
+        go("applyGlossary", "#tools")
+        expect("applyGlossary", id="sample")
+        fixed = dict(solo, a="데모페이", beforeGlossary="데모페이", text="DemoPay")
+        send("state", session=dict(doc, quality="fast", rows=[fixed]), history=[])
+        assert "데모페이" in page.inner_text("#rows .glossary-change")
+        assert "DemoPay" in page.inner_text("#rows .result")
+        go("undoGlossary", "#tools")
+        expect("undoGlossary", id="sample")
+        send("state", session=dict(doc, quality="fast", rows=[solo]), history=[])
+        assert not page.locator("#rows .glossary-change").count()
         assert "Qwen" not in page.inner_text("#docHead")
         assert page.inner_text("#rows .tag") == "단독 전사"
         assert page.inner_text("[data-filter=pending]") == "재확인 0"

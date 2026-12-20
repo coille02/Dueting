@@ -11,7 +11,7 @@ const controller = 'virtual:dueting-controller'
 export default defineConfig({
   base: './',
   build: { target: 'safari16.4', modulePreload: false },
-  server: { host: '127.0.0.1', port: 5173, strictPort: true, fs: { allow: ['.', shared] } },
+  server: { host: '127.0.0.1', port: 5173, strictPort: true, fs: { allow: ['.', shared, fileURLToPath(new URL('../src/glossary.json', import.meta.url))] } },
   plugins: [{
     name: 'dueting-controller',
     resolveId(id) {

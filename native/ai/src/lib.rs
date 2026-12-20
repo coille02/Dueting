@@ -11,7 +11,7 @@ use api::Session;
 use serde_json::{json, Value};
 
 pub use api::{DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
-pub use review::compare;
+pub use review::{compare, review_context};
 
 // Errors use fixed messages and local chunk indices. Provider replies, URLs,
 // headers and underlying transport errors can contain credentials or transcripts.

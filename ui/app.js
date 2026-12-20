@@ -164,6 +164,12 @@ function renderTools(){
  const check=rows.filter(r=>r.status==='suggested').length;
  const tabs=[['all','전체',rows.length],['pending','재확인',left],['suggested','AI 추천',check]];
  const solo=rows.filter(r=>r.bSkipped).length;
+ const corrected=rows.filter(r=>typeof r.beforeGlossary==='string').length;
+ const vocabulary=(!doc.demo&&qualities.fast&&(opts.localGlossary||corrected))?
+   `<div class="toolRow glossary-tools"><small>로컬 용어 교정 · ${corrected}개 구간</small>
+    ${opts.localGlossary?'<button class="small" data-go="applyGlossary">현재 용어집 적용</button>':''}
+    ${corrected?'<button class="small" data-go="undoGlossary">교정 되돌리기</button>':''}
+    <small>직접 확정한 문장과 회의록은 유지됩니다.</small></div>`:'';
  const review=solo===rows.length?'':`<button class="small primary" data-go="${hasKey&&opts.model?'review':'settings'}">${icon('spark')}${hasKey&&opts.model?'사내 AI로 대조':'사내 AI 설정'}</button>
  <span class="dim">${esc(opts.model)}</span>`;
  const {available,partial}=modeState();
@@ -175,7 +181,7 @@ function renderTools(){
  <button class="icon" data-go="settings" title="설정">${icon('settings')}</button><span class="spacer"></span>
  ${qualities.fast?modeSelect():''}${retry}</div>`:'')+
  `<div class="toolRow">${tabs.map(([key,title,n])=>`<button class="pill ${filter===key?'on':''}" data-filter="${key}">${title} ${n}</button>`).join('')}<span class="spacer"></span><input type="search" placeholder="전사문 검색" aria-label="전사문 검색" id="query" value="${esc(query)}"></div>`+
- `<small>${info}</small>`;
+ `<small>${info}</small>`+vocabulary;
  $('query').disabled=editing!==null;
  $('query').oninput=e=>{query=e.target.value;renderRows()};
 }
@@ -205,6 +211,7 @@ function renderRows(){
    ${doc.demo?`<span class="time">${time(r.start)}</span>`:`<button title="해당 구간 재생" class="time" data-go="segment">${icon('play')}${time(r.start)} – ${time(r.end)}</button>`}
    <span class="tag ${esc(r.status)}">${esc(statuses[r.status]||'확인 필요')}</span>
    <span class="spacer"></span><button class="small" data-go="edit">${icon('edit')}수정</button></div>
+   ${typeof r.beforeGlossary==='string'?`<small class="glossary-change">용어 교정 · 교정 전 ${esc(r.beforeGlossary)}</small>`:''}
    <div class="result">${esc(r.text||'인식 결과 없음')}</div>
    <div class="editing" hidden></div>
    <details ${pending(r)?'open':''}><summary>${r.bSkipped?'전사 원문':'원문 대조'} · ${esc(r.reason)}${r.status==='suggested'&&r.reviewModel?' · '+esc(r.reviewModel):''}</summary>
@@ -296,7 +303,7 @@ document.addEventListener('click',e=>{
  const action=b.dataset.go;
  if(action==='close'){b.closest('dialog').close();return}
  if(job&&action!=='cancel'){return}
- if(editing!==null && (b.dataset.filter||['new','demo','load','transcribe','review','export','copy','rename','trash','minutes','issue','openMarkdown'].includes(action))){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
+ if(editing!==null && (b.dataset.filter||['new','demo','load','transcribe','review','applyGlossary','undoGlossary','export','copy','rename','trash','minutes','issue','openMarkdown'].includes(action))){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
  if(action && Publishing.onClick(action))return;
  if(b.dataset.filter){filter=b.dataset.filter;editing=null;renderTools();renderRows();return}
  if(b.dataset.export){$('exportDialog').close();post('export',{value:b.dataset.export});return}
@@ -307,6 +314,9 @@ document.addEventListener('click',e=>{
    case 'settings':settings();break;
    case 'play':
      if(playing)post('stop');else post('play',{start:position>=doc.duration-.01?0:position});break;
+   case 'applyGlossary':case 'undoGlossary':
+     if(doc.id&&!doc.demo)post(action,{id:doc.id});
+     break;
    case 'segment':post('play',{start:row.start,end:row.end});break;
    case 'edit':if(editing===null)editRow(row.id);else toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');break;
    case 'undo':editing=null;renderTools();renderRows();break;
