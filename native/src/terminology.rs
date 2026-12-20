@@ -34,8 +34,44 @@ pub(super) fn review_hints(opts: &Value, rows: &[Value], key: &str) -> (String, 
     (hints, count)
 }
 
-/// A new comparison always starts with one unmodified ASR candidate. Applying
-/// the glossary twice must not turn an earlier replacement into a second one.
+fn correct_row(row: &mut Value, dict: &glossary::Glossary) -> bool {
+    let original = s(row, "text");
+    let result = dict.correct(original);
+    if result == original {
+        return false;
+    }
+    row["beforeGlossary"] = row["text"].clone();
+    row["text"] = result.into();
+    true
+}
+
+// A review may take place long after the dictionary was changed. Keep the
+// saved display text if the AI chose the same raw candidate, including rows
+// it never saw. Only explicit reapplication should refresh those corrections.
+pub(super) fn merge_review(doc: &mut Value, opts: &Value, mut reviewed: Value) {
+    let enabled = doc["glossaryApplied"] == true && opts["localGlossary"] == true;
+    let dict = enabled.then(|| dictionary(opts));
+    if let (Some(old), Some(new)) = (doc["rows"].as_array(), reviewed.as_array_mut()) {
+        for (prior, row) in old.iter().zip(new) {
+            if row["status"] == "manual" || !row["text"].is_string() {
+                continue;
+            }
+            let original = prior.get("beforeGlossary").filter(|v| v.is_string())
+                .unwrap_or(&prior["text"]);
+            if row["id"] == prior["id"] && row["text"] == *original {
+                if prior["beforeGlossary"].is_string() {
+                    row["beforeGlossary"] = original.clone();
+                    row["text"] = prior["text"].clone();
+                }
+            } else if let Some(glossary) = &dict {
+                correct_row(row, glossary);
+            }
+        }
+    }
+    doc["rows"] = reviewed;
+}
+
+// Applying twice must not turn an earlier replacement into a second one.
 pub(super) fn apply(doc: &mut Value, opts: &Value, enable: bool) -> usize {
     let dict = enable.then(|| dictionary(opts));
     let mut changed = 0;
@@ -50,13 +86,7 @@ pub(super) fn apply(doc: &mut Value, opts: &Value, enable: bool) -> usize {
                 }
             }
             if let Some(glossary) = &dict {
-                let original = s(row, "text");
-                let result = glossary.correct(original);
-                if result != original {
-                    row["beforeGlossary"] = row["text"].clone();
-                    row["text"] = result.into();
-                    changed += 1;
-                }
+                changed += usize::from(correct_row(row, glossary));
             }
         }
     }
@@ -141,6 +171,31 @@ mod tests {
     }
 
     #[test]
+    fn review_does_not_silently_refresh_older_corrections() {
+        let saved = json!({"glossaryApplied":true, "rows":[
+            {"id":0,"text":"OldPay","beforeGlossary":"데모페이"},
+            {"id":1,"text":"데모페이"},
+            {"id":2,"text":"OldPay","beforeGlossary":"데모페이"}
+        ]});
+        let reviewed = json!([
+            {"id":0,"text":"데모페이","status":"suggested"},
+            {"id":1,"text":"데모페이"},
+            {"id":2,"text":"데모페이 처리"}
+        ]);
+        for enabled in [false, true] {
+            let mut doc = saved.clone();
+            let opts = json!({"localGlossary":enabled,"customGlossary":CUSTOM});
+            merge_review(&mut doc, &opts, reviewed.clone());
+            assert_eq!(doc["rows"][0]["text"],"OldPay");
+            assert_eq!(doc["rows"][0]["status"],"suggested");
+            assert_eq!(doc["rows"][1]["text"],"데모페이");
+            assert_eq!(doc["rows"][2]["text"],if enabled {"DemoPay 처리"} else {"데모페이 처리"});
+            apply(&mut doc, &opts, false);
+            assert_eq!(doc["rows"],reviewed);
+        }
+    }
+
+    #[test]
     fn send_only_eligible_spellings_and_keep_explicit_hints_first() {
         let mut opts = json!({"glossary":"Acronym","baseURL":"https://ai.invalid","customGlossary":CUSTOM});
         let rows = [
@@ -166,6 +221,11 @@ mod tests {
         let mut app = open();
         let server = |url:&str|json!({"action":"opt","key":"baseURL","value":url});
         app.dispatch(&server("https://a.invalid")).unwrap();
+        app.current = json!({"id":"other","rows":[{"a":"데모페이","b":"데모패이"}]});
+        for id in ["", "stale"] {
+            let request = json!({"action":"review", "id":id});
+            assert_eq!(app.ai_action(&request).unwrap_err(), "대조할 전사문을 선택하세요.");
+        }
         let mut msg = json!({"action":"saveGlossary","custom":CUSTOM,"enabled":true,
             "usePublic":false,"share":true,"destination":"https://b.invalid"});
         assert!(app.dispatch(&msg).is_err());

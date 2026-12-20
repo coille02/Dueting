@@ -80,6 +80,48 @@ fn boundary(tail: &str) -> bool {
     )
 }
 
+// The input is already space-folded, so this covers e.g. "삼천", "삼 천 원",
+// "스물다섯 건" and "한 시간" even when a private alias spans several words.
+fn quantity(alias: &str) -> bool {
+    let mut number = alias;
+    for suffix in [
+        "퍼센트", "시간", "달러", "원", "엔", "건", "명", "주", "개", "대", "번",
+        "배", "년", "개월", "월", "일", "시", "분", "초", "회", "장", "개씩",
+    ] {
+        if let Some(stem) = number.strip_suffix(suffix).filter(|s| !s.is_empty()) {
+            number = stem;
+            break;
+        }
+    }
+    if number.chars().all(|c| "공영일이삼사오육륙칠팔구십백천만억조경점".contains(c)) {
+        return true;
+    }
+    for tens in ["열", "스물", "스무", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔"] {
+        if let Some(rest) = number.strip_prefix(tens) {
+            number = rest;
+            break;
+        }
+    }
+    matches!(number, "" | "하나" | "한" | "둘" | "두" | "셋" | "세" | "넷" | "네"
+        | "다섯" | "여섯" | "일곱" | "여덟" | "아홉" | "한두" | "두세")
+}
+
+fn protected_meaning(alias: &str) -> bool {
+    quantity(alias)
+        || alias.starts_with('안')
+        || [
+            "승인", "결제", "결재", "취소", "보류", "지급", "환불", "아니", "아님",
+            "아닙", "아닌", "아직", "없", "못", "않", "안되", "안돼", "안됐", "안됨",
+            "안했", "안해", "안하", "안함", "안할", "안합", "말자", "마세요", "금지",
+            "거절", "거부", "체결", "매도", "매수", "퍼센트", "바이트", "비트",
+            "만원", "억원", "천원", "불가", "철회", "확정", "결정", "확인", "반려",
+            "중단", "중지", "차단", "허용", "실패", "성공", "미정", "예정", "미완",
+            "완료", "검토", "연기", "제외", "반대", "동의", "접수", "제출",
+        ]
+        .iter()
+        .any(|part| alias.contains(*part))
+}
+
 fn safe_alias(term: &str, alias: &str, context: &str) -> bool {
     // Only correct explicit Korean pronunciations into Latin-script product names.
     // Never turn a Korean decision, amount or negation into another Korean word.
@@ -90,11 +132,7 @@ fn safe_alias(term: &str, alias: &str, context: &str) -> bool {
         || (alias.chars().count() < 2 && alias != "밴")
         || matches!(term.to_ascii_uppercase().as_str(), "GB" | "GBPS" | "BP" | "POD")
         || matches!(alias, "한글" | "야매" | "다우" | "시소" | "포드" | "결쩨" | "비피" | "파드")
-        || ["승인", "결제", "결재", "취소", "보류", "부지급", "환불", "아니", "없", "안됨",
-            "안했", "안해", "말자", "금지", "거절", "않", "체결", "매도", "매수", "퍼센트",
-            "바이트", "비트", "만원", "억원", "천원", "불가", "보류", "철회"]
-            .iter()
-            .any(|part| alias.contains(*part))
+        || protected_meaning(alias)
     {
         return false;
     }
@@ -312,6 +350,28 @@ mod tests {
         let text = "https://example.org/젠킨스 /opt/젠킨스/bin 젠킨스@local.dev \u{0060}쿠버 네티스\u{0060}";
         assert_eq!(g.correct(text), text);
         assert!(g.relevant(text).is_empty());
+    }
+
+    #[test]
+    fn private_aliases_do_not_rewrite_amounts_negations_or_status() {
+        let g = Glossary::new(
+            "OK\t안돼요|못해요|일억|삼천|삼만원|이십오점오|열두건|스물다섯|한시간\nYES\t금지|반려|안했어요|처리못함|미확정|거부|신청취소|중단|아직몰라요",
+            false,
+        );
+        for text in [
+            "안 돼요. 못해요. 안했어요. 처리 못함.",
+            "일억 원, 삼천 원, 삼만 원, 이십오 점 오 퍼센트.",
+            "열두 건 중 스물다섯, 한 시간입니다.",
+            "금지 반려 미확정 거부 신청 취소 중단 아직 몰라요.",
+        ] {
+            assert_eq!(g.correct(text), text);
+            assert!(g.relevant(text).is_empty());
+        }
+        let mixed = Glossary::new("DemoPay\t데모페이", true);
+        assert_eq!(
+            mixed.correct("데모페이에서 에프디에스는 안 돼요. 삼천 원만 미승인."),
+            "DemoPay에서 FDS는 안 돼요. 삼천 원만 미승인."
+        );
     }
 
     #[test]

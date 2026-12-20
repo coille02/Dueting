@@ -6,7 +6,7 @@ test page. Requests are intercepted offline, including the initial page load.
 import os
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect as expect_ui, sync_playwright
 
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
@@ -188,9 +188,9 @@ def run():
             "name":"sample.csv", "mimeType":"text/csv",
             "buffer":"term,aliases,domain\nDemoPay,데모페이,결제".encode()
         })
-        page.wait_for_function("document.querySelector('#customGlossary').value.includes('DemoPay')")
-        page.click("#saveGlossary")
         custom = "DemoPay\t데모페이\t결제"
+        expect_ui(page.locator("#customGlossary")).to_have_value(custom)
+        page.click("#saveGlossary")
         expect("saveGlossary", custom=custom, enabled=True, usePublic=True, share=False)
         opts.update(localGlossary=True, publicGlossary=True, customGlossary=custom, shareGlossary=False)
         prefs()
@@ -365,7 +365,7 @@ def run():
         prefs()
         send("state", session=doc, history=[doc])
         go("review")
-        expect("review", value="")
+        expect("review", id="sample")
         page.click("[data-pick=b]")
         expect("edit", id=0, value="50대")
         send("saved", row=dict(row, status="manual", text="50대"))

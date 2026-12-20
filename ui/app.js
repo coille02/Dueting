@@ -314,7 +314,7 @@ document.addEventListener('click',e=>{
    case 'settings':settings();break;
    case 'play':
      if(playing)post('stop');else post('play',{start:position>=doc.duration-.01?0:position});break;
-   case 'applyGlossary':case 'undoGlossary':
+   case 'review':case 'applyGlossary':case 'undoGlossary':
      if(doc.id&&!doc.demo)post(action,{id:doc.id});
      break;
    case 'segment':post('play',{start:row.start,end:row.end});break;

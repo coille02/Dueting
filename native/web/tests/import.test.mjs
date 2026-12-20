@@ -24,6 +24,13 @@ test('cross-domain entries remain distinct and collisions with default aliases a
   assert.deepEqual(result.conflicts, ['피 지', '데모'])
 })
 
+test('decomposed Hangul is stored in the same form used by the conflict preview', () => {
+  const line = 'Other\t에프디에스\t보안'
+  const result = summarizeGlossary(parseGlossary(line.normalize('NFD')), parseGlossary('FDS\t에프디에스'))
+  assert.deepEqual(result.conflicts, ['에프디에스'])
+  assert.equal(result.custom, line)
+})
+
 test('invalid rows fail atomically without echoing their contents', async () => {
   for (const line of ['not,a,header', 'a\tb\tc\td', '\talias', '"unterminated',
     'term,aliases,domain\n"one,two",,', 'https://invalid.test', 'user@example.net',

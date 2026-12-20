@@ -221,7 +221,7 @@ impl Controller {
                 format!("다음 주소에 API 키와 테스트 문장만 보냅니다.\n\n{url}\n{model}"),
             ),
             "review" => {
-                if rows.is_empty() {
+                if rows.is_empty() || s(m, "id").is_empty() || s(m, "id") != s(&self.current, "id") {
                     return Err("대조할 전사문을 선택하세요.".into());
                 }
                 request["rows"] = json!(rows);
@@ -280,9 +280,7 @@ impl Controller {
             "minutesDraft" | "minutesRevise" => self
                 .send(json!({"type":"draft","id":self.current["id"],"minutes":result["minutes"]})),
             "review" if result["keptPrevious"] != true => {
-                self.current["rows"] = result["rows"].clone();
-                let local = self.current["glossaryApplied"] == true && self.opts["localGlossary"] == true;
-                terminology::apply(&mut self.current, &self.opts, local);
+                terminology::merge_review(&mut self.current, &self.opts, result["rows"].clone());
                 if result["rows"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|r| r["status"] == "suggested"))

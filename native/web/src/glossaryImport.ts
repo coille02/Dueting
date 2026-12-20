@@ -25,7 +25,8 @@ export async function decodeGlossary(file: Blob) {
 }
 
 export function parseGlossary(text: string): Entry[] {
-  const lines = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n')
+  // Store the same Hangul composition the conflict preview matched.
+  const lines = text.normalize('NFC').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n')
   const start = lines.findIndex(row => row.trim())
   if (start < 0) return []
   const separator = lines[start].includes('\t') ? '\t' : ','

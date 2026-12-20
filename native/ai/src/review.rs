@@ -284,7 +284,7 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
         if !row.is_object() {
             return Err("비교할 전사문을 확인하세요.");
         }
-        prior |= row["status"] == "suggested";
+        prior |= row["status"] == "suggested" || row["beforeGlossary"].is_string();
         let (mut checked, candidate) = if row["status"] == "manual" {
             (row.clone(), false)
         } else {

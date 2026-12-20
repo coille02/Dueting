@@ -145,6 +145,17 @@ fn only_eligible_rows_sent_and_reordered_votes_are_grounded() {
 }
 
 #[test]
+fn failed_review_keeps_the_last_local_correction() {
+    let mut req = request("review");
+    req["rows"] = json!([{
+        "a":"데모페이", "b":"데모패이", "text":"DemoPay",
+        "beforeGlossary":"데모페이", "status":"check"
+    }]);
+    let result = dispatch(&req, &|_| {}, &|_, _| Err("연결 실패")).unwrap();
+    assert_eq!(result, json!({"rows":req["rows"],"keptPrevious":true}));
+}
+
+#[test]
 fn failed_second_batch_rolls_back_only_on_re_review() {
     for prior in [false, true] {
         let mut req = request("review");
