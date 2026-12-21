@@ -12,12 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: '2ba3f73132919d7c3099b0d3c6fa3032a5a1f49d'
+          ref: '0a9b38ac63924197deb8d9461c154ecc2aeb667e'
           persist-credentials: false
       - name: Compile and test the original audio helper
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '2ba3f73132919d7c3099b0d3c6fa3032a5a1f49d'
+          test "$(git rev-parse HEAD)" = '0a9b38ac63924197deb8d9461c154ecc2aeb667e'
           test "$(uname -m)" = arm64
           sw_vers
           flags=(-parse-as-library -swift-version 5 -O -target arm64-apple-macosx15.0 -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia)
