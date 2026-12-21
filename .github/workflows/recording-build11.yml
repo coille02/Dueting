@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   audio:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 9
     steps:
       - uses: actions/checkout@v4
@@ -85,11 +85,15 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/Conversion.swift"
           sed '/^@main/,$d' native/ci/SystemAudio.swift > "$src"
+          perl -pi -e 's/let status = c.convert/let status = c.convert/; s/throw Failure\.format/print("Conversion rejected at line", #line); throw Failure.format/g' "$src"
           cat >> "$src" <<'SWIFT'
           @main
           enum TestInput {
               static func main() throws {
+                  setbuf(stdout,nil)
+                  var failures = 0
                   for r in [16000,44100,48000] {
+                    do {
                       let source = AVURLAsset(url:URL(fileURLWithPath:"\(r).wav"))
                       let reader = try AVAssetReader(asset:source)
                       let track = source.tracks(withMediaType:.audio)[0]
@@ -99,13 +103,16 @@ jobs:
                       let input = Input()
                       var frames=0, peak:Float=0
                       while let buffer = out.copyNextSampleBuffer() {
+                          if frames == 0 { print("rate",r,"samples",CMSampleBufferGetNumSamples(buffer),"ASBD", CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(buffer)!)!.pointee) }
                           let pcm=try input.mono(buffer)
                           frames += pcm.count
                           for v in pcm { peak = max(peak,abs(v)) }
                       }
                       print("Conversion",r,"Hz to 16k, output samples",frames,"peak",peak)
                       guard reader.status == .completed, abs(frames-rate*10) < rate/100, peak > 0.1, peak < 0.5 else { throw Failure.format }
+                    } catch { print("Error at rate",r,error);failures += 1 }
                   }
+                  if failures > 0 {exit(1)}
                   print("PASS mono and stereo conversion")
               }
           }
