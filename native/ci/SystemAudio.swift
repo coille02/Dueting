@@ -225,9 +225,18 @@ private final class Input {
     var last = Date()
     private var converter: AVAudioConverter?
 
-    func mono(_ sample: CMSampleBuffer) throws -> [Float] {
+    typealias Write = ([Float], Int64) throws -> Void
+    private var nextPacket: Int64?
+    private var start: Int64 = 0
+    private var inputFrames = 0
+    private var outputFrames = 0
+
+    func receive(_ sample: CMSampleBuffer, write: Write) throws {
         let count = CMSampleBufferGetNumSamples(sample)
-        guard count > 0, count <= 192_000,
+        // An empty marker has no presentation time or PCM to convert.
+        guard count > 0 else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        guard sample.isValid, pts.isNumeric, count <= 192_000,
               let desc = CMSampleBufferGetFormatDescription(sample),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc),
               asbd.pointee.mFormatID == kAudioFormatLinearPCM,
@@ -239,29 +248,79 @@ private final class Input {
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(count),
                                                             into: pcm.mutableAudioBufferList) == noErr
         else { throw Failure.format }
+        let stamp = CMTimeConvertScale(pts, timescale: Int32(rate), method: .roundHalfAwayFromZero).value
+        try append(pcm, at: stamp, write: write)
+    }
+
+    // Input timestamps describe the original packets. The rate converter can
+    // retain a partial block, then emit more than one packet on its next call.
+    func append(_ pcm: AVAudioPCMBuffer, at stamp: Int64, write: Write) throws {
+        let format = pcm.format
+        let duration = Double(pcm.frameLength) * Double(rate) / format.sampleRate
+        guard stamp >= 0, stamp < Int64.max - 1_000_000 else { throw Failure.gap }
+        if let nextPacket = nextPacket {
+            let jump = stamp - nextPacket
+            guard jump >= -2, jump <= Int64(rate / 4) else { throw Failure.gap }
+            if jump > 2 { try finish(write: write) }
+        }
         if converter == nil {
             guard let target = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
                   let c = AVAudioConverter(from: format, to: target) else { throw Failure.format }
-            c.primeMethod = .none
             c.downmix = true
             converter = c
+            start = stamp
         }
-        let capacity = AVAudioFrameCount(ceil(Double(count * rate) / format.sampleRate)) + 128
-        guard let c = converter, c.inputFormat.isEqual(format),
-              let out = AVAudioPCMBuffer(pcmFormat: c.outputFormat, frameCapacity: capacity)
+        guard let c = converter, c.inputFormat.isEqual(format) else { throw Failure.format }
+        nextPacket = stamp + Int64(duration.rounded())
+        inputFrames += Int(pcm.frameLength)
+        try convert(c, pcm, write: write)
+        last = Date()
+    }
+
+    func finish(write: Write) throws {
+        guard let c = converter else { return }
+        defer {
+            converter = nil
+            nextPacket = nil
+            inputFrames = 0
+            outputFrames = 0
+        }
+        try convert(c, nil, write: write)
+        guard abs(expected(c) - outputFrames) <= 1 else { throw Failure.gap }
+    }
+
+    private func expected(_ c: AVAudioConverter) -> Int {
+        Int((Double(inputFrames) * Double(rate) / c.inputFormat.sampleRate).rounded())
+    }
+
+    private func convert(_ c: AVAudioConverter, _ pcm: AVAudioPCMBuffer?, write: Write) throws {
+        let limit = expected(c)
+        guard (0...(rate * 5)).contains(limit - outputFrames) else { throw Failure.gap }
+        let capacity = AVAudioFrameCount(limit - outputFrames + 2048)
+        guard let out = AVAudioPCMBuffer(pcmFormat: c.outputFormat, frameCapacity: capacity)
         else { throw Failure.format }
         var used = false
-        var error: NSError?
-        let status = c.convert(to: out, error: &error) { _, flag in
-            if used { flag.pointee = .noDataNow; return nil }
-            used = true
-            flag.pointee = .haveData
-            return pcm
+        while true {
+            var error: NSError?
+            out.frameLength = 0
+            let status = c.convert(to: out, error: &error) { _, flag in
+                guard let pcm = pcm else { flag.pointee = .endOfStream; return nil }
+                if used { flag.pointee = .noDataNow; return nil }
+                used = true
+                flag.pointee = .haveData
+                return pcm
+            }
+            guard status != .error, error == nil, let channel = out.floatChannelData?[0]
+            else { throw Failure.format }
+            let count = min(Int(out.frameLength), limit - outputFrames)
+            if count > 0 {
+                let stamp = start + Int64(outputFrames)
+                outputFrames += count
+                try write(Array(UnsafeBufferPointer(start: channel, count: count)), stamp)
+            }
+            if status != .haveData || count == 0 || outputFrames >= limit { break }
         }
-        guard status != .error, error == nil, let channel = out.floatChannelData?[0] else {
-            throw Failure.format
-        }
-        return Array(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
+        if pcm != nil && !used { throw Failure.format }
     }
 }
 
@@ -360,10 +419,23 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         emit(event)
     }
 
+    private func drain(_ wav: Tracks) throws {
+        var failure: Error?
+        for (index, input) in inputs.enumerated() {
+            do {
+                try input.finish { values, stamp in
+                    try mixer.put(values, from: index, at: stamp, into: wav)
+                }
+            } catch { failure = error }
+        }
+        try mixer.drain(into: wav)
+        if let failure = failure { throw failure }
+    }
+
     private func toggle() {
         guard !ending else { return }
         do {
-            if !paused, let wave = wave { try mixer.drain(into: wave); try wave.checkpoint() }
+            if !paused, let wave = wave { try drain(wave); try wave.checkpoint() }
             paused.toggle()
             inputs = [Input(), Input()]
             beat = Date()
@@ -374,17 +446,13 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
         guard !ending, !paused, outputType == .audio || outputType == .microphone else { return }
         let index = outputType == .audio ? 0 : 1
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard sampleBuffer.isValid, pts.isNumeric else { end(.format); return }
+        guard CMSampleBufferGetNumSamples(sampleBuffer) > 0 else { return }
         do {
-            let values = try inputs[index].mono(sampleBuffer)
-            if values.isEmpty { return }
             if wave == nil { wave = try Tracks(target, separate: separate) }
             guard let out = wave else { throw Failure.disk }
-            let stamp = CMTimeConvertScale(pts, timescale: Int32(rate), method: .roundHalfAwayFromZero).value
-            guard stamp >= 0, stamp < Int64.max - 1_000_000 else { throw Failure.gap }
-            try mixer.put(values, from: index, at: stamp, into: out)
-            inputs[index].last = Date()
+            try inputs[index].receive(sampleBuffer) { values, stamp in
+                try mixer.put(values, from: index, at: stamp, into: out)
+            }
         } catch { end(error as? Failure ?? .disk) }
     }
 
@@ -398,7 +466,7 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         timer?.cancel()
         var reason = failure
         if let wav = wave {
-            do { try mixer.drain(into: wav) } catch { reason = error as? Failure ?? .disk }
+            do { try drain(wav) } catch { reason = error as? Failure ?? .disk }
             do { try wav.close() } catch { reason = .disk }
         }
         if reason == nil && (wave?.mixed.frames ?? 0) == 0 { reason = .gap }
@@ -419,7 +487,7 @@ enum SystemAudio {
         guard args.count == 2 || separate else { exit(2) }
         let path = args[1]
         if path == "--self-test" && !separate {
-            do { try selfTest() } catch { exit(1) }
+            do { try selfTest() } catch { print("Recording self-test failed", error); exit(1) }
             return
         }
         guard (path as NSString).isAbsolutePath else { exit(2) }
@@ -434,6 +502,38 @@ enum SystemAudio {
         for (i, expected) in samples.enumerated() {
             let v = UInt16(data[44 + i * 2]) | (UInt16(data[45 + i * 2]) << 8)
             guard Int16(bitPattern: v) == expected else { throw Failure.format }
+        }
+    }
+
+    private static func checkResampling(_ hz: Int, channels: AVAudioChannelCount) throws {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(hz), channels: channels),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(hz / 100)),
+              let data = buffer.floatChannelData else { throw Failure.format }
+        buffer.frameLength = buffer.frameCapacity
+        let input = Input()
+        for pass in 0..<2 {
+            let begin = Int64(pass * 3 * rate)
+            var frames = 0
+            var endEnergy = 0.0
+            let sink: Input.Write = { samples, pts in
+                guard pts == begin + Int64(frames) else { throw Failure.gap }
+                for v in samples {
+                    if frames >= rate - 80 { endEnergy += Double(v * v) }
+                    frames += 1
+                }
+            }
+            for i in 0..<100 {
+                for channel in 0..<Int(channels) {
+                    for k in 0..<Int(buffer.frameLength) {
+                        data[channel][k] = i == 99 ? 0.25 : 0
+                    }
+                }
+                try input.append(buffer, at: begin + Int64(i * 160), write: sink)
+            }
+            do { try input.finish(write: sink) }
+            catch { print("PCM drain failed", hz, frames); throw error }
+            print("PCM", hz, "channels", channels, "pass", pass + 1, "frames", frames, "last 5ms energy", endEnergy)
+            guard frames == rate, endEnergy > 1 else { throw Failure.format }
         }
     }
 
@@ -523,5 +623,8 @@ enum SystemAudio {
         try mixer.put([0.5], from: 1, at: 0, into: partial)
         do { try mixer.drain(into: partial); throw Failure.format } catch Failure.gap {}
         try partial.close()
+        try checkResampling(16000, channels: 1)
+        try checkResampling(44100, channels: 2)
+        try checkResampling(48000, channels: 1)
     }
 }
