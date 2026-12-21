@@ -1,0 +1,123 @@
+name: Check long Dueting recordings on macOS
+on:
+  push:
+    branches: ['ci/recording-build11']
+    paths: ['.github/workflows/recording-build11.yml']
+permissions:
+  contents: read
+jobs:
+  audio:
+    runs-on: macos-15
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '60cde3bc3c1b1a3450549bfe16878bf3b56a5401'
+          persist-credentials: false
+      - name: Compile and test the original audio helper
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '60cde3bc3c1b1a3450549bfe16878bf3b56a5401'
+          test "$(uname -m)" = arm64
+          sw_vers
+          flags=(-parse-as-library -swift-version 5 -O -target arm64-apple-macosx15.0 -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia)
+          xcrun swiftc "${flags[@]}" native/ci/SystemAudio.swift -o "$RUNNER_TEMP/dueting-audio"
+          "$RUNNER_TEMP/dueting-audio" --self-test
+          echo 'PASS original recording self-test'
+      - name: Exercise the same mixer and track writer with one hour of deterministic PCM
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/Fixture.swift"
+          sed '/^@main/,$d' native/ci/SystemAudio.swift > "$src"
+          cat >> "$src" <<'SWIFT'
+          @main
+          enum TestRecording {
+              static func main() throws {
+                  let path = CommandLine.arguments[1]
+                  let tracks = try Tracks(path, separate: true)
+                  let system = [Float](repeating: 0.5, count: 160)
+                  let mic = [Float](repeating: -0.25, count: 160)
+                  var mixer = Mixer()
+                  for half in 0..<2 {
+                      let base = Int64(half * 1860 * rate)
+                      for i in 0..<180000 {
+                          let t = base + Int64(i * 160)
+                          if i % 2 == 0 {
+                              try mixer.put(system, from: 0, at: t, into: tracks)
+                              try mixer.put(mic, from: 1, at: t, into: tracks)
+                          } else {
+                              try mixer.put(mic, from: 1, at: t, into: tracks)
+                              try mixer.put(system, from: 0, at: t, into: tracks)
+                          }
+                          if (i + 1) % 20 == 0 { _ = tracks.meter(paused: false) }
+                          if (i + 1) % 100 == 0 { try tracks.checkpoint() }
+                      }
+                      try mixer.drain(into: tracks)
+                      try tracks.checkpoint()
+                      _ = tracks.meter(paused: true)
+                      print("Saved half", half+1, "frames", tracks.mixed.frames)
+                  }
+                  try tracks.close()
+              }
+          }
+          SWIFT
+          xcrun swiftc -parse-as-library -swift-version 5 -O -target arm64-apple-macosx15.0 \
+            -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia "$src" -o "$RUNNER_TEMP/probe"
+          "$RUNNER_TEMP/probe" "$RUNNER_TEMP/audio.wav"
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import os, wave, struct
+          n=3600*16000
+          for name,sample in [('audio',4096),('system',16384),('microphone',-8192)]:
+              f=name+'.wav'
+              with wave.open(f,'rb') as w:
+                  assert (w.getnchannels(),w.getframerate(),w.getsampwidth(),w.getnframes()) == (1,16000,2,n)
+                  buf=struct.pack('<h',sample)*16000
+                  for second in range(3600):
+                      assert w.readframes(16000)==buf,(f,second)
+                  assert not w.readframes(1)
+              assert os.stat(f).st_size==44+2*n
+              print('PASS',f,n,'samples',os.stat(f).st_size,'bytes')
+          print('PASS alternating input order, periodic checkpoints, 60s pause excluded, no missing or duplicated data')
+          PY
+      - name: Check conversion from common microphone sample rates
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/Conversion.swift"
+          sed '/^@main/,$d' native/ci/SystemAudio.swift > "$src"
+          cat >> "$src" <<'SWIFT'
+          @main
+          enum TestInput {
+              static func main() throws {
+                  for r in [16000,44100,48000] {
+                      let source = AVURLAsset(url:URL(fileURLWithPath:"\(r).wav"))
+                      let reader = try AVAssetReader(asset:source)
+                      let track = source.tracks(withMediaType:.audio)[0]
+                      let out = AVAssetReaderTrackOutput(track:track,outputSettings:nil)
+                      reader.add(out)
+                      guard reader.startReading() else { throw Failure.format }
+                      let input = Input()
+                      var frames=0, peak:Float=0
+                      while let buffer = out.copyNextSampleBuffer() {
+                          let pcm=try input.mono(buffer)
+                          frames += pcm.count
+                          for v in pcm { peak = max(peak,abs(v)) }
+                      }
+                      print("Conversion",r,"Hz to 16k, output samples",frames,"peak",peak)
+                      guard reader.status == .completed, abs(frames-rate*10) < rate/100, peak > 0.1, peak < 0.5 else { throw Failure.format }
+                  }
+                  print("PASS mono and stereo conversion")
+              }
+          }
+          SWIFT
+          xcrun swiftc -parse-as-library -swift-version 5 -O -target arm64-apple-macosx15.0 \
+            -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia "$src" -o "$RUNNER_TEMP/convert"
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import wave,struct,math
+          for rate,channels in [(16000,1),(44100,2),(48000,1)]:
+              with wave.open(str(rate)+'.wav','wb') as w:
+                  w.setparams((channels,2,rate,0,'NONE',''))
+                  w.writeframes(b''.join(struct.pack('<h',round(8192*math.sin(2*math.pi*440*i/rate)))*channels for i in range(rate))*10)
+          PY
+          "$RUNNER_TEMP/convert"
