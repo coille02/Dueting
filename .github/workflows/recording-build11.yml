@@ -7,17 +7,17 @@ permissions:
   contents: read
 jobs:
   audio:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 9
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: '60cde3bc3c1b1a3450549bfe16878bf3b56a5401'
+          ref: '2ba3f73132919d7c3099b0d3c6fa3032a5a1f49d'
           persist-credentials: false
       - name: Compile and test the original audio helper
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = '60cde3bc3c1b1a3450549bfe16878bf3b56a5401'
+          test "$(git rev-parse HEAD)" = '2ba3f73132919d7c3099b0d3c6fa3032a5a1f49d'
           test "$(uname -m)" = arm64
           sw_vers
           flags=(-parse-as-library -swift-version 5 -O -target arm64-apple-macosx15.0 -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia)
@@ -81,6 +81,7 @@ jobs:
           print('PASS alternating input order, periodic checkpoints, 60s pause excluded, no missing or duplicated data')
           PY
       - name: Check conversion from common microphone sample rates
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/Conversion.swift"
@@ -101,25 +102,17 @@ jobs:
                       guard reader.startReading() else { throw Failure.format }
                       let input = Input()
                       var frames=0, peak:Float=0
-                      while let buffer = out.copyNextSampleBuffer() {
-                          let count = CMSampleBufferGetNumSamples(buffer)
-                          print("Input Hz",r,"buffer samples",count,"output so far",frames)
-                          // End-of-file markers contain no input signal.
-                          if count == 0 { print("Empty marker after",frames,"samples"); continue }
-                          guard let desc=CMSampleBufferGetFormatDescription(buffer),
-                                let asbd=CMAudioFormatDescriptionGetStreamBasicDescription(desc)
-                                else {print("Missing format description");throw Failure.format}
-                          if frames == 0 { print("Source",asbd.pointee) }
-                          guard let fm=AVAudioFormat(streamDescription:asbd), (8_000...192_000).contains(fm.sampleRate)
-                                else {print("Unsupported stream format");throw Failure.format}
-                          guard AVAudioPCMBuffer(pcmFormat:fm, frameCapacity:AVAudioFrameCount(count)) != nil
-                                else {print("Buffer allocation failed");throw Failure.format}
-                          let pcm=try input.mono(buffer)
+                      let sink: Input.Write = { pcm, stamp in
+                          guard stamp == Int64(frames) else {print("Stamp mismatch",stamp,frames); throw Failure.gap}
                           frames += pcm.count
-                          for v in pcm { peak = max(peak,abs(v)) }
+                          for v in pcm { peak=max(peak,abs(v)) }
                       }
+                      while let buffer = out.copyNextSampleBuffer() {
+                          try input.receive(buffer,write:sink)
+                      }
+                      try input.finish(write:sink)
                       print("Conversion",r,"Hz to 16k, output samples",frames,"peak",peak)
-                      guard reader.status == .completed, abs(frames-rate*10) < rate/100, peak > 0.1, peak < 0.5 else { throw Failure.format }
+                      guard reader.status == .completed, frames == rate*10, peak > 0.1, peak < 0.5 else { throw Failure.format }
                     } catch { print("Error at rate",r,error);failures += 1 }
                   }
                   if failures > 0 {exit(1)}
