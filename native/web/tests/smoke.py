@@ -5,6 +5,7 @@ test page. Requests are intercepted offline, including the initial page load.
 """
 import os
 from pathlib import Path
+from time import monotonic
 
 from playwright.sync_api import expect as expect_ui, sync_playwright
 
@@ -39,6 +40,16 @@ window.__TAURI_INTERNALS__ = {
 """
 
 
+def wait_for_ui(page, predicate):
+    # A retry inside Playwright's wait_for_function may call eval after the
+    # first frame. Keep the production CSP and poll from the test process.
+    deadline = monotonic() + 4
+    while not page.evaluate(predicate):
+        if monotonic() >= deadline:
+            raise AssertionError(f"UI condition was not met: {predicate}")
+        page.wait_for_timeout(25)
+
+
 def mount(page):
     failures = []
     page.set_default_timeout(4000)
@@ -62,7 +73,7 @@ def mount(page):
     page.route("**/*", route)
     page.add_init_script(MOCK)
     page.goto(ORIGIN)
-    page.wait_for_function("window.commands.length === 1")
+    wait_for_ui(page, "window.commands.length === 1")
     return failures
 
 
@@ -90,7 +101,7 @@ def check_updates(page):
     check.click()
     offer = page.get_by_role("button", name="DMG 받기 및 열기")
     offer.wait_for()
-    page.wait_for_function("""() => {
+    wait_for_ui(page, """() => {
         const body = document.querySelector('#prefs .modalBody').getBoundingClientRect()
         const button = document.querySelector('.updateOffer button').getBoundingClientRect()
         return button.top >= body.top && button.bottom <= body.bottom
@@ -115,7 +126,7 @@ def check_updates(page):
     status.get_by_text("응용 프로그램 폴더", exact=False).wait_for()
     automatic.uncheck()
     page.reload()
-    page.wait_for_function("window.commands.length === 1")
+    wait_for_ui(page, "window.commands.length === 1")
     assert page.evaluate("updateCalls") == []
     assert not failures, failures
 

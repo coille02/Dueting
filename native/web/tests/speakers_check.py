@@ -1,7 +1,7 @@
 """Exercise speaker assignment in the built UI. No native dispatch or network."""
 import os
 
-from smoke import mount, sync_playwright
+from smoke import mount, sync_playwright, wait_for_ui
 
 
 def check(page):
@@ -67,10 +67,11 @@ def check(page):
     page.fill("#speakerRename input", "이 엔지니어")
     page.click("#speakerRename button")
     assert "이 엔지니어 00:10" in page.inner_text("#speakerSummary")
+    rttm = "SPEAKER rec 1 1 3 <NA> <NA> A"
     page.set_input_files("#speakerDialog input[type=file]", dict(
-        name="sample.rttm", mimeType="text/plain", buffer=b"SPEAKER rec 1 1 3 <NA> <NA> A"))
-    page.wait_for_function("commands.at(-1).rttm")
-    assert last()["sourceVersion"] == "v3"
+        name="sample.rttm", mimeType="text/plain", buffer=rttm.encode()))
+    wait_for_ui(page, "commands.at(-1).rttm")
+    assert last() == dict(action="suggestSpeakers", id=doc["id"], sourceVersion="v3", rttm=rttm)
     page.click("#speakerCancel")
     assert "이 엔지니어" not in page.inner_text("#rows")
     assert not errors, errors
