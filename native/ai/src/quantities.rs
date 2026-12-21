@@ -1,24 +1,40 @@
 use regex::Regex;
-use std::{collections::HashSet, ops::Range, sync::LazyLock};
+use std::{collections::HashMap, ops::Range, sync::LazyLock};
 
 const ONES: [&str; 9] = ["한", "두", "세", "네", "다섯", "여섯", "일곱", "여덟", "아홉"];
 const TENS: [&str; 9] = ["열", "스물", "서른", "마흔", "쉰", "예순", "일흔", "여든", "아흔"];
 
+const AMBIGUOUS: &str = "ambiguous";
+const PERCENT: &str = r"(?:퍼센트|프로|%)(?:\s*(?:포\s*인\s*트|[pP](?-u:\b)))?";
+const SINO: &str = r"[영공일이삼사오육칠팔구십백천만억조]+";
+const BLOCK: &str = r"(?:[0-9]+(?:[.,][0-9]+)*\s*[십백천]*|[영공일이삼사오육칠팔구십백천]+)";
+const CURRENCY: &str = r"원|달러|엔|유로|위안|불|(?:USD|EUR|KRW|JPY|CNY)(?-u:\b)";
+
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    let tens = TENS.join("|");
-    let ones = ONES.join("|");
     Regex::new(&format!(
-        r"(?P<sign>마이너스\s*|플러스\s*|영하\s*|[+−-][ \t]*)?(?:(?P<digits>\d+(?:[.,:/~-]\d+)*)|(?:\b|(?P<joined>오전|오후))(?:(?:(?P<tens>{tens})\s*)?(?P<ones>{ones})|(?P<whole>{tens}|스무)))"
+        concat!(
+            r"(?P<sign>(?:마이너스|플러스|영하|[+−-])\s*)?",
+            r"(?P<prefix>[$€₩¥£]\s*)?",
+            r"(?:(?P<spoken>(?:{sino}|[0-9]+)\s*점(?:\s*[영공일이삼사오육칠팔구0-9])+",
+            r"|[0-9]+\.(?P<prior_fraction>[0-9]+)?\s+[0-9](?:\s*[0-9])*",
+            // Only descending scale groups can span rows.
+            r"|(?:{block}\s*|\b)(?:조(?:\s*{block}\s*억)?(?:\s*{block}\s*만)?|억(?:\s*{block}\s*만)?|만)",
+            r"(?:\s*{block})?|(?:[0-9]+(?:[.,][0-9]+)*\s*|\b|{sino})[십백천]+(?:\s*{sino})?|{sino})",
+            r"\s*(?:(?P<percent>{percent})|(?P<currency>{currency})|(?P<data>(?:기가|메가|테라)(?:비트|바이트)))",
+            r"|(?P<digits>\d+(?:[.,:/~-]\d+)*)",
+            r"|(?:\b|(?P<joined>오전|오후))(?:(?:(?P<tens>{tens})\s*)?(?P<ones>{ones})|(?P<whole>{tens}|스무)))"
+        ),
+        sino = SINO, block = BLOCK, currency = CURRENCY, percent = PERCENT, tens = TENS.join("|"), ones = ONES.join("|")
     ))
     .unwrap()
 });
 
 static UNIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"^\s*(?:(?P<counter>시간|달러|달|살|개월|주일|퍼센트|기가|메가|테라|사람|가지|",
-        r"시|분|초|일|주|월|년|대|개|명|건|원|번|회|배|장|쪽|층|점|곳|차|도|만|억)",
-        r"|(?P<symbol>[%‰℃°]|[A-Za-z]+(?:/s)?))"
-    ))
+    Regex::new(&format!(concat!(
+        r"^\s*(?:(?P<percent>{percent})|(?P<counter>시간|{currency}|달|살|개월|주일|기가|메가|테라|사람|가지|",
+        r"시|분|초|일|주|월|년|대|개|명|건|번|회|배|장|쪽|층|점|곳|차|도|[십백천만억조]+)",
+        r"|(?P<symbol>[‰℃°]|[A-Za-z]+(?:\s*/\s*[A-Za-z]+)?))"
+    ), percent = PERCENT, currency = CURRENCY))
     .unwrap()
 });
 
@@ -26,13 +42,28 @@ fn counter(rest: &str) -> &str {
     let Some(caps) = UNIT.captures(rest) else {
         return "";
     };
+    if let Some(percent) = caps.name("percent") {
+        if percent.as_str() == "프로" && !valid_ending(&rest[percent.end()..]) {
+            return "";
+        }
+        return percent.as_str();
+    }
     if let Some(symbol) = caps.name("symbol") {
         let name = symbol.as_str();
+        if name.contains('/') {
+            for unit in ["KB/s", "MB/s", "GB/s", "TB/s", "Mb/s", "Gb/s", "MiB/s", "GiB/s"] {
+                if name.chars().filter(|c| !c.is_whitespace()).eq(unit.chars()) {
+                    return unit;
+                }
+            }
+            return name;
+        }
         if symbol.start() == 0 || matches!(
             name,
-            "%" | "‰" | "℃" | "°" | "ms" | "s" | "min" | "h" | "Hz" | "kHz" | "MHz" | "GHz"
+            "‰" | "℃" | "°" | "ms" | "s" | "min" | "h" | "Hz" | "kHz" | "MHz" | "GHz"
                 | "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB" | "TiB"
-                | "Mbps" | "Gbps" | "MB/s" | "GB/s" | "IOPS" | "cm" | "m" | "km" | "kg" | "W" | "kW"
+                | "bps" | "Kbps" | "kbps" | "Mbps" | "Gbps" | "Tbps" | "MBps" | "GBps"
+                | "IOPS" | "cm" | "m" | "km" | "kg" | "W" | "kW"
         ) {
             return name;
         }
@@ -40,11 +71,14 @@ fn counter(rest: &str) -> &str {
     }
     let unit = caps.name("counter").unwrap();
     let suffix = &rest[unit.end()..];
+    if unit.as_str().chars().all(|c| "십백천만억조".contains(c))
+        && suffix.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return AMBIGUOUS;
+    }
     let compounds: &[&str] = match unit.as_str() {
         "시간" => &["시간 반"],
         "시" => &["시 반"],
-        "만" => &["만원", "만달러"],
-        "억" => &["억원", "억달러"],
         "기가" => &["기가바이트", "기가비트"],
         "메가" => &["메가바이트", "메가비트"],
         "테라" => &["테라바이트", "테라비트"],
@@ -69,7 +103,7 @@ fn valid_ending(text: &str) -> bool {
             "이", "가", "은", "는", "을", "를", "의", "에", "로", "으로", "간", "씩", "만",
             "도", "과", "와", "까지", "부터", "동안", "내", "정도", "당", "쯤", "가량", "뿐",
             "보다", "밖에", "대", "입니다", "인", "일", "였", "예요", "짜리", "마다", "후",
-            "전", "용", "랑", "하고", "라",
+            "전", "용", "랑", "하고", "라", "죠", "네요",
         ]
         .iter()
         .any(|p| text.starts_with(*p))
@@ -81,19 +115,81 @@ struct Quantity<'a> {
     span: Range<usize>,
 }
 
+// Only interpret unambiguous digit readings such as "영점 일 퍼센트".
+// Leave multiplicative and non-canonical forms literal instead of guessing.
+fn spoken_percent(raw: &str) -> String {
+    let digits = "영일이삼사오육칠팔구";
+    let whole = raw.split('점').next().unwrap().trim();
+    if whole.chars().count() != 1 || !digits.contains(whole) {
+        return raw.split_whitespace().collect();
+    }
+    raw.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '점' => '.',
+            '공' => '0',
+            _ => digits
+                .chars()
+                .position(|v| v == c)
+                .and_then(|n| char::from_digit(n as u32, 10))
+                .unwrap_or(c),
+        })
+        .collect()
+}
+
 fn quantities(text: &str) -> Vec<Quantity<'_>> {
     let mut groups: Vec<Quantity<'_>> = Vec::new();
     for caps in NUMBER.captures_iter(text) {
         let token = caps.get(0).unwrap();
+        // "0. 25%" continues an unfinished decimal. "1.5 2%" may be two
+        // separate values, so only the original wording is evidence.
+        if caps.name("prior_fraction").is_some() {
+            groups.push(Quantity {
+                value: token.as_str().to_owned(),
+                unit: AMBIGUOUS,
+                span: token.range(),
+            });
+            continue;
+        }
         let rest = &text[token.end()..];
-        let unit = match counter(rest) {
+        let spoken_unit = caps.name("percent")
+            .or_else(|| caps.name("currency"))
+            .or_else(|| caps.name("data"));
+        let unit = spoken_unit.map_or_else(|| counter(rest), |m| m.as_str());
+        if (unit == "프로" || caps.name("currency").is_some())
+            && caps.name("spoken").is_some_and(|s| s.as_str().chars().count() == 1)
+        {
+            let before = &text[..token.start()];
+            if (before.ends_with(char::is_alphabetic) && !before.ends_with(['은', '는', '을', '를']))
+                || matches!(token.as_str(), "사원" | "이유로")
+                || (!valid_ending(rest) && !rest.starts_with(['다', '면', '나', '든']))
+                || (unit == "불" && rest.starts_with('가'))
+                || (unit == "원" && rest.starts_with('인')
+                    && !rest.starts_with("인 것") && !rest.starts_with("인 경우"))
+            {
+                continue;
+            }
+        }
+        let unit = match unit {
+            "%" | "퍼센트" | "프로" => "%",
+            u if u.starts_with("퍼센트") || u.starts_with("프로") || u.starts_with('%') => {
+                "%p"
+            }
             "사람" => "명",
             "달" => "개월",
             unit => unit,
         };
         let sign = caps.name("sign").map_or("", |s| s.as_str().trim());
+        let prefix = caps.name("prefix").map_or("", |s| s.as_str().trim());
         let magnitude = if let Some(digits) = caps.name("digits") {
             digits.as_str().to_owned()
+        } else if let Some(spoken) = caps.name("spoken") {
+            if caps.name("percent").is_none() || spoken.as_str().contains('.') {
+                // Require a source reading, never infer a currency multiplier.
+                spoken.as_str().split_whitespace().collect()
+            } else {
+                spoken_percent(spoken.as_str())
+            }
         } else {
             let homonym = match (token.as_str(), unit) {
                 ("한", "일") => true,
@@ -118,13 +214,20 @@ fn quantities(text: &str) -> Vec<Quantity<'_>> {
         };
 
         let mut span = token.range();
-        let mut value = format!("{sign}{magnitude}");
+        let mut value = format!("{sign}{prefix}{magnitude}");
         if matches!(unit, "시" | "시 반") || magnitude.contains(':') {
             let number_start = caps.name("joined").map_or(span.start, |m| m.end());
             let prefix = text[..number_start].trim_end();
             if let Some(period) = ["오전", "오후"].into_iter().find(|p| prefix.ends_with(*p)) {
                 span.start = prefix.len() - period.len();
                 value.insert_str(0, period);
+            }
+        }
+        // Include the unit when comparing percentage spellings and checking
+        // literal evidence. Do not allow "0.1" alone to stand for "0.1%".
+        if (matches!(unit, "%" | "%p") || unit.contains('/')) && spoken_unit.is_none() {
+            if let Some(m) = UNIT.find(rest) {
+                span.end += m.end();
             }
         }
         if matches!(unit, "년" | "월" | "일" | "시" | "시 반" | "분" | "초") {
@@ -136,7 +239,9 @@ fn quantities(text: &str) -> Vec<Quantity<'_>> {
                     (previous.unit, unit),
                     ("년", "월") | ("월", "일") | ("시", "분") | ("분", "초")
                 );
-                if consecutive && text[previous.span.end..span.start].trim().is_empty() {
+                if consecutive && text.get(previous.span.end..span.start)
+                    .is_some_and(|gap| gap.trim().is_empty())
+                {
                     previous.value.push_str(previous.unit);
                     previous.value.push_str(&value);
                     previous.unit = unit;
@@ -145,30 +250,137 @@ fn quantities(text: &str) -> Vec<Quantity<'_>> {
                 }
             }
         }
+        // In "3 일 퍼센트" the syllable 일 might be a day or the start
+        // of a percentage. Only an exact copy can support such a claim.
+        if let Some(previous) = groups.last_mut() {
+            if span.start < previous.span.end {
+                previous.span.end = span.end.max(previous.span.end);
+                previous.value = text[previous.span.clone()].to_owned();
+                previous.unit = AMBIGUOUS;
+                continue;
+            }
+        }
         groups.push(Quantity { value, unit, span });
     }
     groups
 }
 
+// Compare ordered values here. Minutes allow a subset of source values,
+// whereas transcript alternatives must not drop or reorder measurements.
+pub(crate) enum Measurements {
+    Different,
+    FormatOnly,
+    Other,
+}
+
+pub(crate) fn compare_measurements(a: &str, b: &str) -> Measurements {
+    let (left, right) = (qualified(a), qualified(b));
+    if left.len() != right.len() {
+        return Measurements::Different;
+    }
+    let (mut ai, mut bi) = (0, 0);
+    let mut same_context = !left.is_empty();
+    for ((x, cx), (y, cy)) in left.iter().zip(&right) {
+        if cx != cy || x.unit == AMBIGUOUS || x.value != y.value || x.unit != y.unit {
+            return Measurements::Different;
+        }
+        let (Some(ax), Some(by)) = (a.get(ai..x.span.start), b.get(bi..y.span.start)) else {
+            return Measurements::Different;
+        };
+        same_context &= ax.trim() == by.trim();
+        ai = x.span.end;
+        bi = y.span.end;
+    }
+    if same_context && a[ai..].trim() == b[bi..].trim() {
+        Measurements::FormatOnly
+    } else {
+        Measurements::Other
+    }
+}
+
+
+// A claim may omit qualifiers but cannot transfer a value between transactions
+// or from a monthly limit to a per-payment limit.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Qualifiers<'a> {
+    action: Option<&'a str>,
+    period: Option<&'static str>,
+    fee: bool,
+}
+
+impl Qualifiers<'_> {
+    fn covers(&self, claim: &Qualifiers<'_>) -> bool {
+        (claim.action.is_none() || self.action == claim.action)
+            && (claim.period.is_none() || self.period == claim.period)
+            && (self.fee == claim.fee || (!claim.fee && claim.action.is_none()))
+    }
+}
+
+fn qualifiers(text: &str) -> Qualifiers<'_> {
+    static ACTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("입금|출금|이체|송금|환불|지급|매입|매출|매수|매도|결제|취소").unwrap()
+    });
+    static PERIOD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"건당|건별|매건|회당|건\s*한도|매월|월별|월간|이달|이번\s*달|매일|일별|일일|매년|연간|",
+            r"[월일연]\s*(?:이체|입금|출금|송금|결제)?\s*한도|한도(?:는|가)?\s*[월일연]\s*$",
+        )).unwrap()
+    });
+    let action = ACTION.find_iter(text).last().map(|m| m.as_str());
+    let period = PERIOD.find_iter(text).last().map(|m| match m.as_str() {
+        p if p.contains('건') || p == "회당" => "건",
+        p if p.contains(['월', '달']) => "월",
+        p if p.contains('일') => "일",
+        _ => "연",
+    });
+    Qualifiers { action, period, fee: text.contains("수수료") }
+}
+
+fn qualified(text: &str) -> Vec<(Quantity<'_>, Qualifiers<'_>)> {
+    let groups = quantities(text);
+    let mut result: Vec<Qualifiers<'_>> = Vec::with_capacity(groups.len());
+    let mut postfix = false;
+    let mut left = 0;
+    let breaks = [',', '.', ';', '\n', '|', '。'];
+    for (i, q) in groups.iter().enumerate() {
+        let previous = &text[left..q.span.start];
+        let before = previous.rsplit(breaks).next().unwrap_or_default();
+        let right = groups.get(i + 1).map_or(text.len(), |n| n.span.start);
+        let after = text[q.span.end..right].split(breaks).next().unwrap_or_default();
+        let mut prefix = qualifiers(before);
+        let suffix = qualifiers(after);
+        if i == 0 || previous.contains(breaks) {
+            postfix = prefix == Qualifiers::default() && suffix != Qualifiers::default();
+        } else if !postfix && prefix.action.is_none() {
+            // The amount in "입금 2건 총 2만원" belongs to the same transaction.
+            prefix.action = result[i - 1].action;
+            prefix.period = prefix.period.or(result[i - 1].period);
+        }
+        result.push(if postfix { suffix } else { prefix });
+        left = q.span.end;
+    }
+    groups.into_iter().zip(result).collect()
+}
+
 pub(crate) struct Quantities<'a> {
     source: &'a str,
-    values: HashSet<(String, &'a str)>,
+    values: HashMap<(String, &'a str), Vec<Qualifiers<'a>>>,
     spans: Vec<Range<usize>>,
 }
 
 impl<'a> Quantities<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
-        let mut values = HashSet::new();
+        let mut values = HashMap::<_, Vec<_>>::new();
         let mut spans = Vec::new();
-        for q in quantities(source) {
+        for (q, context) in qualified(source) {
             let without_period = q
                 .value
                 .strip_prefix("오전")
                 .or_else(|| q.value.strip_prefix("오후"));
             if let Some(short_time) = without_period {
-                values.insert((short_time.to_owned(), q.unit));
+                values.entry((short_time.to_owned(), q.unit)).or_default().push(context);
             }
-            values.insert((q.value, q.unit));
+            values.entry((q.value, q.unit)).or_default().push(context);
             spans.push(q.span);
         }
         Self {
@@ -179,9 +391,14 @@ impl<'a> Quantities<'a> {
     }
 
     pub(crate) fn supports(&self, text: &str) -> bool {
-        quantities(text)
-            .into_iter()
-            .all(|q| self.values.contains(&(q.value, q.unit)))
+        qualified(text).into_iter().all(|(q, claim)| {
+            self.values.get(&(q.value, q.unit))
+                .is_some_and(|entries| entries.iter().any(|entry| entry.covers(&claim)))
+        })
+    }
+
+    pub(crate) fn has_values(text: &str) -> bool {
+        !quantities(text).is_empty()
     }
 
     fn boundary(&self, offset: usize) -> bool {
@@ -228,6 +445,109 @@ impl<'a> Quantities<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_words_are_not_evidence_for_rates_or_prices() {
+        for (text, amount) in [
+            ("당사 프로젝트를 보류", "수수료는 4%로 확정"),
+            ("우리 회사 프로젝트", "4%"),
+            ("당사 프로세스", "4%"),
+            ("삼 프로세스", "3%"),
+            ("이 프로젝트", "2%"),
+            ("기술적인 이유로 연기", "이 유로"),
+            ("결제 진행이 불가능", "이 불"),
+            ("이 엔진을 선택합니다", "이 엔"),
+            ("우리 회사 엔진", "사 엔"),
+            ("사원 교육", "사 원"),
+            ("이 원인으로 중단", "이 원"),
+            ("수수료 이 프로다", "5%"),
+            ("수수료 5%", "수수료 이 프로입니다"),
+            ("수수료 5%", "수수료는이프로"),
+        ] {
+            assert!(!Quantities::new(text).supports(amount), "{text} -> {amount}");
+        }
+        assert!(Quantities::new("이 프로다").supports("2%"));
+        assert!(Quantities::new("수수료는이프로").supports("2%"));
+        for text in ["이 원칙을 유지", "결제 진행이 불가능합니다", "신입사원 채용", "같은 이유로 연기", "이 엔진"] {
+            assert!(Quantities::new("").supports(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_complete_decimal_next_to_a_number_does_not_prove_a_new_rate() {
+        for (text, merged, tail) in [
+            ("1.5 2%", "1.52%", "2%"),
+            ("0.2\n5%", "0.25%", "5%"),
+        ] {
+            let values = Quantities::new(text);
+            assert!(values.supports(text));
+            for guess in [merged, tail] {
+                assert!(!values.supports(guess), "{text} -> {guess}");
+                assert!(matches!(compare_measurements(text, guess), Measurements::Different));
+            }
+        }
+    }
+
+    #[test]
+    fn speech_boundaries_keep_the_full_rate_and_sign() {
+        for (source, good, bad) in [
+            ("수익률 -\n영점 일 퍼센트", "-0.1%", "0.1%"),
+            ("수수료 영점 이\n오 퍼센트", "0.25%", "5%"),
+            ("수수료 0.\n25%", "0.25%", "25%"),
+            ("수수료 십 일 퍼센트", "십일 퍼센트", "1%"),
+            ("수수료 0.1%", "0.1프로", "0.1프로젝트"),
+            ("금리 0.1%포\n인트 인상", "0.1%p", "0.1%"),
+            ("수수료 5%", "5 퍼센트", "수수료는 이 퍼센트다"),
+            ("수수료 영점 이 오 퍼센트", "0.25%", "0.2%"),
+            ("비용이 영점 일 퍼센트", "0.1%", "1%"),
+            ("수수료는영점 이 프로", "0.2%", "2%"),
+            ("기준금리 0.1퍼센트\n포인트 인상", "0.1%p", "0.1%"),
+            ("금리 0.1% p", "0.1퍼센트 포인트", "0.1%"),
+            ("대역폭 10 GB / s", "10GB/s", "10 GB"),
+        ] {
+            let values = Quantities::new(source);
+            assert!(values.supports(good), "{source} -> {good}");
+            assert!(!values.supports(bad), "{source} -> {bad}");
+            assert!(matches!(compare_measurements(source, bad), Measurements::Different));
+        }
+        assert!(matches!(
+            compare_measurements("10 GB / s", "10GB/s"),
+            Measurements::FormatOnly
+        ));
+    }
+
+    #[test]
+    fn currency_includes_all_multipliers_but_not_a_separate_number() {
+        for (source, good, bad) in [
+            ("3억원", "3 억 원", "3만 원"),
+            ("한도 이억\n원", "이억 원", "삼억 원"),
+            ("한도 이억 오천만 원", "이억오천만원", "삼억 오천만 원"),
+            ("금액이 삼천만 원", "삼천만원", "이삼천만원"),
+            ("금액만 3억 원", "3억원", "1억원"),
+            ("공모규모 5천만원", "5천만 원", "5천억원"),
+            ("3천만 원", "3 천만 원", "3백만 원"),
+            ("3천만 원", "3천만원", "3천만 달러"),
+            ("3천만 원으로는", "3천만원", "3백만 원미만"),
+            ("3억 5천만 원", "3억5천만원", "5천만 원"),
+            ("3억\n5천만 원", "3억5천만원", "5천만 원"),
+            ("이억\n오천만 원", "이억 오천만 원", "오천만 원"),
+            ("3천\n만 원", "3천만원", "만 원"),
+            ("3\n천만 원", "3천만원", "천만 원"),
+            ("3천만 USD", "3천만USD", "3천만 EUR"),
+            ("100 USD", "100USD", "100 EUR"),
+            ("한도 $100", "$100", "한도 €100"),
+            ("단가 5원", "5 원", "단가는 이 원인 것으로 확정"),
+            ("신입사원 채용", "신입사원", "사 원"),
+            ("1\n2만원", "2만 원", "12만원"),
+            ("1억\n2억원", "2억원", "1억2억원"),
+        ] {
+            let values = Quantities::new(source);
+            assert!(values.supports(good), "{source} -> {good}");
+            assert!(!values.supports(bad), "{source} -> {bad}");
+            assert!(matches!(compare_measurements(source, bad), Measurements::Different));
+        }
+        assert!(Quantities::new("").supports("이 원인이 중요하다"));
+    }
 
     #[test]
     fn counts_are_bounded_and_keep_counters() {

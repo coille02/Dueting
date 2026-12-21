@@ -31,9 +31,10 @@ pub(super) fn upgrade_model_lists(saved: &mut Value) {
 
 pub fn defaults() -> Value {
     json!({
-        "language":"ko", "quality":"balanced", "models":"", "caFile":"", "baseURL":"",
+        "transcriptMode":"clean", "reviewGlossary":true,
+        "language":"ko", "quality":"koasr", "models":"", "caFile":"", "baseURL":"",
         "model":MODELS[0], "modelIDs":MODELS.join("\n"), "glossary":"",
-        "customGlossary":"", "localGlossary":false, "publicGlossary":true, "shareGlossary":false
+        "customGlossary":"", "trustedAliases":[], "localGlossary":false, "publicGlossary":true, "shareGlossary":false
     })
 }
 
@@ -71,16 +72,18 @@ impl Controller {
         }
     }
 
-    fn remember_profile(&mut self) {
+    pub(super) fn remember_profile(&mut self) {
         let url = s(&self.opts, "baseURL");
         self.profiles[url] = json!({
-            "list": self.opts["modelIDs"], "active": self.opts["model"], "caFile":self.opts["caFile"]
+            "list":self.opts["modelIDs"], "active":self.opts["model"],
+            "caFile":self.opts["caFile"], "glossary":self.opts["glossary"]
         });
     }
 
     pub fn select_profile(&mut self) {
         // Imported terms may only be shared after opting in for this server.
         self.opts["shareGlossary"] = false.into();
+        self.opts["allowedHints"] = "".into();
         let saved = &self.profiles[s(&self.opts, "baseURL")];
         let list = saved["list"]
             .as_str()
@@ -95,6 +98,7 @@ impl Controller {
         self.opts["model"] = active.into();
         self.opts["modelIDs"] = list.into();
         self.opts["caFile"] = s(saved, "caFile").into();
+        self.opts["glossary"] = s(saved, "glossary").into();
     }
 
     fn model_settings(&mut self, m: &Value) -> Res<()> {
@@ -227,6 +231,8 @@ impl Controller {
                 request["rows"] = json!(rows);
                 let (hints, count) = terminology::review_hints(&self.opts, rows, "");
                 let length = hints.encode_utf16().count();
+                crate::privacy::check_outbound(&hints)?;
+                crate::privacy::check_outbound(&dueting_ai::review_context(rows, ""))?;
                 request["opts"]["glossary"] = hints.into();
                 ("사내 모델에 대조를 요청할까요?", format!("대조할 두 원문과 AI용 용어 {length}자를 보냅니다. 로컬에서 자동 선택한 표기 {count}개가 포함됩니다. 녹음 파일과 로컬 용어집 전체는 전송하지 않습니다.\n\n{url}\n{model}"))
             }
@@ -235,19 +241,25 @@ impl Controller {
                 {
                     return Err("회의록을 작성할 녹음을 다시 선택하세요.".into());
                 }
+                crate::privacy::check_outbound(s(m, "instruction"))?;
                 request["instruction"] = s(m, "instruction").into();
+                // Local-only evidence. Never include original A/B, speaker identities or
+                // audio metadata in the model input, even when revising older notes.
+                request["sourceRows"] = Value::Array(rows.iter().map(|r| json!({
+                    "text":s(r, "text"), "start":r["start"],
+                    "pending":documents::pending(r) || r["speakerOverlap"] == true,
+                })).collect());
                 let (title, source) = if job == "minutesDraft" {
-                    request["lines"] = Value::Array(
-                        rows.iter()
-                            .filter_map(|r| r["text"].as_str().map(Value::from))
-                            .collect(),
-                    );
+                    let lines: Vec<_> = rows.iter().map(|r| s(r, "text")).collect();
+                    crate::privacy::check_outbound(&lines.join(" "))?;
+                    request["lines"] = json!(lines);
                     ("회의록 초안을 작성할까요?", "로컬 교정과 직접 편집이 반영된 전사문 전체")
                 } else {
+                    crate::privacy::check_outbound(s(m, "value"))?;
                     request["minutes"] = s(m, "value").into();
                     ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
                 };
-                (title, format!("{source}와 수정 요청을 보냅니다. 결과는 편집기에만 표시됩니다.\n\n{url}\n{model}"))
+                (title, format!("{source}와 수정 요청을 보냅니다. 이 Mac에서 현재 전사문과 대조한 뒤 결과를 편집기에만 표시합니다.\n\n{url}\n{model}"))
             }
             _ => return Err("요청한 작업을 찾을 수 없습니다.".into()),
         };
@@ -321,10 +333,37 @@ mod tests {
         };
         select(&mut app, "baseURL", "https://a.invalid");
         select(&mut app, "model", "GLM-5.3-Flash-NVFP4");
+        select(&mut app, "glossary", "전용 서비스명");
+        app.opts["allowedHints"] = "내부 용어".into();
         select(&mut app, "baseURL", "https://b.invalid");
+        assert_eq!(app.opts["allowedHints"], "");
+        assert_eq!(app.opts["glossary"], "");
+        select(&mut app, "glossary", "다른 서비스명");
         assert_eq!(app.opts["model"], DEEPSEEK_1214);
         select(&mut app, "baseURL", "https://a.invalid");
         assert_eq!(app.opts["model"], "GLM-5.3-Flash-NVFP4");
+        assert_eq!(app.opts["glossary"], "전용 서비스명");
+        select(&mut app, "baseURL", "https://b.invalid");
+        assert_eq!(app.opts["glossary"], "다른 서비스명");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn outbound_privacy_checks_cover_only_selected_material_before_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(tmp.path().to_owned(), Arc::new(|_| {}), Arc::new(false.into())).unwrap();
+        app.opts["baseURL"] = "https://a.invalid".into();
+        app.current = json!({"id":"m","rows":[{"text":"연락 010-0000-0000","a":"확인 요청","b":"확인했음"}]});
+        for req in [
+            json!({"action":"minutesDraft","id":"m"}),
+            json!({"action":"minutesRevise","id":"m","value":"계좌번호 123-45-67890"}),
+            json!({"action":"minutesRevise","id":"m","value":"점검","instruction":"고객 ID 12345678"}),
+        ] {
+            assert!(app.ai_action(&req).unwrap_err().contains("개인정보"));
+        }
+        app.ai_action(&json!({"action":"minutesRevise","id":"m","value":"점검"})).unwrap();
+        app.opts["glossary"] = "카드 0000 0000 0000 0000".into();
+        assert!(app.ai_action(&json!({"action":"review","id":"m"})).unwrap_err().contains("개인정보"));
     }
 
     #[test]

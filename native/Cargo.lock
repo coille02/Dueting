@@ -1017,6 +1017,7 @@ dependencies = [
  "dueting-speech",
  "hound",
  "libc",
+ "regex",
  "reqwest 0.12.28",
  "rfd",
  "security-framework",
@@ -1049,6 +1050,7 @@ dependencies = [
  "block2",
  "cpal",
  "hound",
+ "libc",
  "objc2",
  "objc2-av-foundation",
  "rtrb",
@@ -1072,6 +1074,7 @@ name = "dueting-speech"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "libc",
  "reqwest 0.12.28",
  "serde_json",
  "sha2 0.10.9",

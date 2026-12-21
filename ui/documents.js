@@ -98,6 +98,15 @@
       .map(n => String(n).padStart(2, '0')).join(':');
   }
 
+  function coverage(session, kind) {
+    const warnings = [];
+    if (session.recordingInterrupted) warnings.push('녹음 중단');
+    if (session.state === 'partial') warnings.push('일부 전사');
+    if (kind === 'minutes' && session.minutesStale) warnings.push('회의록 원문 재확인');
+    if (kind === 'b' && session.rows?.some(r => r.bSkipped || !r.b?.trim())) warnings.push('일부 구간만 수록');
+    return warnings.join(' · ');
+  }
+
   function render(session, kind, format) {
     if (!Object.hasOwn(labels, kind) || !['md', 'jira'].includes(format)) {
       throw new TypeError('지원하지 않는 문서 종류 또는 형식입니다.');
@@ -105,15 +114,20 @@
     const jira = format === 'jira';
     const literal = jira ? wikiLine : markdownLine;
     const heading = (depth, text) => (jira ? 'h' + depth + '. ' : '#'.repeat(depth) + ' ') + literal(text);
-    const title = clean(session.title).replace(/\n+/g, ' ').trim() || '회의 기록';
+    const warning = coverage(session,kind);
+    const title = (clean(session.title).replace(/\n+/g, ' ').trim() || '회의 기록') + (warning ? ' · ' + warning : '');
     if (kind === 'minutes') return minutesDocument(session, title, jira);
     const blocks = [heading(1, title + labels[kind])];
     if (!Array.isArray(session.rows) || !session.rows.length) return '';
     const selected = kind === 'final';
     for (const row of session.rows) {
       if (kind === 'b' && row.bSkipped) continue;
-      const flag = selected && !['match', 'manual', 'solo'].includes(row.status) ? ' · 재확인' : '';
-      const tag = clock(row.start) + flag;
+      const proposal = row.status !== 'manual' && typeof row.glossarySuggestion === 'string'
+        && row.glossarySuggestion && row.glossarySuggestion !== row.text;
+      const flag = selected && (proposal || !['match', 'manual', 'solo'].includes(row.status)) ? ' · 재확인' : '';
+      const speaker = selected && clean(row.speaker).replace(/\n+/g,' ').trim();
+      const tag = clock(row.start) + flag + (speaker ? ' · ' + literal(speaker) : '')
+        + (selected && row.speakerOverlap ? ' · 동시 발화' : '');
       const text = clean(row[selected ? 'text' : kind]).trim();
       const empty = jira ? '(인식 결과 없음)' : '[인식 결과 없음]';
       const body = text ? text.split('\n').map(literal).join('\n') : empty;
@@ -122,7 +136,7 @@
     return blocks.length === 1 ? '' : blocks.join('\n\n') + '\n';
   }
 
-  const docs = Object.freeze({minutesTemplate, template, render});
+  const docs = Object.freeze({minutesTemplate, template, render, coverage});
   if (typeof window !== 'undefined') window.DuetingDocs = docs;
   if (typeof module !== 'undefined') module.exports = docs;
 })();

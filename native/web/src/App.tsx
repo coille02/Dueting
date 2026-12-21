@@ -54,7 +54,13 @@ function Workspace() {
               <button data-go="record" className="primary big"><span className="dot"></span>녹음 시작</button>
               <button data-go="pick" className="big"><span data-icon="file"></span>파일 가져오기</button>
             </div>
-            <div className="caption">기본 마이크 사용 · M4A, MP3, WAV, MP4, FLAC 등 지원</div>
+            <div className="caption captureOption"><label><input id="systemAudio" type="checkbox" autoComplete="off" /> 이번 녹음에 Mac 소리 포함 <span>실험 기능</span></label>
+              <small id="captureNotice" hidden>마이크와 다른 앱의 소리를 함께 저장합니다. 참석자 동의를 확인하고 알림음을 꺼 주세요.</small>
+              <div id="trackOption" hidden>
+                <label><input id="separateTracks" type="checkbox" autoComplete="off" /> 마이크와 Mac 소리도 각각 파일로 저장</label>
+                <small>혼합본 포함 3개 파일 · 1시간에 약 346 MB</small>
+              </div>
+            </div>
           </div>
           <div id="homeConfig"></div>
         </section>
@@ -67,7 +73,7 @@ function Workspace() {
               <button data-go="pause" className="big" id="pauseBtn">일시정지</button>
               <button data-go="finish" className="big primary"><span className="square"></span>녹음 종료</button>
             </div>
-            <p>녹음이 끝나면 원음을 확인하고 전사를 시작할 수 있습니다.</p>
+            <p id="captureHealth" role="status"></p>
           </div>
         </section>
         <section id="document" hidden>
@@ -99,7 +105,7 @@ function Settings() {
       <div id="modelConfig"></div>
       <div className="settingRow"><div className="path"><b>모델 폴더</b><small id="models"></small></div>
        <button className="small" data-go="chooseModels">선택</button><button className="small" data-go="defaultModels">기본값</button></div>
-      <div className="settingRow"><div><b>회의 언어</b><small>한국어 중심 회의는 한국어로 지정하세요.</small></div>
+      <div className="settingRow"><div><b>회의 언어</b><small>영어 발언이 길면 자동 감지와 정밀 대조를 권장합니다.</small></div>
         <select aria-label="회의 언어" id="language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select>
       </div>
       <Glossary />
@@ -107,7 +113,7 @@ function Settings() {
       <h3><span data-icon="spark"></span>사내 LLM 대조</h3>
       <p>대조 요청 시 검토할 두 원문과 아래 참고 용어를 보냅니다. 회의록 작성 시 선택 전사문에 포함된 교정 용어도 전송됩니다. 녹음은 보내지 않습니다.</p>
       <div className="group">
-        <label htmlFor="glossary">AI 대조용 참고 용어</label>
+        <label htmlFor="glossary">AI 대조용 참고 용어 · 서버별 저장</label>
         <textarea id="glossary" maxLength={2000} rows={2} spellCheck={false} autoComplete="off"
           placeholder="예) Ceph, RADOS Gateway, OpenSearch, Kubernetes"></textarea>
         <small>여기에 입력한 내용은 대조할 때 매번 전부 전송합니다. 쉼표나 줄바꿈으로 구분하세요. 최대 2,000자입니다.</small>
@@ -159,7 +165,7 @@ function Settings() {
       <Updates />
      </div>
      <div className="footer">
-       <span>Dueting 2.0.0 · 빌드 10</span>
+       <span>Dueting 2.0.0 · 빌드 11</span>
        <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
        <button className="primary" data-go="prefsDone">완료</button>
      </div>
@@ -204,6 +210,7 @@ function MinutesDialog() {
         </div>
         <div className="inline instructionRow">
          <input id="instruction" maxLength={2000} placeholder="예) 결정 사항과 담당자별 후속 작업을 짧게 정리해 줘" aria-label="사내 AI 요청 사항" />
+         <button className="small" data-go="maskText" data-target="instruction">요청 가리기</button>
          <button className="small" data-go="minutesRevise">사내 AI로 수정</button>
         </div>
         <small id="draftHint">후속 작업은 한 줄에 ‘- 작업 | 담당자 | 기한’으로 적으면 Jira 표로 변환됩니다.</small>
@@ -217,6 +224,7 @@ function MinutesDialog() {
       <div className="inline"><small id="saveState" role="status"></small><span className="spacer"></span><small id="docDestination"></small></div>
      </div>
      <div className="footer" id="docFooter">
+       <button className="small" data-go="maskText" data-target="documentText">민감정보 가리기</button>
        <button data-go="saveMinutes">Markdown 저장</button>
        <span className="spacer"></span><button data-go="leaveMinutes">닫기</button>
        <button data-go="previewWiki" className="primary">Jira 미리보기</button>
@@ -236,11 +244,13 @@ function WikiDialog() {
      <div className="modalTitle"><h2 id="jiraHeading">Jira 미리보기</h2><button className="icon" data-go="backEditor" title="편집기로 돌아가기"><span data-icon="x"></span></button></div>
      <div className="modalBody">
       <div id="issueDestination"></div>
-      <label htmlFor="issueSummary">이슈 제목</label><input id="issueSummary" maxLength={255} />
+      <label htmlFor="issueSummary">이슈 제목</label>
+      <div className="inline"><input id="issueSummary" maxLength={255} />
+       <button className="small" data-go="maskText" data-target="issueSummary">제목 가리기</button></div>
       <div className="inline">
        <button className="pill on" id="wikiEdit" aria-pressed="true">마크업 수정</button>
        <button className="pill" id="wikiRead" aria-pressed="false">서식 보기</button>
-       <span className="spacer"></span><small id="wikiCount"></small>
+       <span className="spacer"></span><button className="small" data-go="maskText" data-target="issueBody">민감정보 가리기</button><small id="wikiCount"></small>
       </div>
       <textarea id="issueBody" aria-label="Jira 마크업" spellCheck="false"></textarea>
       <article id="wikiPaper" aria-label="Jira 서식 예시" tabIndex={0} hidden></article>

@@ -6,5 +6,6 @@ declare module 'virtual:dueting-controller' {
       render: (options: import('./settings').Options, keySource: string) => void
       fetched: (ids: unknown[]) => void
     },
+    archived: Record<string, string[]>,
   ): void
 }

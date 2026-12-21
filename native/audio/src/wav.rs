@@ -9,8 +9,10 @@ use std::{
     path::Path,
 };
 use symphonia::core::{
-    audio::SampleBuffer, errors::Error, formats::FormatOptions, io::MediaSourceStream, probe::Hint,
+    audio::SampleBuffer, codecs::CODEC_TYPE_NULL, errors::Error, formats::FormatOptions,
+    io::MediaSourceStream, probe::Hint,
 };
+mod tracks;
 
 pub(crate) const RATE: u32 = 16_000;
 pub(crate) const SPEC: WavSpec = WavSpec {
@@ -195,7 +197,40 @@ impl Sink {
     }
 }
 
-fn decode(source: &Path, output: File) -> Result<(), String> {
+#[derive(Default)]
+struct MixPower {
+    input: f64,
+    output: f64,
+    frames: u64,
+}
+
+impl MixPower {
+    fn channels(&mut self, frame: &[f32]) -> f32 {
+        self.input += frame.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / frame.len() as f64;
+        frame.iter().sum::<f32>() / frame.len() as f32
+    }
+
+    fn write(&mut self, sink: &mut Sink, sample: f32) -> Result<(), String> {
+        self.output += f64::from(sample).powi(2);
+        self.frames += 1;
+        sink.push(sample)
+    }
+
+    fn check(&self, tracks: usize) -> Result<(), String> {
+        // Reject near-total cancellation (30 dB) only for audible input.
+        let input = self.input / tracks as f64;
+        if input > self.frames as f64 * 1e-6 && self.output < 0.001 * input {
+            return Err("오디오 신호가 서로 상쇄되어 음성이 사라집니다. 원본의 채널 위상을 확인하고 소리가 들리는 WAV로 내보내세요.".into());
+        }
+        Ok(())
+    }
+}
+
+fn decode(
+    source: &Path,
+    output: File,
+    allow_mix: impl FnOnce(usize) -> bool,
+) -> Result<(), String> {
     let input = File::open(source).map_err(|_| READ)?;
     let mut hint = Hint::new();
     if let Some(ext) = source.extension().and_then(|e| e.to_str()) {
@@ -210,18 +245,42 @@ fn decode(source: &Path, output: File) -> Result<(), String> {
         .format(&hint, stream, &options, &Default::default())
         .map_err(|_| CONVERT)?
         .format;
-    let (id, mut decoder) = format
+    let ids: Vec<_> = format
         .tracks()
         .iter()
-        .find_map(|t| {
-            symphonia::default::get_codecs()
-                .make(&t.codec_params, &Default::default())
-                .ok()
-                .map(|d| (t.id, d))
-        })
-        .ok_or(CONVERT)?;
+        .filter(|t| t.codec_params.sample_rate.is_some() || t.codec_params.codec != CODEC_TYPE_NULL)
+        .map(|t| t.id)
+        .collect();
+    if format.tracks().len() > 1 {
+        tracks::check_edits(source, ids.len())?;
+    }
+    if ids.len() > 1 {
+        if !allow_mix(ids.len()) {
+            return Err("여러 오디오 트랙을 합치지 않고 가져오기를 취소했습니다.".into());
+        }
+        // Do not fall back to a converter that may silently select a single track.
+        return tracks::mix(&mut *format, output, &ids).map_err(|e| {
+            if e == CONVERT {
+                tracks::UNSUPPORTED.into()
+            } else {
+                e
+            }
+        });
+    }
+    let id = *ids.first().ok_or(CONVERT)?;
+    let track = format.tracks().iter().find(|t| t.id == id).ok_or(CONVERT)?;
+    // Symphonia also signals a truncated payload with UnexpectedEof. PCM
+    // containers give an exact frame count, unlike compressed streams.
+    let expected = track
+        .codec_params
+        .n_frames
+        .filter(|_| track.codec_params.frames_per_block == Some(1));
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &Default::default())
+        .map_err(|_| CONVERT)?;
     let mut sink: Option<Sink> = None;
     let mut output = Some(output);
+    let mut power = MixPower::default();
     loop {
         let packet = match format.next_packet() {
             Ok(p) if p.track_id() == id => p,
@@ -245,9 +304,14 @@ fn decode(source: &Path, output: File) -> Result<(), String> {
         let mut buf = SampleBuffer::<f32>::new(data.capacity() as u64, spec);
         buf.copy_interleaved_ref(data);
         for frame in buf.samples().chunks_exact(channels) {
-            writer.push(frame.iter().sum::<f32>() / channels as f32)?;
+            let sample = power.channels(frame);
+            power.write(writer, sample)?;
         }
     }
+    if expected.is_some_and(|frames| frames > power.frames) {
+        return Err("음성 파일이 불완전합니다. 원본을 다시 복사한 후 가져오세요.".into());
+    }
+    power.check(1)?;
     sink.ok_or(EMPTY)?.finish()
 }
 
@@ -267,12 +331,20 @@ fn apple_decode(source: &Path, folder: &Path, output: File) -> Result<(), String
     if !status.success() {
         return Err(CONVERT.into());
     }
-    decode(&pcm, output)
+    decode(&pcm, output, |_| false)
 }
 
 /// Stage beside the destination for atomic publication. Never truncate the
 /// original recording, even if both paths refer to the same file.
 pub fn import(source: &Path, wav: &Path) -> Result<(), String> {
+    import_with_tracks(source, wav, |_| true)
+}
+
+pub fn import_with_tracks(
+    source: &Path,
+    wav: &Path,
+    allow_mix: impl FnOnce(usize) -> bool,
+) -> Result<(), String> {
     if !source.is_file() {
         return Err(READ.into());
     }
@@ -282,7 +354,7 @@ pub fn import(source: &Path, wav: &Path) -> Result<(), String> {
     let folder = wav.parent().ok_or(WRITE)?;
     std::fs::create_dir_all(folder).map_err(|_| WRITE)?;
     let stage = tempfile::NamedTempFile::new_in(folder).map_err(|_| WRITE)?;
-    let result = decode(source, stage.reopen().map_err(|_| WRITE)?);
+    let result = decode(source, stage.reopen().map_err(|_| WRITE)?, allow_mix);
     #[cfg(target_os = "macos")]
     let result = match result {
         Err(e) if e == CONVERT => {

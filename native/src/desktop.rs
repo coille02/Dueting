@@ -117,25 +117,37 @@ pub fn run() {
                 // Keep the 2.x profile across the rename. The 1.x app uses "Dueting".
                 app.path().data_dir()?.join("Dueting Rust")
             };
+            let profile = match governance::lock_profile(&home) {
+                Ok(file) => file,
+                Err(message) => {
+                    rfd::MessageDialog::new().set_title("Dueting").set_description(message).show();
+                    handle.exit(1);
+                    return Ok(());
+                }
+            };
             let mut ctl = Controller::new(home, emit, worker.cancel.clone())
                 .map_err(std::io::Error::other)?;
             std::thread::Builder::new()
                 .name("dueting-controller".into())
                 .spawn(move || {
                     let _temporary_home = tmp;
+                    let _profile_guard = profile;
+                    if !smoke {
+                        ctl.apply_startup_retention();
+                    }
                     while let Ok(message) = rx.recv() {
                         match message {
                             Message::RecordError => {
                                 ctl.recover_recording();
                                 worker
                                     .recording
-                                    .store(ctl.audio.is_recording(), Ordering::Release);
+                                    .store(ctl.is_recording(), Ordering::Release);
                             }
                             Message::Action(m) => {
                                 let result = ctl.dispatch(&m);
                                 worker
                                     .recording
-                                    .store(ctl.audio.is_recording(), Ordering::Release);
+                                    .store(ctl.is_recording(), Ordering::Release);
                                 worker.pending.fetch_sub(1, Ordering::AcqRel);
                                 if let Err(e) = result {
                                     ctl.send(json!({"type":"warning","message":e}));

@@ -13,6 +13,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 base64 = "0.22"
+regex = "1"
 dueting-ai = { path = "ai" }
 dueting-audio = { path = "audio" }
 dueting-speech = { path = "speech" }
@@ -26,9 +27,12 @@ libc = "0.2"
 hound = "3"
 sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+
+[dev-dependencies]
 semver = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+semver = "1"
 tauri = { version = "2", features = ["image-png"] }
 rfd = "0.15"
 security-framework = "3"

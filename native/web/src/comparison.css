@@ -1,0 +1,9 @@
+#comparisonDialog{width:min(920px,94vw)}
+#comparisonDialog .footer{flex-wrap:wrap}
+#comparisonDialog .modalBody{padding-top:0;padding-bottom:0}
+#comparisonDialog .segment:first-child{border-top:0}
+#comparisonDialog .candidate b{color:var(--dark)}
+@media(max-width:630px){
+  #comparisonDialog .candidates{grid-template-columns:1fr}
+  #comparisonDialog .modalTitle,#comparisonDialog .modalBody,#comparisonDialog .footer{padding-inline:14px}
+}

@@ -13,9 +13,9 @@ use std::{
         Arc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
-pub use wav::{import, info};
+pub use wav::{import, import_with_tracks, info};
 use wav::{Convert, Sink, RATE};
 
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
@@ -26,12 +26,69 @@ const BUSY: &str = "녹음을 마친 뒤 다시 시도해 주세요.";
 const IDLE: &str = "진행 중인 녹음이 없습니다.";
 const CANCEL: &str = "녹음을 시작하기 전에 취소했습니다.";
 const INTERRUPTED: &str = "오디오 작업이 중단되었습니다.";
+const LOW_DISK: &str = "녹음할 저장 공간이 부족합니다. 여유 공간을 확보하고 다시 녹음하세요.";
+const RESERVE: u64 = 64 * 1024 * 1024;
+
+fn budget(bytes: u64) -> u64 {
+    // Leave room to finish the WAV, save the session and mark any interruption.
+    bytes.saturating_sub(RESERVE) / (u64::from(RATE) * 2)
+}
+
+/// Approximate remaining mono WAV time on this volume, excluding the reserve.
+#[cfg(unix)]
+pub fn recording_seconds(folder: &Path) -> Option<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let path = CString::new(folder.as_os_str().as_bytes()).ok()?;
+    let mut stats = MaybeUninit::uninit();
+    // SAFETY: path is NUL terminated and statvfs fills the struct on success.
+    let stats = unsafe {
+        if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stats.assume_init()
+    };
+    let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
+    Some(budget(available.try_into().ok()?))
+}
+
+#[cfg(not(unix))]
+pub fn recording_seconds(_: &Path) -> Option<u64> {
+    None
+}
+
+#[derive(Default)]
+struct Silence {
+    frames: u64,
+}
+
+impl Silence {
+    fn update(&mut self, energy: f64, count: u64, rate: u32, paused: bool) -> bool {
+        let limit = u64::from(rate) * 30;
+        let before = self.frames;
+        // Average power below -60 dBFS can indicate a muted input.
+        if paused || (count > 0 && energy >= count as f64 * 1e-6) {
+            self.frames = 0;
+        } else {
+            self.frames += count;
+        }
+        before < limit && self.frames >= limit
+    }
+}
+
+fn recording_gap(previous: SystemTime, now: SystemTime, paused: bool) -> bool {
+    // The monotonic timer can stop while a Mac sleeps.
+    !paused
+        && now
+            .duration_since(previous)
+            .is_ok_and(|d| d > Duration::from_secs(5))
+}
 
 #[derive(Default)]
 struct Control {
     stopping: AtomicBool,
     paused: AtomicBool,
     failed: AtomicBool,
+    overflow: AtomicBool,
     done: AtomicBool,
 }
 
@@ -210,6 +267,10 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
     }
     let folder = target.parent().ok_or(wav::WRITE)?;
     std::fs::create_dir_all(folder).map_err(|_| wav::WRITE)?;
+    let mut disk = recording_seconds(folder);
+    if disk == Some(0) {
+        return Err(LOW_DISK.into());
+    }
     let stage = tempfile::NamedTempFile::new_in(folder).map_err(|_| wav::WRITE)?;
     let mut sink = Sink::new(stage.reopen().map_err(|_| wav::WRITE)?, rate)?;
     let (mut tx, mut rx) = RingBuffer::<f32>::new(rate as usize * 3);
@@ -219,7 +280,10 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
         .build_input_stream(
             &config,
             move |data: &[f32], _| {
-                if capture.paused.load(Relaxed) || capture.stopping.load(Relaxed) {
+                if capture.paused.load(Relaxed)
+                    || capture.stopping.load(Relaxed)
+                    || capture.failed.load(Relaxed)
+                {
                     return;
                 }
                 for frame in data.chunks_exact(channels) {
@@ -227,6 +291,7 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
                         .push(frame.iter().sum::<f32>() / channels as f32)
                         .is_err()
                     {
+                        capture.overflow.store(true, Relaxed);
                         capture.failed.store(true, Relaxed);
                         break;
                     }
@@ -250,15 +315,27 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
     let mut last_event = None;
     let mut flush = Instant::now();
     let mut last_input = Instant::now();
+    let mut wall = SystemTime::now();
+    let mut previous_pause = false;
+    let mut quiet = Silence::default();
+    let mut disk_warned = false;
+    let mut interrupted = None;
     loop {
         let paused = ctl.paused.load(Relaxed);
+        let now = SystemTime::now();
+        if recording_gap(wall, now, paused || previous_pause) {
+            interrupted =
+                Some("녹음 중 5초 넘게 작업이 멈췄습니다. 잠자기 전후의 녹음 분량을 확인하세요.");
+        }
+        wall = now;
+        previous_pause = paused;
         if paused || !rx.is_empty() {
             last_input = Instant::now();
         }
         if last_input.elapsed() > Duration::from_secs(5) {
-            ctl.failed.store(true, Relaxed);
+            interrupted.get_or_insert("마이크에서 5초 넘게 소리가 들어오지 않아 녹음을 중단했습니다. 입력 장치를 확인하세요.");
         }
-        if ctl.stopping.load(Relaxed) || ctl.failed.load(Relaxed) {
+        if ctl.stopping.load(Relaxed) || ctl.failed.load(Relaxed) || interrupted.is_some() {
             drop(stream.take()); // stop input before the final drain
         }
         while let Ok(sample) = rx.pop() {
@@ -271,6 +348,17 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
             break;
         }
         if last_event.is_none_or(|last: Instant| last.elapsed() >= Duration::from_millis(100)) {
+            if quiet.update(energy, count, rate, paused) {
+                emit(
+                    json!({"type":"warning","message":"30초 이상 입력 소리가 매우 작습니다. 마이크 선택과 음소거를 확인하세요."}),
+                );
+            }
+            if !disk_warned && disk.is_some_and(|s| s <= 600) {
+                disk_warned = true;
+                emit(
+                    json!({"type":"warning","message":"녹음 가능한 저장 공간이 약 10분 이하입니다. 녹음을 마치거나 공간을 확보하세요."}),
+                );
+            }
             let level = if paused || count == 0 || energy <= 0.0 {
                 0.0
             } else {
@@ -278,7 +366,8 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
             };
             emit(
                 json!({"type": "recording", "paused": paused, "level": level,
-                        "seconds": frames as f64 / f64::from(rate)}),
+                        "seconds": frames as f64 / f64::from(rate),
+                        "silenceSeconds":quiet.frames / u64::from(rate), "diskSeconds":disk}),
             );
             energy = 0.0;
             count = 0;
@@ -286,6 +375,12 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
         }
         if flush.elapsed() >= Duration::from_secs(1) {
             sink.flush()?;
+            disk = recording_seconds(folder);
+            if disk == Some(0) {
+                interrupted = Some(LOW_DISK);
+            } else if disk.is_some_and(|s| s > 600) {
+                disk_warned = false;
+            }
             flush = Instant::now();
         }
         thread::sleep(Duration::from_millis(10));
@@ -294,8 +389,16 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
     if frames == 0 {
         let _ = std::fs::remove_file(target);
     }
+    if let Some(reason) = interrupted {
+        return Err(reason.into());
+    }
+    if ctl.overflow.load(Relaxed) {
+        return Err("오디오 처리 지연으로 녹음이 중단됐습니다. 저장된 구간을 확인하세요.".into());
+    }
     if ctl.failed.load(Relaxed) {
-        return Err(MIC.into());
+        return Err(
+            "녹음 중 입력 장치 오류가 발생했습니다. 마이크 연결과 저장된 구간을 확인하세요.".into(),
+        );
     }
     saved
 }

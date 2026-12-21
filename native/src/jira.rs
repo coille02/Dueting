@@ -149,11 +149,21 @@ fn recent(path: &Path) -> bool {
         .is_some_and(|age| age < Duration::from_secs(2))
 }
 
-fn write_receipt(dir: &Path, url: &str, key: &str) -> std::io::Result<()> {
+fn write_receipt(dir: &Path, url: &str, key: &str, m: &Value) -> std::io::Result<()> {
     let mut tmp = NamedTempFile::new_in(dir)?;
-    tmp.write_all(json!({"url":url,"key":key}).to_string().as_bytes())?;
+    let digest = |field| format!("{:x}", Sha256::digest(s(m, field).as_bytes()));
+    let receipt = json!({
+        "url":url, "key":key, "postedAt":chrono::Utc::now().to_rfc3339(),
+        "source":m["source"], "sourceVersion":m["sourceVersion"],
+        "summarySha256":digest("summary"), "descriptionSha256":digest("description"),
+    });
+    tmp.write_all(receipt.to_string().as_bytes())?;
     tmp.as_file().sync_all()?;
-    tmp.persist(dir.join(".jira.json"))?;
+    let current = dir.join(".jira.json");
+    if current.try_exists()? {
+        fs::hard_link(&current, dir.join(format!(".jira-{}.json", Uuid::new_v4())))?;
+    }
+    tmp.persist(current)?;
     fs::remove_file(dir.join(".jira-pending"))
 }
 
@@ -332,6 +342,17 @@ impl Controller {
             (false, false) => "jiraCreate",
         };
         let destination = target(&self.jira);
+        let warning = if check {
+            String::new()
+        } else {
+            let warning = documents::check_publish(&self.current, m)?;
+            let saved = self.load(s(m, "id"))?;
+            if documents::version(&saved) != m["sourceVersion"] {
+                return Err(documents::CHANGED.into());
+            }
+            privacy::check_outbound(&format!("{}\n{}", s(m, "summary"), s(m, "description")))?;
+            warning
+        };
         let mut request = self.jira_request(job);
         if relay {
             let route = s(&self.jira, "route");
@@ -396,7 +417,7 @@ impl Controller {
             } else {
                 format!("{previous} 이슈가 있습니다. 하나 더 만들까요?")
             };
-            if !platform::confirm(&question, &format!("{destination}\n\n{title}\nJira 마크업 {}자\n\n제목과 본문을 프로젝트에 게시합니다. 열람 범위와 민감한 내용을 확인하세요.",body.chars().count())) {
+            if !platform::confirm(&question, &format!("{destination}\n\n{title}\nJira 마크업 {}자\n{warning}\n제목과 본문을 프로젝트에 게시합니다. 열람 범위와 민감한 내용을 확인하세요.",body.chars().count())) {
                 return Ok(());
             }
         }
@@ -413,7 +434,7 @@ impl Controller {
         .map_err(|_| disk_error)?;
         let response = dueting_publish::run(&request)?;
         let key = s(&response, "key");
-        let saved = write_receipt(&dir, s(&self.jira, "baseURL"), key);
+        let saved = write_receipt(&dir, s(&self.jira, "baseURL"), key, m);
         self.send(json!({"type":"published","key":key}));
         saved.map_err(|_| format!("{key} 등록 완료. 로컬 등록 상태를 저장하지 못했습니다. 다시 보내기 전에 Jira에서 확인하세요."))
     }
@@ -519,15 +540,29 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let pending = temp.path().join(".jira-pending");
         fs::write(&pending, b"").unwrap();
-        write_receipt(temp.path(), "https://jira.example.test", "OPS-8").unwrap();
+        let message = json!({"summary":"비공개 제목","description":"게시 본문","source":"minutes","sourceVersion":"r2"});
+        write_receipt(temp.path(), "https://jira.example.test", "OPS-8", &message).unwrap();
         let receipt = temp.path().join(".jira.json");
         assert!(!pending.exists());
         assert!(recent(&receipt));
-        let item: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+        let item: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        assert_eq!(item["url"], "https://jira.example.test");
+        assert_eq!(item["key"], "OPS-8");
+        assert_eq!(item["sourceVersion"], "r2");
         assert_eq!(
-            item,
-            json!({"url":"https://jira.example.test","key":"OPS-8"})
+            item["descriptionSha256"],
+            format!("{:x}", Sha256::digest("게시 본문".as_bytes()))
         );
+        assert!(!item.to_string().contains("비공개") && !item.to_string().contains("게시 본문"));
+        fs::write(&pending, b"").unwrap();
+        write_receipt(temp.path(), "https://jira.example.test", "OPS-9", &message).unwrap();
+        let archive = fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .find(|f| f.file_name().to_string_lossy().starts_with(".jira-"))
+            .unwrap();
+        assert_eq!(read(&archive.path()).unwrap(), item);
+        assert_eq!(read(&receipt).unwrap()["key"], "OPS-9");
         assert!(valid_key(s(&item, "key"), "OPS"));
         for key in [
             "OTHER-1",

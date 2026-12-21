@@ -13,7 +13,9 @@ const Publishing = (() => {
   const summary = el('issueSummary'), body = el('issueBody');
   let config = {}, changed = false, receipt = '', session = '', draft = '', original = '', previous = null;
   let wiki = null, published = false;
+  let revision = '', opened = '', minutesStale = false;
   const custom = new Map();
+  const evidence = new Map();
   const enabled = () => ['direct','n8n'].includes(config.mode);
   const canPublish = () => enabled() && (config.mode === 'n8n' ? config.hasHook : config.hasToken);
   const sourceNames = {minutes:'회의록',final:'전사문',a:'전사 원문 A',b:'전사 원문 B'};
@@ -21,6 +23,7 @@ const Publishing = (() => {
   const hasMinutes = () => !!docs.render({minutes:draft},'minutes','jira');
   const dirty = () => original !== draft;
   const allowed = () => session && session === doc.id && !doc.demo && doc.rows?.length;
+  const outdated = () => !allowed() || opened !== revision;
   const targetLabel = () => config.mode === 'n8n' ? 'n8n 경유' : '직접 연결';
 
   function settingsForm() {
@@ -64,14 +67,51 @@ const Publishing = (() => {
   el('jiraPanel').addEventListener('change',noteChange);
   el('prefs').addEventListener('close',resetForm);
 
+  function warnings() {
+    const items = [docs.coverage(doc,source.value)];
+    if(outdated()) items.push('기록이 변경됐습니다. 편집기를 다시 열어 주세요.');
+    if(selected() && minutesStale) items.push('이 회의록이 현재 전사문과 일치하는지 확인하고 다시 저장하세요.');
+    if(selected() && (draft.includes('〔원문 대조 필요〕') ||
+      draft.split('〔근거 ').slice(1).some(part=>!part.includes('〕') || !evidence.has(part.split('〕',1)[0])))) {
+      items.push('원문 대조 필요');
+    }
+    if(dirty()) items.push('저장하지 않은 회의록');
+    if(doc.rows?.some(r=>pending(r)||!r.text?.trim())) items.push('재확인할 구간이 있습니다.');
+    if(doc.rows?.some(r=>r.speakerOverlap)) items.push('동시 발화 구간을 확인하세요.');
+    if(['a','b'].includes(source.value) && doc.rows?.some(r=>!r[source.value]?.trim())) items.push('인식하지 못한 구간이 있습니다.');
+    return items.filter(Boolean).join(' · ');
+  }
+  function quickAllowed() {
+    return canPublish() && config.quick==='1' && revision && !receipt && !published && !custom.size &&
+      doc.state==='done' && !warnings() && (!selected() || !!doc.minutes);
+  }
+  function showEvidence() {
+    const hint = el('sourceHint');
+    if(!selected()) return;
+    hint.replaceChildren();
+    hint.hidden = true;
+    if(outdated() || !draft.includes('〔근거 ')) return;
+    const stamps = new Set(Array.from(draft.matchAll(/〔근거 (\d{2,}:\d\d:\d\d)〕/g),m=>m[1]));
+    for(const stamp of stamps) for(const row of evidence.get(stamp)||[]) {
+      if(hint.hidden) {hint.hidden=false; hint.append('근거 재생 ')}
+      const play = document.createElement('button');
+      play.className='small';
+      play.textContent = [stamp,row.speaker,row.speakerOverlap?'동시 발화':''].filter(Boolean).join(' · ');
+      play.title = row.text || '해당 구간 재생';
+      play.onclick = () => {
+        if(!job && !outdated()) post('play',{start:row.start,end:row.end});
+      };
+      hint.append(play,' ');
+    }
+  }
   function refresh() {
     const have = !selected() || hasMinutes();
-    button('minutesDraft').disabled = !hasKey || !opts.model;
-    button('minutesRevise').disabled = !hasKey || !opts.model || !have;
+    button('minutesDraft').disabled = outdated() || !hasKey || !opts.model;
+    button('minutesRevise').disabled = outdated() || !hasKey || !opts.model || !have;
     button('saveMinutes').hidden = !selected();
-    button('saveMinutes').disabled = !have;
-    button('previewWiki').disabled = !have;
-    button('quickPublish').hidden = !canPublish() || config.quick !== '1' || !!receipt || published || custom.size > 0;
+    button('saveMinutes').disabled = !have || outdated();
+    button('previewWiki').disabled = !have || outdated();
+    button('quickPublish').hidden = !quickAllowed();
     button('quickPublish').disabled = !have;
     button('previousDraft').hidden = previous === null;
     el('priorColumn').hidden = !selected() || previous === null;
@@ -79,9 +119,10 @@ const Publishing = (() => {
     el('docDestination').textContent = enabled() ? config.project + ' · ' + config.issueType + ' · ' + targetLabel() : '이 Mac에 저장 · Jira 연동 꺼짐';
     el('lastIssue').hidden = !receipt;
     el('lastIssue').textContent = receipt + ' 열기';
-    el('saveState').textContent = !selected() ? '자동 저장된 전사문' :
-        dirty() ? '저장하지 않은 회의록' : doc.minutes ? '로컬 회의록 저장됨' : '직접 작성하거나 AI로 초안을 만드세요.';
+    el('saveState').textContent = warnings() || (!selected() ? '자동 저장된 전사문' :
+        doc.minutes ? '로컬 회의록 저장됨' : '직접 작성하거나 AI로 초안을 만드세요.');
     el('usedModel').textContent = hasKey && opts.model ? opts.model : '설정에서 사내 모델과 키를 등록하세요.';
+    showEvidence();
   }
   function draftError(message='') {
     if(!message && draftHint.textContent===defaultHint) return;
@@ -107,7 +148,15 @@ const Publishing = (() => {
   function start(viaJira) {
     if(!doc.id || doc.demo || !doc.rows?.length) return;
     session = doc.id;
+    opened = revision;
     previous = null; wiki = null; published = false; custom.clear();
+    evidence.clear();
+    for(const row of doc.rows) {
+      if(!Number.isFinite(row.start) || row.start<0 || !Number.isFinite(row.end) || row.end<=row.start) continue;
+      const stamp = time(row.start,true);
+      if(!evidence.has(stamp)) evidence.set(stamp,[]);
+      evidence.get(stamp).push(row);
+    }
     draft = original = doc.minutes || docs.template(doc);
     el('instruction').value = '';
     for(const key of ['a','b']) source.querySelector('option[value="'+key+'"]').disabled = !doc.rows.some(row=>row[key]?.trim());
@@ -123,6 +172,8 @@ const Publishing = (() => {
       el('discardNotes').hidden = false; el('docFooter').hidden = true; return;
     }
     editor.close();
+    evidence.clear();
+    if(selected()) el('sourceHint').replaceChildren();
     draftError();
     text.value = el('previousText').value = el('instruction').value = summary.value = body.value = '';
     session = draft = original = ''; previous = wiki = null; custom.clear();
@@ -148,7 +199,7 @@ const Publishing = (() => {
     refresh();
   };
   function prepared() {
-    const kind = source.value, content = docs.render({...doc, minutes:draft},kind,'jira');
+    const kind = source.value, content = docs.render({...doc, minutes:draft,minutesStale},kind,'jira');
     if(!content) return null;
     return {kind,content,summary:('['+sourceNames[kind]+'] '+doc.title).replace(/[\r\n]+/g,' ').slice(0,255),description:content};
   }
@@ -197,7 +248,7 @@ const Publishing = (() => {
   el('wikiEdit').onclick = () => displayWiki(false);
   function previewControls() {
     el('wikiCount').textContent = body.value.length.toLocaleString('ko-KR') + '자';
-    button('publish').disabled = !canPublish() || !summary.value.trim() || !body.value.trim();
+    button('publish').disabled = outdated() || !canPublish() || !summary.value.trim() || !body.value.trim();
     button('wikiCopy').disabled = !body.value.trim();
   }
   summary.oninput = body.oninput = previewControls;
@@ -211,19 +262,19 @@ const Publishing = (() => {
     summary.value = use.summary; body.value = use.description;
     el('issueDestination').textContent = enabled() ? config.target :
       '로컬 미리보기 · 설정에서 Jira 연동을 켜면 이슈를 등록할 수 있습니다.';
-    el('issueHelp').textContent = changedWiki && changedWiki.content !== wiki.content ?
+    el('issueHelp').textContent = [warnings(),changedWiki && changedWiki.content !== wiki.content ?
       '원문이 바뀌어 새로 변환했습니다. 기존 게시용 수정 내용이 반영되지 않았으니 다시 확인하세요.' : receipt ? receipt + ' 이슈가 이미 있습니다. 다시 등록하면 새 이슈가 만들어집니다.' :
-      !canPublish() ? '지금은 마크업을 복사할 수 있습니다.' : '등록 전 프로젝트의 열람 범위와 내용을 확인하세요.';
+      !canPublish() ? '지금은 마크업을 복사할 수 있습니다.' : '등록 전 프로젝트의 열람 범위와 내용을 확인하세요.'].filter(Boolean).join(' ');
     displayWiki(false);
     previewControls();
     preview.showModal();
     body.scrollTop = 0;
   }
   function sendIssue(quick) {
-    if(!canPublish() || (quick && (config.quick!=='1' || receipt || published || custom.size))) return;
+    if(outdated() || !canPublish() || (quick ? !quickAllowed() : !preview.open || wiki?.kind!==source.value)) return;
     const content = quick ? prepared() : {summary:summary.value,description:body.value};
     if(!content || !content.summary.trim() || !content.description.trim()) return;
-    post('publish',{id:session, target:config.target, summary:content.summary.trim(), description:content.description, quick});
+    post('publish',{id:session, source:source.value,sourceVersion:opened,target:config.target, summary:content.summary.trim(), description:content.description, quick});
   }
   function onClick(action) {
     if(action==='prefsDone' && !changed){el('prefs').close();return true}
@@ -234,14 +285,14 @@ const Publishing = (() => {
     }
     if(action==='minutes' || action==='issue'){start(action==='issue');return true}
     if(action==='openMarkdown'){post(action,{id:doc.id});return true}
-    if(!allowed()) return false;
+    if(!allowed() && !['leaveMinutes','discardMinutes','keepEditing','backEditor'].includes(action)) return false;
     switch(action) {
       case 'leaveMinutes':closeEditor();break;
       case 'keepEditing':el('discardNotes').hidden=true;el('docFooter').hidden=false;break;
       case 'discardMinutes':closeEditor(true);break;
-      case 'saveMinutes':if(selected()&&hasMinutes()) post(action,{id:session,value:draft});break;
+      case 'saveMinutes':if(!outdated()&&selected()&&hasMinutes()) post(action,{id:session,value:draft,sourceVersion:opened});break;
       case 'minutesDraft':case 'minutesRevise':
-        if(selected()) {
+        if(selected() && !outdated()) {
           draftError();
           post(action,{id:session,instruction:el('instruction').value,...(action==='minutesRevise'?{value:draft}:{})});
         }
@@ -259,6 +310,21 @@ const Publishing = (() => {
     return true;
   }
   function event(e) {
+    if(e.type==='state' || e.type==='saved' || (e.type==='minutesSaved' && doc.id===e.id)){
+      revision=e.sourceVersion || '';
+      minutesStale=e.minutesStale ?? (e.type!=='minutesSaved' && !!doc.minutes);
+      if(e.type==='minutesSaved') {
+        doc.minutes=e.minutes;
+        if(session===e.id) opened=revision;
+      }
+      if(editor.open && outdated()) {
+        refresh();
+        if(preview.open) {
+          el('issueHelp').textContent=warnings();
+          previewControls();
+        }
+      }
+    }
     if(e.type==='state'||e.type==='jiraConfigured'){
       receipt=e.posted||'';
       if(e.type==='jiraConfigured')resetForm();
@@ -277,7 +343,7 @@ const Publishing = (() => {
       toast('AI 초안을 확인하세요. 저장하거나 게시하지 않았습니다.');
     }
     if(e.type==='minutesSaved'){
-      original=doc.minutes=e.minutes;refresh();toast('회의록.md를 이 Mac에 저장했습니다.');
+      original=e.minutes;refresh();toast('회의록.md를 이 Mac에 저장했습니다.');
     }
   }
   return {event,prefs,onClick};

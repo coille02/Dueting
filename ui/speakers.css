@@ -1,0 +1,22 @@
+.speakerTools { margin-top:8px }
+.speakerBadge { color:var(--dark); font-size:12px; font-weight:600; max-width:28%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+#speakerDialog { width:min(780px,94vw); font-size:13px }
+#speakerDialog .footer { flex-shrink:0 }
+#speakerDialog .footer small { flex:1; margin:0 }
+#speakerDialog .speakerOptions,#speakerMap { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0 6px }
+#speakerDialog input[type=text],#speakerMap input { width:100%; padding:7px 9px }
+#speakerMap label { display:grid; gap:3px; width:140px; overflow-wrap:anywhere }
+#speakerMap { align-items:end }
+#speakerStatus { color:#88531d; margin-top:10px; overflow-wrap:anywhere }
+#speakerSummary { margin:12px 0; color:var(--dark); overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+#speakerRename { margin-bottom:12px }
+#speakerRename summary { color:var(--teal); cursor:pointer }
+#speakerRename select,#speakerRename input { max-width:185px }
+.speakerLine { display:grid; grid-template-columns:auto minmax(0,1fr) 124px auto; gap:10px; padding:12px 0; border-top:1px solid var(--line); align-items:center; overflow-wrap:anywhere }
+.speakerLine small { color:var(--teal) }
+.speakerLine label { display:flex; align-items:center; gap:4px; font-size:12px }
+@media(max-width:640px) {
+ .speakerLine { grid-template-columns:auto 1fr }
+ #speakerDialog .footer { flex-wrap:wrap }
+ #speakerDialog .footer small { min-width:100% }
+}

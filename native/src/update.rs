@@ -11,11 +11,18 @@ use std::{
 use tempfile::NamedTempFile;
 use url::Url;
 
-const CURRENT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"), "-preview.6");
-const DEFAULT_REPO: &str = "https://github.com/coille02/Dueting";
+const CURRENT_TAG: &str = concat!(
+    "v",
+    env!("CARGO_PKG_VERSION"),
+    "-preview.",
+    include_str!("../ci/build.txt")
+)
+.trim_ascii_end();
+#[cfg(test)]
+use super::governance::DEFAULT_REPO;
 const SUMS: &str = "SHA256SUMS.txt";
 const NETWORK: &str = "GitHub에 연결할 수 없습니다. 네트워크와 저장소 접근 권한을 확인하세요.";
-const CONFIG: &str = "업데이트 저장소 주소를 확인하세요.";
+const CONFIG: &str = "업데이트를 다시 확인하세요. 저장소가 바뀌었거나 업데이트가 차단되었습니다.";
 const META: &str = "GitHub 릴리스 정보를 읽을 수 없습니다.";
 const VERIFY: &str = "설치 파일 크기 또는 SHA-256이 일치하지 않아 열지 않았습니다.";
 const DISK: &str = "설치 파일을 저장할 수 없습니다. 폴더 권한과 남은 공간을 확인하세요.";
@@ -27,25 +34,10 @@ struct Repository {
 
 impl Repository {
     fn parse(raw: &str) -> Result<Self, String> {
-        let raw = raw.trim_end_matches('/');
-        let url = Url::parse(raw).map_err(|_| CONFIG)?;
+        let url = super::governance::repository_url(raw)?;
+        let raw = url.as_str();
         let origin = url.origin().ascii_serialization();
         let path = url.path();
-        let (owner, repo) = path
-            .strip_prefix('/')
-            .and_then(|p| p.split_once('/'))
-            .ok_or(CONFIG)?;
-        if url.scheme() != "https"
-            || raw != format!("{origin}{path}")
-            || [owner, repo].iter().any(|p| {
-                p.is_empty()
-                    || !p
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            })
-        {
-            return Err(CONFIG.into());
-        }
         let api = if origin == "https://github.com" {
             "https://api.github.com".to_owned()
         } else {
@@ -58,8 +50,21 @@ impl Repository {
     }
 }
 
+// Automatic checks can run before the WebView receives preferences. Never
+// contact the public repository until the local policy is known.
+static ACTIVE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub(super) fn configure(opts: &Value) {
+    let mut slot = ACTIVE.write().unwrap_or_else(|p| p.into_inner());
+    *slot = opts["updateRepository"]
+        .as_str()
+        .filter(|_| opts["blockUpdates"] == false)
+        .map(str::to_owned);
+}
+
 fn repository() -> Result<Repository, String> {
-    Repository::parse(option_env!("DUETING_UPDATE_REPOSITORY").unwrap_or(DEFAULT_REPO))
+    let slot = ACTIVE.read().map_err(|_| CONFIG)?;
+    Repository::parse(slot.as_deref().ok_or(CONFIG)?)
 }
 
 pub fn releases_page() -> Result<String, String> {
@@ -210,15 +215,31 @@ pub fn check() -> Result<Option<Release>, String> {
 
 impl Release {
     pub fn page(&self) -> String {
-        format!("{}/tag/{}", self.page, self.tag)
+        let page = releases_page().unwrap_or_default();
+        if self.page == page {
+            format!("{page}/tag/{}", self.tag)
+        } else {
+            page
+        }
+    }
+
+    fn same_repository(&self, current: &str) -> Result<(), String> {
+        if self.page != current {
+            return Err(CONFIG.into());
+        }
+        Ok(())
     }
 
     pub fn download(&self, directory: &Path) -> Result<PathBuf, String> {
+        self.same_repository(&releases_page()?)?;
         let base = format!("{}/download/{}", self.page, self.tag);
         let sums = bounded(get(&format!("{base}/{SUMS}"), true, 20)?, 16 * 1024)?;
         let expected = self.checksum(std::str::from_utf8(&sums).map_err(|_| VERIFY)?)?;
+        self.same_repository(&releases_page()?)?;
         let image = get(&format!("{base}/{}", self.dmg), true, 300)?;
-        self.save(directory, expected, image)
+        let path = self.save(directory, expected, image)?;
+        self.same_repository(&releases_page()?)?;
+        Ok(path)
     }
 
     fn checksum<'a>(&self, sums: &'a str) -> Result<&'a str, String> {
@@ -344,10 +365,7 @@ mod tests {
         assert!(select(&page, &list, installed).unwrap().is_none());
         list.extend([item("v2.0.0-preview.10"), item("v2.0.0-preview.9")]);
         let found = select(&page, &list, installed).unwrap().unwrap();
-        assert_eq!(
-            found.page(),
-            "https://github.com/coille02/Dueting/releases/tag/v2.0.0-preview.10"
-        );
+        assert_eq!(found.tag, "v2.0.0-preview.10");
         list.push(item("v2.0.0"));
         assert_eq!(
             select(&page, &list, installed).unwrap().unwrap().tag,
@@ -386,6 +404,45 @@ mod tests {
     }
 
     #[test]
+    fn build_10_detects_build_11_and_ignores_model_packs() {
+        let mut release = item(CURRENT_TAG);
+        release["assets"][0]["name"] = json!("Dueting-2.0.0-arm64.dmg");
+        let page = Repository::parse(DEFAULT_REPO).unwrap().page;
+        let list = [release, item("models-koasr-nano-v1")];
+        assert!(include_str!("../Info.plist").contains(&format!(
+            "<key>CFBundleVersion</key><string>{}</string>",
+            include_str!("../ci/build.txt").trim()
+        )));
+        // Build 10 shipped as preview.6 before tags followed CFBundleVersion.
+        let next = select(&page, &list, "v2.0.0-preview.6").unwrap().unwrap();
+        assert!(next.same_repository(&page).is_ok());
+        assert!(next
+            .same_repository("https://other.example/team/mac/releases")
+            .is_err());
+        assert_eq!(next.tag, CURRENT_TAG);
+        assert_eq!(next.dmg, "Dueting-2.0.0-arm64.dmg");
+        assert!(select(&page, &list, CURRENT_TAG).unwrap().is_none());
+    }
+
+    #[test]
+    fn changing_repository_or_blocking_updates_invalidates_a_cached_offer() {
+        configure(&json!({"updateRepository":DEFAULT_REPO,"blockUpdates":false}));
+        let release = candidate(&releases_page().unwrap(), &item("v2.0.0-preview.10"))
+            .unwrap()
+            .1;
+        assert_eq!(
+            release.page(),
+            "https://github.com/coille02/Dueting/releases/tag/v2.0.0-preview.10"
+        );
+        configure(&json!({"updateRepository":"https://git.example/team/mac","blockUpdates":false}));
+        assert_eq!(release.page(), "https://git.example/team/mac/releases");
+        assert!(release.same_repository(&releases_page().unwrap()).is_err());
+        configure(&json!({"updateRepository":DEFAULT_REPO,"blockUpdates":true}));
+        assert!(releases_page().is_err());
+        assert!(release.page().is_empty());
+    }
+
+    #[test]
     fn rejects_oversized_metadata() {
         assert!(bounded(&b"123"[..], 2).is_err());
         assert_eq!(bounded(&b"12"[..], 2).unwrap(), b"12");
@@ -394,6 +451,9 @@ mod tests {
     #[test]
     #[ignore = "downloads a real release from the configured GitHub repository"]
     fn download_published_release() {
+        configure(
+            &json!({"updateRepository":option_env!("DUETING_UPDATE_REPOSITORY").unwrap_or(DEFAULT_REPO),"blockUpdates":false}),
+        );
         let repo = repository().unwrap();
         assert_eq!(releases_page().unwrap(), repo.page);
         if let Some(offer) = check().unwrap() {

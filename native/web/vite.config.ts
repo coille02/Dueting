@@ -11,7 +11,7 @@ const controller = 'virtual:dueting-controller'
 export default defineConfig({
   base: './',
   build: { target: 'safari16.4', modulePreload: false },
-  server: { host: '127.0.0.1', port: 5173, strictPort: true, fs: { allow: ['.', shared, fileURLToPath(new URL('../src/glossary.json', import.meta.url))] } },
+  server: { host: '127.0.0.1', port: 5173, strictPort: true, fs: { allow: ['.', shared, fileURLToPath(new URL('../src/glossary.json', import.meta.url)), fileURLToPath(new URL('../src/glossary/policy.json', import.meta.url))] } },
   plugins: [{
     name: 'dueting-controller',
     resolveId(id) {
@@ -31,7 +31,7 @@ export default defineConfig({
       const adaptations: [string | RegExp, string][] = [
         [bindings, ''],
         ['Dueting/Models', '앱 데이터 폴더의 Models'],
-        ['hidden=write;', "hidden=!['prepare','transcribe'].includes(job);"],
+        ['hidden=write;', "hidden=!['prepare','transcribe','suggestSpeakers','compareStyles'].includes(job);"],
         // React owns the model selector even when a background job finishes.
         ['#language, #model, #glossary', '#language, #glossary'],
         ["['language','model','glossary','baseURL']", "['language','glossary','baseURL']"],
@@ -41,9 +41,13 @@ export default defineConfig({
         if (updated === source) throw new Error('Check ui/app.js platform binding ' + pattern)
         return updated
       }, app)
-      return `export function mount(native, qualities, ModelList) {
+      return `export function mount(native, qualities, ModelList, archived) {
         ${read('documents.js')}
         ${read('publishing.js')}
+        ${read('speakers.js')}
+        ${read('governance.js')}
+        ${read('comparison.js')}
+        ${read('transcription.js')}
         ${controllerSource}
       }`
     },

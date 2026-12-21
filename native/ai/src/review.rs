@@ -1,6 +1,8 @@
 use crate::{
     api::{sensitive, Session},
-    progress, Emit, Safe, Transport,
+    progress,
+    quantities::{compare_measurements, Measurements},
+    Emit, Safe, Transport,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -30,13 +32,40 @@ static NUMBERS: LazyLock<Regex> = LazyLock::new(|| {
     r"|(?i:\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion)\b)"
 )).unwrap()
 });
+// Compare the sequence of explicit actions, status words and negations.
+// These are cues for human review, never a semantic verdict on either text.
 static POLARITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-    r"않|없|아니|아닌|아닐|아님|아닙|아녜|아냐|안|못|말아|말자|마세요|말고|말라|말기|말죠|지\s*마|금지|불가|불필요|",
-    r"미승인|미적용|미완료|제외|거부|허용|차단|취소|반대|중지|비활성|실패|거절|",
-    r"(?i:\b(?:no|not|never|none|without|yes|false|true|off|on|allow|deny|disable[ds]?|enable[ds]?)\b|n['’]t\b)"
-)).unwrap()
+        r"않|없|아니|아닌|아닐|아님|아닙|아녜|아냐|안|못|말아|말자|마세요|말고|말라|말기|말죠|지\s*마|",
+        r"금지|불가|불필요|불일치|불허|[?？]|합니까|할까요|할까|할지|",
+        r"미\s*(?:정|납|처리|반영|이행|사용|적용)|(?:[미불]\s*)?(?:승인|확정|결정|동의|체결|실행|배포|결[제재]|환불|",
+        r"지급|완료|이체|입금|출금|송금|매수|매도|차단|해제|허용|취소|철회|삭제)|",
+        r"보류|반려|가결|부결|연기|예정|검토|요청|성공|중단|가능|유보|유예|연장|폐기|보존|재개|",
+        r"마이너스|플러스|영하|영상|유지|대기|인상|인하|필수|선택|",
+        r"[할될을]\s*(?:것|겁니다|거예요|계획)|하겠|되겠|전입니다|기\s*전|",
+        r"제외|거부|반대|중지|비활성|실패|거절|",
+        r"(?i:\b(?:no|not|never|none|without|yes|false|true|off|on|allow|deny|approved?|denied|",
+        r"reject(?:ed)?|pending|cancel(?:led|ed)?|deferred|disable[ds]?|enable[ds]?)\b|n['’]t\b)"
+    )).unwrap()
 });
+
+// The decoder sometimes drops a digit inside a thousands group or splits
+// a rate across Hangul and Latin tokens. Flag for listening, never guess a fix.
+fn suspect_measurement(text: &str) -> bool {
+    static GROUPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+(?:,[0-9]+)+").unwrap());
+    static SUSPICIOUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"[0-9][.,]{2,}[0-9]|[0-9]\s*[%‰]{2,}|",
+            r"(?:[0-9영공일이삼사오육칠팔구십]\s*(?:지|엠|케이|티)\s*|[0-9]\s*[kKMGT]\s+)(?i:bps)",
+        ))
+        .unwrap()
+    });
+    SUSPICIOUS.is_match(text)
+        || GROUPED.find_iter(text).any(|m| {
+            let mut parts = m.as_str().split(',');
+            parts.next().is_some_and(|group| group.len() > 3) || parts.any(|group| group.len() != 3)
+        })
+}
 
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
     // Exclude Korean numeral syllables inside other words. A unit may have a
@@ -60,6 +89,9 @@ fn numbers(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn normalize(s: &str) -> String {
+    if !s.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
     let text = s
         .nfc()
         .collect::<String>()
@@ -82,6 +114,13 @@ fn size(row: &Value) -> usize {
 /// Both ASR originals survive comparison. Only low-risk disagreements can be
 /// submitted for a vote, even when the user explicitly requests AI review.
 fn evaluate(row: &Value) -> (Value, bool) {
+    if row["status"] == "manual" {
+        let mut saved = row.clone();
+        if let Some(fields) = saved.as_object_mut() {
+            fields.remove("glossarySuggestion");
+        }
+        return (saved, false);
+    }
     let a = row["a"].as_str().unwrap_or_default();
     let b = row["b"].as_str().unwrap_or_default();
     let (x, y) = (normalize(a), normalize(b));
@@ -92,7 +131,25 @@ fn evaluate(row: &Value) -> (Value, bool) {
     } else {
         ""
     };
-    let (status, reason, candidate) = if row["bSkipped"] == true && y.is_empty() {
+    let (status, reason, candidate) = if row["quietCheck"] == true {
+        (
+            "check",
+            "작은 소리의 발화가 누락됐을 수 있습니다. 원음을 확인하세요.",
+            false,
+        )
+    } else if row["coverageCheck"] == true {
+        (
+            "check",
+            "구간 길이에 비해 인식한 글자가 적습니다. 누락된 발언이 있는지 원음을 확인하세요.",
+            false,
+        )
+    } else if suspect_measurement(&x) || (x != y && suspect_measurement(&y)) {
+        (
+            "check",
+            "숫자 자릿수나 단위 표기를 원음과 대조하세요.",
+            false,
+        )
+    } else if row["bSkipped"] == true && y.is_empty() {
         if x.is_empty() {
             ("empty", "인식한 내용이 없습니다. 원음을 확인하세요.", false)
         } else {
@@ -108,8 +165,6 @@ fn evaluate(row: &Value) -> (Value, bool) {
         )
     } else if x == y {
         ("match", "두 전사문이 일치합니다.", false)
-    } else if numbers(&x).ne(numbers(&y)) {
-        ("check", "숫자나 단위가 다릅니다. 원음을 확인하세요.", false)
     } else if POLARITY
         .find_iter(&x)
         .map(|m| m.as_str())
@@ -127,11 +182,26 @@ fn evaluate(row: &Value) -> (Value, bool) {
             false,
         )
     } else {
-        ("check", "두 전사문이 다릅니다. 원음을 확인하세요.", true)
+        match compare_measurements(&x, &y) {
+            Measurements::FormatOnly => (
+                "check",
+                "같은 수치를 다르게 표기했습니다. 두 원문을 확인하세요.",
+                false,
+            ),
+            Measurements::Other if numbers(&x).eq(numbers(&y)) => {
+                ("check", "두 전사문이 다릅니다. 원음을 확인하세요.", true)
+            }
+            _ => (
+                "check",
+                "숫자나 단위가 다를 수 있습니다. 원음을 확인하세요.",
+                false,
+            ),
+        }
     };
     let mut out = row.as_object().cloned().unwrap_or_default();
     // A new A/B selection must not restore a stale pre-correction candidate.
     out.remove("beforeGlossary");
+    out.remove("glossarySuggestion");
     out.insert("text".into(), text.into());
     out.insert("status".into(), status.into());
     out.insert("reason".into(), reason.into());
@@ -285,11 +355,7 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
             return Err("비교할 전사문을 확인하세요.");
         }
         prior |= row["status"] == "suggested" || row["beforeGlossary"].is_string();
-        let (mut checked, candidate) = if row["status"] == "manual" {
-            (row.clone(), false)
-        } else {
-            evaluate(row)
-        };
+        let (mut checked, candidate) = evaluate(row);
         if let Some(fields) = checked.as_object_mut() {
             fields.remove("reviewModel");
         }

@@ -17,14 +17,13 @@ const INVALID: &str = "KoASR Nano 모델 파일을 확인하거나 다시 설치
 const STAGING: &str = "KoASR Nano 임시 파일을 준비할 수 없습니다. 디스크 공간을 확인하세요.";
 
 // dueting-speech verifies the original snapshot hashes before starting this process.
-// Only transform its single-file layout. Ordinary Cohere models load directly.
-pub(super) fn stage(root: &Path, config: &Value) -> Result<Option<TempDir>> {
+pub(super) fn stage(root: &Path, config: &Value) -> Result<TempDir> {
     let src = root.join(WEIGHTS);
     if !src
         .metadata()
         .is_ok_and(|m| m.is_file() && m.len() == MODEL_BYTES)
     {
-        return Ok(None);
+        return Err(INVALID);
     }
     if config["model_type"] != "cohere_asr_v2" || config["encoder_config"]["hidden_size"] != 768 {
         return Err(INVALID);
@@ -58,7 +57,7 @@ pub(super) fn stage(root: &Path, config: &Value) -> Result<Option<TempDir>> {
         .open(dst)
         .map_err(|_| STAGING)?;
     adapt_header(&mut file)?;
-    Ok(Some(dir))
+    Ok(dir)
 }
 
 fn adapt_header(file: &mut File) -> Result<()> {
@@ -145,16 +144,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_collisions_and_unbounded_lengths_and_skips_other_models() {
+    fn rejects_collisions_unbounded_lengths_and_other_models() {
         assert!(adapt_header(&mut checkpoint(true)).is_err());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(WEIGHTS);
         fs::write(&path, u64::MAX.to_le_bytes()).unwrap();
         assert!(adapt_header(&mut File::open(path).unwrap()).is_err());
-        assert!(
-            stage(dir.path(), &json!({"encoder_config":{"hidden_size":768}}))
-                .unwrap()
-                .is_none()
-        );
+        assert!(stage(dir.path(), &json!({"encoder_config":{"hidden_size":768}})).is_err());
     }
 }

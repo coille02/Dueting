@@ -8,3 +8,14 @@
 #localGlossaryPanel .glossaryCaution { color: #9b421a }
 #addGlossaryFile { margin-left: auto }
 #customGlossary { font-size: 13px; tab-size: 4 }
+#aliasPreview { margin: 10px 0; padding: 11px 12px 4px; border-radius: 8px; background: white; border: 1px solid var(--line); font-size: 13px }
+#aliasPreview input[type=search] { flex: 1 1 125px; padding: 7px 9px }
+#aliasPreview select { min-height: 32px }
+#aliasPreview .aliasSummary { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin: 10px 0 7px; font-size: 12px; color: var(--dark); font-variant-numeric: tabular-nums }
+#aliasPreview .aliasSummary span:first-child { margin-right: auto; font-weight: 650 }
+#aliasPreview .aliasRow { display: grid; align-items: center; grid-template-columns: minmax(0,1fr) auto; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere }
+#aliasPreview .aliasRow > div { white-space: pre-wrap }
+#aliasPreview .aliasRow label { margin: 0; min-height: 24px; cursor: pointer; font-size: 12px; font-weight: 500 }
+#aliasPreview .aliasRow span { color: var(--muted); font-size: 12px }
+#aliasPreview [data-kind=auto] label { color: var(--dark); font-weight: 650 }
+#aliasPreview [data-kind=blocked] span { color: #9b421a }

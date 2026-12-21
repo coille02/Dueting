@@ -1,3 +1,5 @@
+import policy from '../../src/glossary/policy.json' with { type: 'json' }
+
 export type Entry = { term: string; aliases: string[]; domain: string }
 
 const LIMIT = 500_000
@@ -64,19 +66,17 @@ export function summarizeGlossary(rows: Entry[], builtins: Entry[] = []) {
   const register = ({ term, aliases }: Entry) => {
     for (const word of [term, ...aliases]) {
       const match = owners.get(key(word))
-      if (match && key(match) !== key(term)) conflicts.add(word)
-      else owners.set(key(word), term)
+      if (!match) owners.set(key(word), term)
+      else if (match.toLowerCase() !== term.toLowerCase()) conflicts.add(word)
     }
   }
   builtins.forEach(register)
   for (const { term, domain, aliases } of rows) {
-    const id = key(term) + '\t' + key(domain)
+    // The native matcher folds whitespace while finding a pronunciation,
+    // but considers two canonical spellings with different spaces distinct.
+    const id = term.toLowerCase() + '\t' + key(domain)
     const entry = entries.get(id) || { term, domain, aliases: [] as string[] }
-    const known = new Set(entry.aliases.map(key))
-    for (const alias of aliases) {
-      if (!known.has(key(alias))) entry.aliases.push(alias)
-      known.add(key(alias))
-    }
+    entry.aliases = [...new Set([...entry.aliases, ...aliases])]
     if (entry.aliases.length > 20) throw Error('합친 발음이 20개를 넘는 용어가 있습니다.')
     entries.set(id, entry)
   }
@@ -86,5 +86,77 @@ export function summarizeGlossary(rows: Entry[], builtins: Entry[] = []) {
   const custom = items.map(({ term, aliases, domain }) =>
     [term, aliases.join('|'), domain].join('\t').trimEnd()).join('\n')
   if (custom.length > LIMIT) throw Error('저장할 목록을 50만 자 이내로 줄여 주세요.')
-  return { custom, items, merged: rows.length - items.length, conflicts: [...conflicts] }
+  return { custom, items, merged: rows.length - items.length, conflicts: [...conflicts], owners }
+}
+
+// The UI previews the Rust policy; the native controller independently checks
+// the saved pairs, then checks the spoken context before each replacement.
+function quantity(alias: string) {
+  const suffix = policy.quantitySuffixes.find(s => alias.length > s.length && alias.endsWith(s))
+  const number = suffix ? alias.slice(0, -suffix.length) : alias
+  if (/^[공영일이삼사오육륙칠팔구십백천만억조경점]+$/.test(number)) return true
+  return /^(열|스물|스무|서른|마흔|쉰|예순|일흔|여든|아흔)?(하나|한|둘|두|셋|세|넷|네|다섯|여섯|일곱|여덟|아홉|한두|두세)?$/.test(number)
+}
+
+type Policy = 'eligible' | 'suggest' | 'blocked' | 'reference' | 'bundled'
+export type AliasPreview = { id: string; term: string; alias: string; policy: Policy; reason: string }
+
+const stemEndings = [...policy.particleEndings, ...policy.protectedStemEndings]
+
+function stemProtection(alias: string, remaining: number): string | undefined {
+  if (policy.protectedWords.includes(alias)) return '일반어 또는 단위 보호'
+  if (quantity(alias)) return '수량 보호'
+  if (remaining === 0) return
+  for (const end of stemEndings) {
+    if (alias.length <= end.length || !alias.endsWith(end)) continue
+    const reason = stemProtection(alias.slice(0, -end.length), remaining - 1)
+    if (reason) return reason
+  }
+}
+
+function classify(term: string, alias: string, conflict: boolean, bundled: boolean): [Policy, string] {
+  if (!alias) return ['reference', '발음 없음']
+  if (conflict) return ['blocked', '다른 표기와 발음이 겹침']
+  if (bundled) return ['bundled', '기본 용어집 규칙 적용']
+  if (policy.protectedTerms.includes(term.toUpperCase())) return ['blocked', '일반어 또는 단위 보호']
+  if (/\d/.test(alias)) return ['blocked', '수량 보호']
+  const protection = stemProtection(alias, 4)
+  if (protection) return ['blocked', protection]
+  if (alias.startsWith('안') || policy.protectedParts.some(part => alias.includes(part))
+      || policy.protectedDecisionEndings.some(end => alias.endsWith(end)))
+    return ['blocked', '금액·단위·판단 표현 보호']
+  if (!/^[가-힣]{2,}$/.test(alias) || !/^[a-zA-Z0-9 _+-]+$/.test(term) || !/[a-zA-Z]/.test(term))
+    return ['blocked', '한글 발음과 영문 표기 필요']
+  if (policy.particleEndings.some(end => alias.endsWith(end))) return ['suggest', '조사·어미 확인']
+  if (alias.length < 3) return ['suggest', '짧은 발음']
+  if (/\d/.test(term)) return ['suggest', '숫자 포함 표기']
+  return ['eligible', '']
+}
+
+export function previewAliases(data: ReturnType<typeof summarizeGlossary>, builtins: Entry[] = []) {
+  const conflicts = new Set(data.conflicts.map(key))
+  const bundled = new Set(builtins.flatMap(row =>
+    row.aliases.map(alias => row.term.toLowerCase() + '\t' + key(alias))))
+  const pairs = new Map<string, AliasPreview>()
+  for (const { term, aliases } of data.items) {
+    for (const alias of aliases.length ? aliases : ['']) {
+      // Permissions cover only this exact pair, across domains. A related
+      // pronunciation imported later must not inherit another pair's grant.
+      const id = term + '\t' + alias
+      if (pairs.has(id)) continue
+      const folded = key(alias)
+      const builtin = bundled.has(term.toLowerCase() + '\t' + folded)
+      // Across domains, the native index retains the first spelling of a
+      // case-insensitively identical target. Only that spelling can be trusted.
+      const conflict = conflicts.has(folded) || (!builtin && data.owners.get(folded) !== term)
+      const [policy, reason] = classify(term, folded, conflict, builtin)
+      pairs.set(id, { id, term, alias, policy, reason })
+    }
+  }
+  return [...pairs.values()]
+}
+
+export function retainedTrust(pairs: AliasPreview[], trusted: unknown) {
+  const saved = new Set(Array.isArray(trusted) ? trusted : [])
+  return new Set(pairs.filter(p => p.policy === 'eligible' && saved.has(p.id)).map(p => p.id))
 }

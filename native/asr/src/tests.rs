@@ -22,6 +22,44 @@ fn fixture(plan: Value) -> (tempfile::TempDir, String) {
 }
 
 #[test]
+fn koasr_load_receives_mode_and_old_requests_stay_clean() {
+    let (_dir, data) = fixture(json!([[0, 1]]));
+    for mode in [None, Some("clean"), Some("verbatim")] {
+        let mut req: Value = serde_json::from_str(&data).unwrap();
+        if let Some(value) = mode {
+            req["transcriptMode"] = json!(value);
+        }
+        let mut output = Vec::new();
+        transcribe(req.to_string().as_bytes(), &mut output, |job| {
+            assert!(matches!(job.engine, Engine::Koasr));
+            let label = match job.transcript_mode {
+                KoasrMode::Clean => "clean",
+                KoasrMode::Verbatim => "verbatim",
+            };
+            Ok(Box::new(move |_| Ok(label.into())))
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            json!({"index":0, "text":mode.unwrap_or("clean")})
+        );
+    }
+}
+
+#[test]
+fn invalid_transcript_mode_is_rejected_before_loading() {
+    let (_dir, data) = fixture(json!([[0, 1]]));
+    let mut job: Value = serde_json::from_str(&data).unwrap();
+    for mode in [json!("verbatimm"), json!("Clean"), json!(null), json!(true)] {
+        job["transcriptMode"] = mode;
+        let err = transcribe(job.to_string().as_bytes(), io::sink(), |_| {
+            panic!("a malformed mode must not reach the decoder")
+        });
+        assert_eq!(err, Err(INVALID_REQUEST));
+    }
+}
+
+#[test]
 fn loads_once_streams_in_order_and_skips_digital_silence() {
     let (_dir, data) = fixture(json!([[0, 1], [1, 2], [2, 4]]));
     let mut output = Vec::new();
@@ -97,6 +135,16 @@ fn generates_temporary_tokenizer_without_changing_source() {
     fs::write(root.join("merges.txt"), "#version: 0.2\na b\n").unwrap();
     fs::write(root.join("model.safetensors"), b"").unwrap();
     fs::write(root.join("tokenizer.json"), "stale").unwrap();
+    fs::write(root.join("config.json"), "{}").unwrap();
+    assert!(assets::stage_qwen(root).is_err());
+    fs::remove_file(root.join("model.safetensors")).unwrap();
+    for name in [
+        "model.safetensors.index.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ] {
+        fs::write(root.join(name), b"").unwrap();
+    }
     let stage = assets::stage_qwen(root).unwrap();
     let tokenizer: Value =
         serde_json::from_slice(&fs::read(stage.path().join("tokenizer.json")).unwrap()).unwrap();
@@ -106,43 +154,55 @@ fn generates_temporary_tokenizer_without_changing_source() {
         fs::read_to_string(root.join("tokenizer.json")).unwrap(),
         "stale"
     );
-    assert!(stage.path().join("model.safetensors").is_symlink());
+    assert!(
+        stage
+            .path()
+            .join("model-00001-of-00002.safetensors")
+            .is_symlink()
+    );
     assert_eq!(assets::qwen_text(" <asr_text> 안녕하세요"), "안녕하세요");
 }
 
 #[test]
-fn retries_only_the_first_empty_after_speech_and_reuses_the_new_engine() {
-    let owner = Rc::new(());
-    let q8_handle = owner.clone();
-    let q8 = Box::new(move |samples: &[f32]| {
-        let _alive = &q8_handle;
-        Ok(if samples[0] == 1.0 { "승인" } else { " " }.into())
-    });
-    let mut decode = retry_empty_q8(q8, move || {
-        assert_eq!(Rc::strong_count(&owner), 1);
-        Ok(Box::new(move |samples| {
-            Ok(if samples[0] == 3.0 {
-                String::new()
+fn decode_errors_stop_the_job_without_emitting_fake_empty_rows() {
+    let (_dir, data) = fixture(json!([[0, 1], [2, 4]]));
+    let mut output = Vec::new();
+    let result = transcribe(data.as_bytes(), &mut output, |_| {
+        Ok(Box::new(|samples| {
+            if samples[0] < 0.0 {
+                Ok("첫 문장".into())
             } else {
-                format!("복구 {}", samples[0])
-            })
+                Err("decode")
+            }
         }))
     });
-    assert_eq!(decode(&[0.0]).unwrap(), " ");
-    assert_eq!(decode(&[1.0]).unwrap(), "승인");
-    assert_eq!(decode(&[2.0]).unwrap(), "복구 2");
-    assert_eq!(decode(&[3.0]).unwrap(), "");
-    assert_eq!(decode(&[4.0]).unwrap(), "복구 4");
+    assert_eq!(result, Err("decode"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        json!({"index":0,"text":"첫 문장"})
+    );
 }
 
 #[test]
-fn reports_reload_failures_and_does_not_mask_engine_errors() {
-    let mut fails = retry_empty_q8(Box::new(|_| Err("decode")), || panic!("unexpected retry"));
-    assert_eq!(fails(&[1.0]), Err("decode"));
-    let mut reload = retry_empty_q8(
-        Box::new(|samples| Ok(if samples[0] == 1.0 { "승인" } else { "" }.into())),
-        || Err("out of memory"),
+fn short_tails_are_padded_once_without_changing_language_mode() {
+    let (_dir, data) = fixture(json!([[2, 4]]));
+    let mut data: Value = serde_json::from_str(&data).unwrap();
+    data["language"] = json!("auto");
+    data["engine"] = json!("b");
+    let mut output = Vec::new();
+    transcribe(data.to_string().as_bytes(), &mut output, |job| {
+        assert!(matches!(job.language, Language::Auto));
+        assert!(matches!(job.engine, Engine::Qwen));
+        Ok(Box::new(|samples| {
+            assert_eq!(samples.len(), 1600);
+            assert_eq!(samples[0], 0.5);
+            assert!(samples[2..].iter().all(|v| *v == 0.0));
+            Ok(String::new())
+        }))
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        json!({"index":0,"text":""})
     );
-    assert_eq!(reload(&[1.0]).unwrap(), "승인");
-    assert_eq!(reload(&[0.5]), Err("out of memory"));
 }
