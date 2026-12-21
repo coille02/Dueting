@@ -24,36 +24,12 @@ const INVALID_REQUEST: &str = "전사 요청 형식을 확인해 주세요.";
 const WAV_ERROR: &str = "16 kHz 모노 16비트 PCM WAV를 읽을 수 없습니다.";
 const OUTPUT_ERROR: &str = "전사 결과를 앱에 전달하지 못했습니다.";
 
-// Some Metal devices return empty strings on every Q8 call after the first.
-// Retry the affected segment once, keep the new decoder for this job, and
-// release the old model before loading BF16 to avoid retaining both at once.
-#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
-fn retry_empty_q8(q8: Decoder, load_bf16: impl FnOnce() -> Result<Decoder> + 'static) -> Decoder {
-    let mut current = Some(q8);
-    let mut fallback = Some(load_bf16);
-    let mut heard = false;
-    Box::new(move |samples| {
-        let text = current
-            .as_mut()
-            .ok_or("전사 모델을 다시 불러오지 못했습니다.")?(samples)?;
-        if !text.trim().is_empty() {
-            heard = true;
-        } else if heard && let Some(load) = fallback.take() {
-            drop(current.take());
-            let mut next = load()?;
-            let result = next(samples);
-            current = Some(next);
-            return result;
-        }
-        Ok(text)
-    })
-}
-
 #[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
 enum Engine {
-    A,
-    B,
+    #[serde(rename = "a")]
+    Koasr,
+    #[serde(rename = "b")]
+    Qwen,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -64,15 +40,22 @@ enum Language {
     En,
 }
 
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+enum KoasrMode {
+    #[default]
+    Clean,
+    Verbatim,
+}
+
 #[derive(Deserialize)]
 struct Job {
     engine: Engine,
     root: PathBuf,
     wav: PathBuf,
     language: Language,
-    // The models expose language selection only. The host applies the glossary during review.
-    #[serde(rename = "glossary", default)]
-    _glossary: String,
+    #[serde(default, rename = "transcriptMode")]
+    transcript_mode: KoasrMode,
     segments: Vec<[u32; 2]>,
 }
 
@@ -140,13 +123,21 @@ use apple::load;
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 fn load(job: &Job) -> Result<Decoder> {
-    let _ = (job.engine, job.language);
+    let _ = (job.engine, job.language, job.transcript_mode);
     Err("이 전사 엔진은 Apple Silicon Mac에서만 실행할 수 있습니다.")
 }
 
 fn main() -> ExitCode {
     // Backend errors/panics may include local paths, model details or meeting text.
     std::panic::set_hook(Box::new(|_| {}));
+    // Older binaries silently ignore new fields. A comparison needs both prompts.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--koasr-modes")
+    {
+        println!("clean verbatim");
+        return ExitCode::SUCCESS;
+    }
     let result =
         std::panic::catch_unwind(|| transcribe(io::stdin().lock(), io::stdout().lock(), load))
             .unwrap_or(Err(

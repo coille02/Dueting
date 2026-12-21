@@ -12,7 +12,14 @@ use std::{
 use uuid::Uuid;
 #[cfg(target_os = "macos")]
 mod desktop;
+mod comparison;
 mod documents;
+mod transcription;
+mod governance;
+mod privacy;
+mod speakers;
+#[cfg(any(test, target_os = "macos"))]
+mod system_audio;
 mod glossary;
 mod terminology;
 mod jira;
@@ -77,6 +84,8 @@ struct Controller {
     jira: Value,
     ready: Value,
     audio: Audio,
+    #[cfg(target_os = "macos")]
+    system: Option<system_audio::Recorder>,
     emit: Emit,
     cancel: Arc<AtomicBool>,
 }
@@ -102,20 +111,44 @@ impl Controller {
             jira: merge_fields(jira::defaults(), &saved["jira"]),
             ready: json!({}),
             audio: Audio::new(emit.clone()),
+            #[cfg(target_os = "macos")]
+            system: None,
             emit,
             cancel,
         };
+        // Pre-11 profiles retain the dictionary. Each pronunciation must be
+        // approved explicitly before it can alter a transcript automatically.
+        ctl.opts["trustedAliases"] = glossary::restored_pairs(
+            s(&ctl.opts, "customGlossary"),
+            &saved["opts"]["trustedAliases"],
+            ctl.opts["publicGlossary"] == true,
+        );
         if !dueting_speech::is_quality(s(&ctl.opts, "quality")) {
-            ctl.opts["quality"] = llm::defaults()["quality"].clone();
+            ctl.opts["quality"] = json!(match s(&ctl.opts, "quality") {
+                "balanced" => "koasr_balanced",
+                "koasr_dual" | "high" | "standard" | "light" => "koasr_high",
+                _ => "koasr",
+            });
+        }
+        if !matches!(s(&ctl.opts, "transcriptMode"), "clean" | "verbatim") {
+            ctl.opts["transcriptMode"] = "clean".into();
         }
         if let Some(url) = std::env::var("DUETING_BASE_URL")
             .ok()
             .and_then(|v| validate_url(&v).ok())
         {
             if !url.is_empty() && ctl.opts["baseURL"] != url {
+                ctl.remember_profile();
                 ctl.opts["baseURL"] = json!(url);
                 ctl.select_profile()
             }
+        }
+        governance::initialize(&mut ctl.opts, &saved["opts"])?;
+        if ctl.opts["shareGlossary"] == true && saved["opts"]["allowedHints"].is_string() {
+            ctl.opts["allowedHints"] = saved["opts"]["allowedHints"].clone();
+        } else {
+            ctl.opts["shareGlossary"] = false.into();
+            ctl.opts["allowedHints"] = "".into();
         }
         Ok(ctl)
     }
@@ -126,7 +159,7 @@ impl Controller {
         self.send(json!({"type":"notice","message":msg}))
     }
     fn prefs(&self) {
-        self.send(json!({"type":"prefs","opts":self.opts,"ready":self.ready,"keySource":self.key_source(),"jira":self.jira_display()}))
+        self.send(json!({"type":"prefs","speakerSupport":true,"opts":self.opts,"ready":self.ready,"keySource":self.key_source(),"jira":self.jira_display()}))
     }
     fn save_settings(&self) -> Res<()> {
         atomic(
@@ -162,7 +195,9 @@ impl Controller {
         if let Ok(entries) = fs::read_dir(self.home.join("Sessions")) {
             for entry in entries.flatten() {
                 if let Ok(doc) = self.load(&entry.file_name().to_string_lossy()) {
-                    history.push(json!({"id":doc["id"],"title":doc["title"],"created":doc["created"],"duration":doc["duration"],"state":doc["state"]}));
+                    history.push(json!({"id":doc["id"],"title":doc["title"],"created":doc["created"],"duration":doc["duration"],"state":doc["state"],"recordingInterrupted":doc["recordingInterrupted"],
+                        "hasAudio": self.folder(s(&doc,"id")).is_ok_and(|p|p.join("audio.wav").is_file()),
+                        "hasText":doc["rows"].as_array().is_some_and(|r| !r.is_empty()),"hasMinutes":!s(&doc,"minutes").is_empty()}));
                 }
             }
         }
@@ -173,7 +208,8 @@ impl Controller {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         self.send(
-            json!({"type":"state","session":self.current,"history":history,"posted":self.posted()}),
+            json!({"type":"state","session":self.current,"tracks":self.available_tracks(),"history":history,"posted":self.posted(),
+                "sourceVersion":documents::version(&self.current),"minutesStale":documents::minutes_stale(&self.current)}),
         );
     }
     fn save(&self) -> Res<()> {
@@ -202,7 +238,18 @@ impl Controller {
         Ok(path.join("audio.wav"))
     }
     fn ready_audio(&mut self) -> Res<()> {
-        let meta = dueting_audio::info(&self.dir()?.join("audio.wav"))?;
+        let wav = self.dir()?.join("audio.wav");
+        #[cfg(any(test, target_os="macos"))]
+        if self.current["recordingInterrupted"] == true {
+            if self.current["separateTracks"] == true {
+                if system_audio::recover_tracks(&wav).is_err() {
+                    self.notice("분리 녹음이 일부만 저장됐습니다. 녹음 폴더에서 각 파일을 확인하세요.");
+                }
+            } else if self.current["systemAudio"] == true && transcription::track_size(&wav, true).is_err() {
+                self.notice("녹음 파일의 마지막 구간을 복구하지 못했습니다.");
+            }
+        }
+        let meta = dueting_audio::info(&wav)?;
         self.current["duration"] = meta["duration"].clone();
         self.current["peaks"] = meta["peaks"].clone();
         self.current["state"] = json!("ready");
@@ -212,7 +259,9 @@ impl Controller {
         let title = path.file_stem().unwrap_or_default().to_string_lossy();
         let old = self.current.clone();
         let target = self.begin(&title)?;
-        if let Err(e) = dueting_audio::import(path, &target) {
+        if let Err(e) = dueting_audio::import_with_tracks(path, &target, |tracks| {
+            platform::confirm("오디오 트랙을 합칠까요?", &format!("오디오 트랙이 {tracks}개입니다. 참석자 음성을 빠뜨리지 않도록 같은 시간대의 소리를 합칩니다. 배경음과 다른 언어 트랙이 함께 들어갈 수 있습니다."))
+        }) {
             let _ = fs::remove_dir(target.parent().unwrap());
             self.current = old;
             return Err(e);
@@ -225,14 +274,14 @@ impl Controller {
             && self.has_rows()
             && !platform::confirm(
                 "새로 전사할까요?",
-                "현재 확정한 문장과 추천이 새 전사 결과로 교체됩니다. 회의록은 유지됩니다.",
+                "직접 확정한 문장이나 화자가 있으면 기존 전사문을 Markdown 폴더에 따로 보관합니다. 화면의 전사 구간은 새 결과로 교체되고 회의록은 유지됩니다.",
             )
         {
             return Ok(());
         }
         // Keep the private dictionary and AI settings out of the ASR request.
-        let mut opts = json!({"quality": self.opts["quality"], "language": self.opts["language"],
-            "models": self.opts["models"]});
+        let mut opts = json!({"quality":self.opts["quality"], "language":self.opts["language"],
+            "transcriptMode":self.opts["transcriptMode"], "models":self.opts["models"]});
         if s(&opts, "models").is_empty() {
             opts["models"] = json!(self.home.join("Models"))
         }
@@ -246,16 +295,22 @@ impl Controller {
             .with_file_name("dueting-asr");
         let checkpoint = !self.has_rows();
         let cancel = self.cancel.clone();
-        let result = dueting_speech::run(&req, &sidecar, &cancel, &|e| {
+        let started = std::time::Instant::now();
+        let terms = if transcribing && opts["quality"] == "koasr_balanced" && self.opts["reviewGlossary"] == true {
+            terminology::review_dictionary(&self.opts)
+        } else {
+            None
+        };
+        let result = dueting_speech::run_with_review(&req, &sidecar, &cancel, &|e| {
             if e["type"] == "partial" {
                 if checkpoint {
                     if let Some(rows) = e["rows"].as_array() {
                         let mut d = self.current.clone();
                         d["rows"] = json!(dueting_ai::compare(rows));
                         d["state"] = json!("partial");
+                        d["asrStats"] = Value::Null;
                         d["glossaryApplied"] = false.into();
-                        d["quality"] = opts["quality"].clone();
-                        d["language"] = opts["language"].clone();
+                        transcription::stamp(&mut d, &opts);
                         if self
                             .dir()
                             .and_then(|dir| {
@@ -270,7 +325,7 @@ impl Controller {
             } else {
                 self.send(e)
             }
-        });
+        }, &|text| terms.as_ref().is_some_and(|dict| dict.needs_review(text)));
         let result = match result {
             Ok(v) => v,
             Err(e) => {
@@ -288,11 +343,14 @@ impl Controller {
         };
         if transcribing {
             let rows = result["rows"].as_array().ok_or("전사 결과가 없습니다.")?;
+            if self.has_rows() {
+                documents::before_retranscription(&self.current, &self.dir()?, rows)?;
+            }
+            self.current["asrStats"] = transcription::stats(&result, started.elapsed(), terms.is_some());
             self.current["rows"] = json!(dueting_ai::compare(rows));
             terminology::apply(&mut self.current, &self.opts, self.opts["localGlossary"] == true);
             self.current["state"] = json!("done");
-            self.current["quality"] = opts["quality"].clone();
-            self.current["language"] = opts["language"].clone();
+            transcription::stamp(&mut self.current, &opts);
             self.current.as_object_mut().unwrap().remove("reviewModel");
             self.save()?
         } else {
@@ -304,9 +362,36 @@ impl Controller {
         }
         Ok(())
     }
+    fn is_recording(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.system.as_ref().is_some_and(|r| r.active()) { return true; }
+        self.audio.is_recording()
+    }
+    fn start_capture(&mut self, wav: &Path, system: bool) -> Res<()> {
+        if system {
+            #[cfg(target_os = "macos")]
+            {
+                self.system = Some(system_audio::Recorder::start(wav, self.emit.clone(), self.current["separateTracks"] == true)?);
+                return Ok(());
+            }
+            #[cfg(not(target_os = "macos"))]
+            return Err("시스템 오디오는 macOS에서만 지원합니다.".into());
+        }
+        self.audio.record(wav)
+    }
+    fn finish_capture(&mut self) -> Res<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(recorder) = self.system.take() { return recorder.finish(); }
+        self.audio.finish()
+    }
+    fn pause_capture(&mut self) -> Res<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(recorder) = &mut self.system { return recorder.pause(); }
+        self.audio.pause()
+    }
     fn dispatch(&mut self, m: &Value) -> Res<()> {
         let action = s(m, "action");
-        if self.audio.is_recording() && !matches!(action, "finish" | "pause" | "boot") {
+        if self.is_recording() && !matches!(action, "finish" | "pause" | "boot") {
             return Ok(());
         }
         let job = match action {
@@ -316,7 +401,7 @@ impl Controller {
             "jiraCheck" if self.jira["mode"] == "n8n" => "n8nCheck",
             "boot" => "status",
             "status" | "transcribe" | "prepare" | "review" | "modelsFetch" | "ping"
-            | "minutesDraft" | "minutesRevise" | "n8nSetup" | "jiraCheck" => action,
+            | "minutesDraft" | "minutesRevise" | "suggestSpeakers" | "n8nSetup" | "jiraCheck" | "compareStyles" => action,
             _ => "",
         };
         if !job.is_empty() {
@@ -335,7 +420,15 @@ impl Controller {
     fn execute(&mut self, m: &Value) -> Res<()> {
         let action = s(m, "action");
         let value = s(m, "value");
+        governance::check(action, &self.opts, &self.jira)?;
         match action {
+            "saveGovernance" => self.save_governance(m)?,
+            "compareStyles" => self.compare_styles(m)?,
+            "suggestSpeakers" | "saveSpeakers" => self.speaker_action(m)?,
+            "maskText" => {
+                if value.len() > 1024 * 1024 { return Err("1MB 이하의 본문을 선택하세요.".into()); }
+                self.send(json!({"type":"masked","nonce":m["nonce"],"text":privacy::redact(value)}));
+            }
             "boot" => {
                 self.state();
                 self.prefs();
@@ -357,15 +450,18 @@ impl Controller {
                         .format("%-m월 %-d일 %H시 %M분 녹음")
                         .to_string(),
                 )?;
+                let system = m["systemAudio"] == true;
+                self.current["systemAudio"] = json!(system);
+                self.current["separateTracks"] = json!(system && m["separateTracks"] == true);
                 self.save()?;
-                self.send(json!({"type":"pending"}));
-                if let Err(e) = self.audio.record(&wav) {
+                self.send(json!({"type":"pending","systemAudio":system,"separateTracks":self.current["separateTracks"]}));
+                if let Err(e) = self.start_capture(&wav, system) {
                     self.send(json!({"type":"recordError","message":e}));
                     self.recover_recording()
                 }
             }
             "finish" => {
-                let result = self.audio.finish();
+                let result = self.finish_capture();
                 self.send(json!({"type":"recorded"}));
                 if let Err(e) = result {
                     self.recover_recording();
@@ -373,8 +469,11 @@ impl Controller {
                 }
                 self.ready_audio()?
             }
-            "pause" => self.audio.pause()?,
-            "retry" => self.ready_audio()?,
+            "pause" => self.pause_capture()?,
+            "retry" if self.current["state"] == "raw" => {
+                self.current["recordingInterrupted"] = json!(true);
+                self.ready_audio()?;
+            }
             "pick" => {
                 if let Some(path) = platform::media() {
                     self.import(&path)?
@@ -382,10 +481,11 @@ impl Controller {
             }
             "stop" => self.audio.stop(),
             "play" => self.audio.play(
-                &self.dir()?.join("audio.wav"),
+                &self.playback_file(m)?,
                 m["start"].as_f64().unwrap_or_default(),
                 m["end"].as_f64(),
             )?,
+            "transcribe" if !self.current["id"].is_string() || self.current["id"] != m["id"] => return Err(MISSING.into()),
             "status" | "prepare" | "transcribe" => self.speech(action)?,
             "saveGlossary" => self.save_glossary(m)?,
             "applyGlossary" | "undoGlossary" => self.update_glossary(m)?,
@@ -394,12 +494,18 @@ impl Controller {
                 match key {
                     "quality" if dueting_speech::is_quality(value) => (),
                     "language" if matches!(value, "ko" | "en" | "auto") => (),
+                    "transcriptMode" if matches!(value, "clean" | "verbatim") => (),
+                    "reviewGlossary" if m["value"].is_boolean() => (),
                     "glossary" if value.encode_utf16().count() <= 2000 => (),
                     "glossary" => return Err("AI 대조용 용어는 2,000자까지 저장할 수 있습니다.".into()),
                     _ => return Err("설정값을 확인하세요.".into()),
                 }
-                self.opts[key] = json!(value.chars().take(2000).collect::<String>());
-                self.save_settings()?;
+                let old = std::mem::replace(&mut self.opts[key], m["value"].clone());
+                if let Err(err) = self.save_settings() {
+                    self.opts[key] = old;
+                    self.prefs();
+                    return Err(err);
+                }
                 if key == "quality" {
                     self.speech("status")?
                 } else {
@@ -431,6 +537,9 @@ impl Controller {
             | "jiraCheck" | "n8nSetup" | "n8nForget" | "publish" | "openIssue" => {
                 self.jira_action(m)?
             }
+            "edit" | "rename" if m["sessionId"] != self.current["id"] => {
+                return Err("다른 회의로 전환되어 변경을 저장하지 않았습니다.".into());
+            }
             "rename" => {
                 if !value.trim().is_empty() && self.dir().is_ok() {
                     self.current["title"] =
@@ -440,18 +549,24 @@ impl Controller {
                 }
             }
             "edit" => {
+                if value.trim().is_empty() || value.chars().count() > 10_000 {
+                    return Err("확정할 문장을 1자 이상 10,000자 이내로 작성하세요.".into());
+                }
                 let row = self.current["rows"]
                     .as_array_mut()
                     .and_then(|rows| rows.iter_mut().find(|r| r["id"] == m["id"]))
                     .ok_or(MISSING)?;
-                row["text"] = json!(value.chars().take(10000).collect::<String>());
+                row["text"] = json!(value);
                 row["status"] = json!("manual");
                 row["reason"] = json!("원문을 보존하고 직접 확정한 문장입니다.");
                 if let Some(obj) = row.as_object_mut() {
                     obj.remove("reviewModel");
                     obj.remove("beforeGlossary");
+                    obj.remove("glossarySuggestion");
                 }
-                let event = json!({"type":"saved","row":row});
+                let mut event = json!({"type":"saved","sessionId":m["sessionId"],"row":row});
+                event["sourceVersion"] = json!(documents::version(&self.current));
+                event["minutesStale"] = json!(documents::minutes_stale(&self.current));
                 self.save()?;
                 self.send(event)
             }
@@ -464,9 +579,9 @@ impl Controller {
                         if value.trim().is_empty() || value.len() > 1024 * 1024 {
                             return Err("회의록은 1MB 이하로 작성하세요.".into());
                         }
-                        self.current["minutes"] = json!(value);
+                        documents::set_minutes(&mut self.current, m)?;
                         self.save()?;
-                        self.send(json!({"type":"minutesSaved","id":m["id"],"minutes":value}));
+                        self.send(json!({"type":"minutesSaved","id":m["id"],"minutes":value,"sourceVersion":documents::version(&self.current),"minutesStale":documents::minutes_stale(&self.current)}));
                     }
                     "wikiCopy" => {
                         platform::copy(value)?;
@@ -515,10 +630,20 @@ impl Controller {
         Ok(())
     }
     fn recover_recording(&mut self) {
-        if self.current["state"] == "raw" && !self.audio.is_recording() {
+        if self.current["state"] == "raw" && !self.is_recording() {
+            #[cfg(target_os = "macos")]
+            { self.system = None; }
             if let Ok(dir) = self.dir() {
-                if dir.join("audio.wav").is_file() {
-                    let _ = self.ready_audio();
+                if dir.join("audio.wav").is_file() || (self.current["separateTracks"] == true
+                    && (dir.join("microphone.wav").is_file() || dir.join("system.wav").is_file())) {
+                    self.current["recordingInterrupted"] = json!(true);
+                    if self.ready_audio().is_err() {
+                        if self.save().is_err() {
+                            self.notice("녹음 상태를 저장하지 못했습니다. 디스크 여유 공간을 확인하세요.");
+                        } else {
+                            self.notice("녹음이 중단되어 재생 가능한 구간을 확인하지 못했습니다.");
+                        }
+                    }
                 } else {
                     let _ = fs::remove_file(dir.join("session.json"));
                     let _ = fs::remove_dir(&dir);
@@ -561,9 +686,9 @@ fn self_test() -> Res<()> {
         json!({"id":0,"start":0.0,"end":1.0,"a":"회의를 시작합니다.","b":"회의를 시작합니다."}),
     ]);
     app.current["rows"] = json!(rows);
-    app.dispatch(&json!({"action":"edit","id":0,"value":"회의를 시작합니다."}))?;
     let id = app.current["id"].clone();
-    app.dispatch(&json!({"action":"saveMinutes","id":id,"value":"## 안건\n테스트"}))?;
+    app.dispatch(&json!({"action":"edit","sessionId":id,"id":0,"value":"회의를 시작합니다."}))?;
+    app.dispatch(&json!({"action":"saveMinutes","id":id,"sourceVersion":documents::version(&app.current),"value":"## 안건\n테스트"}))?;
     let md = app.dir()?.join("Markdown");
     for name in ["전사문.md", "원문-A.md", "원문-B.md", "회의록.md"] {
         if !md.join(name).is_file() {
@@ -587,7 +712,7 @@ fn self_test() -> Res<()> {
     }
     // Exercise the real command, persistence, snapshots and undo in the signed DMG.
     app.dispatch(&json!({"action":"saveGlossary","custom":"DemoPay\t데모페이\t결제","enabled":true,
-                        "usePublic":true,"share":false}))?;
+                        "usePublic":true,"share":false,"trustedAliases":["DemoPay\t데모페이"]}))?;
     let original = "데모페이에서 쿠버네티스 배포를 보류합니다.";
     app.current["rows"] = json!(dueting_ai::compare(&[
         json!({"id":0,"start":0.0,"end":1.0,"a":original,"b":"","bSkipped":true}),
@@ -605,6 +730,31 @@ fn self_test() -> Res<()> {
     if app.current["rows"][0]["text"] != original {
         return Err("교정 되돌리기 오류".into());
     }
+    // A new pronunciation is local until explicitly accepted, even with
+    // local correction enabled. Reopen before accepting to test persistence.
+    app.dispatch(&json!({"action":"saveGlossary","custom":"DemoPay\t데모페이\t결제",
+                        "enabled":true,"usePublic":false,"share":false}))?;
+    app.dispatch(&json!({"action":"applyGlossary","id":id}))?;
+    let pending = app.load(id.as_str().unwrap())?;
+    let proposed = "DemoPay에서 쿠버네티스 배포를 보류합니다.";
+    if pending["rows"][0]["text"] != original
+        || pending["rows"][0]["glossarySuggestion"] != proposed
+        || documents::export(&pending,"json")?.contains("DemoPay")
+        || documents::export(&pending,"md")?.contains("DemoPay")
+    {
+        return Err("용어 제안과 확정 전사문 분리 검증에 실패했습니다.".into());
+    }
+    app.dispatch(&json!({"action":"edit","sessionId":id,"id":0,"value":proposed}))?;
+    app.dispatch(&json!({"action":"undoGlossary","id":id}))?;
+    let accepted = app.load(id.as_str().unwrap())?;
+    if accepted["rows"][0]["text"] != proposed
+        || accepted["rows"][0]["a"] != original
+        || accepted["rows"][0]["status"] != "manual"
+        || accepted["rows"][0].get("glossarySuggestion").is_some()
+    {
+        return Err("직접 확정한 제안을 보존하지 못했습니다.".into());
+    }
+    println!("PASS: local proposal, private export and manual confirmation");
     println!("PASS: local glossary, original Markdown and undo");
     println!("PASS: single-model transcript, saved session and Markdown");
     println!("PASS: WAV import, local comparison, edit, Markdown and session reload");
@@ -631,8 +781,132 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn interrupted_recordings_keep_their_warning_even_without_playable_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Controller::new(dir.path().into(), Arc::new(|_| {}), Arc::new(false.into())).unwrap();
+        let mut app = open();
+        for seconds in [1, 0] {
+            let path = app.begin("녹음").unwrap();
+            let id = s(&app.current, "id").to_owned();
+            app.save().unwrap();
+            let spec = hound::WavSpec { channels: 1, sample_rate: 16000, bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int };
+            let mut wav = hound::WavWriter::create(path, spec).unwrap();
+            for _ in 0..seconds * 16000 { wav.write_sample(10i16).unwrap(); }
+            wav.finalize().unwrap();
+            app.recover_recording();
+            let restored = open().load(&id).unwrap();
+            assert_eq!(restored["recordingInterrupted"], true);
+            assert_eq!(restored["state"], if seconds == 0 { "raw" } else { "ready" });
+            assert_eq!(restored["duration"].as_f64(), Some(seconds as f64));
+        }
+    }
+
+    #[test]
+    fn interrupted_mixed_capture_recovers_frames_before_the_first_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(tmp.path().into(), Arc::new(|_| {}), Arc::new(false.into())).unwrap();
+        let path = app.begin("중단").unwrap();
+        app.current["systemAudio"] = true.into();
+        app.save().unwrap();
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16000, bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int };
+        hound::WavWriter::create(&path, spec).unwrap().finalize().unwrap();
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[1; 16000]).unwrap();
+        app.recover_recording();
+        assert_eq!(app.current["recordingInterrupted"],true);
+        assert_eq!(app.current["duration"],0.5);
+    }
+
+    #[test]
+    fn reject_queued_transcription_after_switching_meetings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(tmp.path().into(), Arc::new(|_| {}), Arc::new(false.into())).unwrap();
+        app.begin("앞 회의").unwrap();
+        let command = json!({"action":"transcribe","id":app.current["id"]});
+        app.begin("다음 회의").unwrap();
+        assert_eq!(app.dispatch(&command).unwrap_err(),MISSING);
+    }
+
+    #[test]
+    fn koasr_settings_survive_reopening_and_ignore_bad_saved_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || Controller::new(tmp.path().into(), Arc::new(|_| {}), Arc::new(false.into())).unwrap();
+        let mut app = open();
+        assert_eq!(app.opts["transcriptMode"], "clean");
+        assert_eq!(app.opts["reviewGlossary"], true);
+        let set = |key: &str, value: Value| json!({"action":"opt","key":key,"value":value});
+        app.dispatch(&set("transcriptMode",json!("verbatim"))).unwrap();
+        app.dispatch(&set("reviewGlossary",json!(false))).unwrap();
+        assert!(app.dispatch(&set("reviewGlossary",json!("false"))).is_err());
+        assert!(app.dispatch(&set("transcriptMode",json!("other"))).is_err());
+        let restored = open();
+        assert_eq!(restored.opts["transcriptMode"], "verbatim");
+        assert_eq!(restored.opts["reviewGlossary"], false);
+        assert_eq!(restored.opts["localGlossary"], false);
+        app.opts["transcriptMode"] = json!("old");
+        app.save_settings().unwrap();
+        assert_eq!(open().opts["transcriptMode"], "clean");
+    }
+
+    #[test]
+    fn playback_is_limited_to_tracks_present_in_the_selected_meeting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(tmp.path().into(), Arc::new(|_| {}), Arc::new(false.into())).unwrap();
+        let path = app.begin("온라인 회의").unwrap();
+        let m = json!({"track":"microphone","id":app.current["id"]});
+        assert_eq!(app.playback_file(&json!({})).unwrap(), path);
+        let mic = path.with_file_name("microphone.wav");
+        fs::write(&mic, [0u8;64]).unwrap();
+        assert!(app.playback_file(&m).is_err());
+        app.current["separateTracks"] = true.into();
+        assert!(app.playback_file(&m).is_err());
+        let spec = hound::WavSpec { channels:1,sample_rate:16000,bits_per_sample:16,sample_format:hound::SampleFormat::Int };
+        let mut wav = hound::WavWriter::create(&mic,spec).unwrap();
+        wav.write_sample(42i16).unwrap();
+        wav.finalize().unwrap();
+        assert_eq!(app.playback_file(&m).unwrap(),mic);
+        let system = path.with_file_name("system.wav");
+        std::os::unix::fs::symlink(&mic, &system).unwrap();
+        assert!(app.playback_file(&json!({"id":app.current["id"],"track":"system"})).is_err());
+        assert!(app.playback_file(&json!({"id":"stale","track":"microphone"})).is_err());
+        assert!(app.playback_file(&json!({"id":app.current["id"],"track":"../other"})).is_err());
+        assert_eq!(app.available_tracks(),json!(["microphone"]));
+    }
+
+    #[test]
     fn full_local_roundtrip() {
         self_test().unwrap()
+    }
+
+    #[test]
+    fn edits_are_bound_to_the_displayed_meeting_and_saved_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = Controller::new(
+            dir.path().to_owned(),
+            Arc::new(|_| {}),
+            Arc::new(false.into()),
+        ).unwrap();
+        app.begin("첫 회의").unwrap();
+        let first = app.current["id"].clone();
+        app.begin("둘째 회의").unwrap();
+        let id = app.current["id"].as_str().unwrap().to_owned();
+        app.current["rows"] = json!([{"id":0,"a":"원문","text":"직접 확정한 내용","status":"manual"}]);
+        app.save().unwrap();
+        for action in ["edit", "rename"] {
+            assert!(app.dispatch(&json!({"action":action,"sessionId":first,"id":0,"value":"다른 회의"})).is_err());
+        }
+        assert!(app.dispatch(&json!({"action":"edit","id":0,"value":"누락"})).is_err());
+        assert_eq!(app.current["title"], "둘째 회의");
+        assert_eq!(app.load(&id).unwrap()["rows"][0]["text"], "직접 확정한 내용");
+        let full = format!("{}승인은 보류합니다.", "가".repeat(9990));
+        app.dispatch(&json!({"action":"edit","sessionId":id,"id":0,"value":full})).unwrap();
+        let over = format!("x{full}");
+        assert!(app.dispatch(&json!({"action":"edit","sessionId":id,"id":0,"value":over})).is_err());
+        assert_eq!(app.current["rows"][0]["text"], full);
+        let saved = app.load(&id).unwrap();
+        assert_eq!(saved["rows"][0]["text"], full);
+        assert_eq!(saved["rows"][0]["a"], "원문");
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -643,16 +917,21 @@ mod tests {
             Controller::new(tmp.path().to_owned(), Arc::new(|_| {}), Arc::new(false.into())).unwrap()
         };
         let mut app = open();
-        assert_eq!(app.opts["quality"], "balanced");
-        for mode in [
-            "fast", "qwen", "koasr", "koasr_dual", "balanced", "light", "standard", "high",
-        ] {
+        assert_eq!(app.opts["quality"], "koasr");
+        for mode in ["qwen", "koasr", "koasr_balanced", "koasr_high"] {
             app.dispatch(&json!({"action":"opt", "key":"quality", "value":mode})).unwrap();
             app = open();
             assert_eq!(app.opts["quality"], mode);
         }
         assert!(app.dispatch(&json!({"action":"opt", "key":"quality", "value":"bad"})).is_err());
-        assert_eq!(open().opts["quality"], "high");
+        assert_eq!(open().opts["quality"], "koasr_high");
+        for (old, new) in [("fast", "koasr"), ("balanced", "koasr_balanced"), ("high","koasr_high"),
+            ("light","koasr_high"), ("standard","koasr_high"), ("koasr_dual","koasr_high")] {
+            assert!(app.dispatch(&json!({"action":"opt","key":"quality","value":old})).is_err());
+            app.opts["quality"] = json!(old);
+            app.save_settings().unwrap();
+            assert_eq!(open().opts["quality"], new);
+        }
     }
 
     #[test]

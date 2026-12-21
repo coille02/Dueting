@@ -125,3 +125,33 @@ test('empty documents do not produce a publishable title or template', () => {
   assert.throws(() => render(session, '__proto__', 'jira'), TypeError);
   assert.throws(() => render(session, 'a', 'html'), TypeError);
 });
+
+test('an unapproved local glossary suggestion flags the final text only', () => {
+  for (const status of ['solo', 'match']) {
+    const doc = {title:'테스트', rows:[{
+      start:0, a:'데모페이', text:'데모페이', status, glossarySuggestion:'DemoPay'
+    }]};
+    for (const kind of ['md', 'jira']) {
+      const selected = render(doc, 'final', kind);
+      assert.match(selected, /재확인/);
+      assert.match(selected, /데모페이/);
+      assert.doesNotMatch(selected, /DemoPay/);
+      assert.doesNotMatch(render(doc, 'a', kind), /재확인|DemoPay/);
+    }
+  }
+});
+
+test('exports identify incomplete sources and include confirmed speaker labels only on the final transcript', () => {
+  const doc = {...session, state:'partial', recordingInterrupted:true,
+    rows:[{...session.rows[0],speaker:'실명 [팀]',speakerOverlap:true,bSkipped:true},session.rows[1]]};
+  for (const format of ['md', 'jira']) {
+    for (const kind of ['a','b','final','minutes']) {
+      const output = render(doc,kind,format);
+      assert.match(output,/녹음 중단/);
+      assert.match(output,/일부 전사/);
+      assert.equal(output.includes('실명'),kind==='final');
+      assert.equal(output.includes('동시 발화'),kind==='final');
+      assert.equal(output.includes('일부 구간'),kind==='b');
+    }
+  }
+});

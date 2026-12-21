@@ -5,6 +5,9 @@ on:
       - '.github/workflows/rust-mac.yml'
       - 'native/ci/**'
       - 'native/Info.plist'
+      - 'native/Entitlements.plist'
+      - 'native/audio/**'
+      - 'native/publish/**'
       - 'native/tauri.conf.json'
       - 'native/ai/**'
       - 'native/asr/**'
@@ -14,6 +17,8 @@ on:
       - 'native/web/**'
       - 'ui/**'
       - 'tests/documents.test.js'
+      - 'tests/*.py'
+      - 'tools/compare_koasr*.py'
   pull_request:
     branches: [rust-mac]
     paths: *checks
@@ -34,12 +39,15 @@ jobs:
           persist-credentials: false
       - run: cargo test --manifest-path native/Cargo.toml --locked -p dueting-ai -p dueting-speech
       - run: cargo test --manifest-path native/asr/Cargo.toml --locked
+      - run: python3 tools/compare_koasr_test.py
       - name: Check saved model profiles and controller behavior
         run: |
-          if ! pkg-config --exists alsa; then
+          if ! pkg-config --exists alsa || ! command -v ffmpeg >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y libasound2-dev
+            sudo apt-get install -y libasound2-dev ffmpeg
           fi
+          cargo test --manifest-path native/Cargo.toml --locked -p dueting-audio -- --include-ignored
+          cargo test --manifest-path native/Cargo.toml --locked -p dueting-publish
           cargo test --manifest-path native/Cargo.toml --locked
   editor:
     name: Minutes editor smoke test
@@ -61,7 +69,10 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/browser"
           "$RUNNER_TEMP/browser/bin/pip" install playwright==1.55.0
-          CHROME_BIN="$(command -v google-chrome)" "$RUNNER_TEMP/browser/bin/python" tests/smoke.py
+          export CHROME_BIN="$(command -v google-chrome)"
+          for suite in smoke governance_check speakers_check comparison_check transcription_check; do
+            "$RUNNER_TEMP/browser/bin/python" "tests/$suite.py"
+          done
   build:
     needs: [ai, editor]
     if: >-
@@ -118,5 +129,6 @@ jobs:
           done
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = 'local.dueting.rust'
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist"
+          "$app/Contents/MacOS/dueting-audio" --self-test
           "$app/Contents/MacOS/Dueting" --self-test
           "$app/Contents/MacOS/Dueting" --ui-test | grep 'PASS: Tauri webview'

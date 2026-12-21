@@ -377,6 +377,12 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         if action == "finish" { audio.stopRecording(); return }
         if action == "pause" { audio.togglePause(); return }
         if audio.recording { return }
+        if action == "edit" || action == "rename" {
+            guard let session = m["sessionId"] as? String, session == (current["id"] as? String) else {
+                notice("다른 회의로 전환되어 변경을 저장하지 않았습니다.", true)
+                return
+            }
+        }
         switch action {
         case "new": audio.stopPlaying(); current = [:]; state()
         case "load":
@@ -440,12 +446,16 @@ final class DuetingApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScr
         case "edit":
             var items = rows
             guard let id = m["id"] as? Int, let i = items.firstIndex(where: { $0["id"] as? Int == id }) else { return }
-            items[i]["text"] = String(value.prefix(10000))
+            guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.unicodeScalars.count <= 10_000 else {
+                notice("확정할 문장을 1자 이상 10,000자 이내로 작성하세요.", true)
+                return
+            }
+            items[i]["text"] = value
             items[i]["status"] = "manual"
             items[i].removeValue(forKey: "reviewModel")
             items[i]["reason"] = "원문을 보존하고 직접 확정한 문장입니다."
             current["rows"] = items
-            if persist() { send(["type": "saved", "row": items[i]]); syncMarkdown() }
+            if persist() { send(["type": "saved", "sessionId": current["id"] as? String ?? "", "row": items[i]]); syncMarkdown() }
         case "minutesDraft", "minutesRevise", "saveMinutes", "openMarkdown", "wikiCopy",
              "jiraSettings", "jiraCA", "jiraClearCA", "jiraToken", "jiraForget", "jiraCheck",
              "n8nSetup", "n8nForget", "publish", "openIssue":

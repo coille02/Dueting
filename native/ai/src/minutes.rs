@@ -1,6 +1,7 @@
 use crate::{
     api::{sensitive, Session},
-    progress, quantities::Quantities, Emit, Safe, Transport,
+    grounding::{self, Citation},
+    progress, Emit, Safe, Transport,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -41,14 +42,24 @@ mode가 draft면 전사 자료를 간결하게 요약하고, revise면 기존 �
 숫자와 단위를 함께 복사하고, 서로 다른 발언의 숫자와 단위를 조합하지 마세요.
 언급된 사람을 참석자로 추정하지 마세요. 제안, 미정, 보류를 결정으로 바꾸지 마세요.
 확정된 결정만 decisions에, 실제로 요청하거나 약속한 후속 작업만 tasks에 넣으세요.
+결정과 후속 작업은 발언 중 핵심 구절을 그대로 인용하되 시각이나 근거 표시는 넣지 마세요.
+입금과 출금, 월 한도와 건별 한도를 구분하세요. 앞선 결정이 번복되면 마지막 결정만 남기세요.
 모든 값은 한 줄짜리 평문입니다. 표, 링크, 마크업, 코드, 설명 없이 아래 모양의 JSON 객체만 출력하세요.
 {"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":[],"tasks":[{"work":"","owner":"","due":""}]}
 attendees, agenda, discussion, decisions는 각각 문자열 배열이고 tasks는 작업 객체 배열입니다.
 "#;
 static LIST_MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^[ \t]*[-+][ \t]+").unwrap());
+static CITATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r" ?〔(?:근거 [0-9]{2}:[0-9]{2}:[0-9]{2}|원문 대조 필요)〕").unwrap()
+});
+/// Text that would be submitted when revising locally annotated minutes.
+pub fn revision_text(text: &str) -> std::borrow::Cow<'_, str> {
+    CITATION.replace_all(text, "")
+}
+
 static INVALID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\p{C}\p{Z}&&[^ ]]|[{}|\x60]|\[~|!\S+!|\]\(|!\[|<[/!A-Za-z]|^h[1-6]\. ").unwrap()
+    Regex::new(r"[\p{C}\p{Z}&&[^ ]]|[{}|〔〕\x60]|\[~|!\S+!|\]\(|!\[|<[/!A-Za-z]|^h[1-6]\. ").unwrap()
 });
 
 // Split at utterance or word boundaries when possible, retaining delimiters.
@@ -93,12 +104,13 @@ impl Notes {
         }
     }
 
-    fn append(&mut self, data: &Value, source: &str, key: &str) -> Result<(), Invalid> {
+    fn append(&mut self, data: &Value, source: &str, key: &str,
+        rows: Option<&[Value]>, transcript: Option<&grounding::Evidence<'_>>) -> Result<(), Invalid> {
         use Evidence::{Deadline, Literal, Summary};
         if data.as_object().map(|obj| obj.len()) != Some(FIELDS.len()) {
             return Err(Invalid("전체", SHAPE));
         }
-        let numbers = Quantities::new(source);
+        let chunk = grounding::Evidence::new(source);
         let plain = |value: &Value, field: &'static str, evidence: Evidence, optional: bool|
          -> Result<String, Invalid> {
             let raw = value.as_str().ok_or(Invalid(field, SHAPE))?;
@@ -119,16 +131,27 @@ impl Notes {
             if INVALID.is_match(text) {
                 return Err(Invalid(field, "허용되지 않는 서식이나 문자가 있습니다."));
             }
-            if !numbers.supports(text) {
-                return Err(Invalid(field, "원문과 숫자 또는 단위가 다릅니다."));
-            }
-            let supported = match evidence {
-                Summary => true,
-                Literal => numbers.contains_literal(text),
-                Deadline => numbers.contains_deadline(text),
-            };
-            if !supported {
-                return Err(Invalid(field, "원문에서 같은 표현을 찾지 못했습니다."));
+            for proof in std::iter::once(&chunk).chain(transcript) {
+                if !proof.numbers.supports(text) {
+                    return Err(Invalid(field, "원문과 숫자, 단위, 거래 유형 또는 한도 기준이 다릅니다."));
+                }
+                let supported = match evidence {
+                    Summary => {
+                        if !proof.supports_actions(text) {
+                            // An untimed text import may have no decision language to compare.
+                            if rows.is_none() && !proof.has_actions() {
+                                return Ok(Citation::Unverified.annotate(text));
+                            }
+                            return Err(Invalid(field, "승인·보류, 거래 상태 또는 부정 표현이 원문과 다릅니다."));
+                        }
+                        true
+                    }
+                    Literal => proof.numbers.contains_literal(text),
+                    Deadline => proof.numbers.contains_deadline(text),
+                };
+                if !supported {
+                    return Err(Invalid(field, "원문에서 같은 표현을 찾지 못했습니다."));
+                }
             }
             Ok(text.to_owned())
         };
@@ -148,13 +171,27 @@ impl Notes {
                     let work = plain(&value["work"], label, Summary, false)?;
                     let owner = plain(&value["owner"], "담당자", Literal, true)?;
                     let due = plain(&value["due"], "기한", Deadline, true)?;
+                    let work = match rows {
+                        Some(rows) => grounding::cite(rows, &work, &owner, &due).annotate(&work),
+                        None => work,
+                    };
                     self.insert(
                         i,
                         &format!("{work} | {} | {}", or_unknown(&owner), or_unknown(&due)),
                     );
                 } else {
                     let evidence = if field == "attendees" { Literal } else { Summary };
-                    self.insert(i, &plain(value, label, evidence, false)?);
+                    let item = plain(value, label, evidence, false)?;
+                    if let ("decisions", Some(rows)) = (field, rows) {
+                        let citation = grounding::cite(rows, &item, "", "");
+                        if matches!(citation, Citation::Superseded) {
+                            self.insert(3, &format!("이후 변경 가능성 · {}", citation.annotate(&item)));
+                        } else {
+                            self.insert(i, &citation.annotate(&item));
+                        }
+                    } else {
+                        self.insert(i, &item);
+                    }
                 }
             }
         }
@@ -219,12 +256,15 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
     } else {
         (
             "revise",
-            request["minutes"].as_str().ok_or(BAD_INPUT)?.to_owned(),
+            revision_text(request["minutes"].as_str().ok_or(BAD_INPUT)?).into_owned(),
         )
     };
     if source.trim().is_empty() {
         return Err(BAD_INPUT.into());
     }
+    let rows = request.get("sourceRows").map(|r| r.as_array().map(Vec::as_slice).ok_or(BAD_INPUT)).transpose()?;
+    let local = rows.map(grounding::transcript).transpose()?;
+    let transcript = local.as_deref().map(grounding::Evidence::new);
     // Reject the entire input before sending anything, including a secret in
     // the final chunk. Revisions contain no original transcript or glossary.
     if sensitive(&source, session.key) || sensitive(instruction, session.key) {
@@ -245,7 +285,7 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
             std::borrow::Cow::Borrowed(*source)
         };
         notes
-            .append(&data, &evidence, session.key)
+            .append(&data, &evidence, session.key, rows, transcript.as_ref())
             .map_err(|Invalid(field, reason)| {
                 format!("{context} · {field} · {reason} 기존 내용을 유지합니다.")
             })?;

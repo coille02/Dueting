@@ -1,0 +1,21 @@
+#governance { margin: 16px 0; padding: 11px 13px; border-radius: 10px; background: var(--base); font-size: 13px }
+#governance summary { font-size: 14px; font-weight: 650; color: var(--dark) }
+#governance fieldset { border: 0; padding: 0; min-width: 0 }
+#governance label:not(.inline) { display: block }
+#governance label { margin-top: 13px }
+#governance input:not([type=checkbox]) { width: 100%; margin-top: 5px; padding: 7px }
+#governance h4 { margin: 16px 0 2px }
+#governance .retentionGrid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px }
+#governance .settingRow { margin-bottom: 0; flex-wrap: wrap }
+#governance .settingRow small { min-width: 115px }
+#retentionCount { color: #9b421a; margin-left: 6px }
+#retentionReview { max-height: 145px; overflow: auto; padding-left: 18px; overflow-wrap: anywhere }
+#retentionReview:empty { display: none }
+#updates[data-network-blocked] button, #updates[data-network-blocked] > :not(.settingRow) { display: none }
+#updates[data-network-blocked] h3::after { content: " · 연결 제한 설정으로 차단됨"; color: var(--muted); font-size: 13px }
+#keepOptions { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px }
+#keepOptions summary { font-size: 13px }
+#keepRecords { max-height: 145px; overflow: auto; overflow-wrap: anywhere }
+#keepRecords label { cursor: pointer; margin: 6px 0 }
+#keepRecords input { margin-right: 6px }
+#autoTrashReport:empty { display: none }

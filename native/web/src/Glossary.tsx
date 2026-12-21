@@ -1,18 +1,78 @@
 import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { postMessage, settings, watchGlossary } from './bridge'
-import { decodeGlossary, parseGlossary, summarizeGlossary } from './glossaryImport'
+import { decodeGlossary, parseGlossary, previewAliases, retainedTrust, summarizeGlossary,
+  type AliasPreview } from './glossaryImport'
 import builtins from '../../src/glossary.json'
 import './glossary.css'
 
-const initial = { custom: '', enabled: false, usePublic: true, share: false }
+const initial = { custom: '', enabled: false, usePublic: true, share: false, allowedHints: '', trustedAliases: [] as string[] }
 type Draft = typeof initial
 
 function preview(custom: string, usePublic: boolean) {
   try {
-    return { data: summarizeGlossary(parseGlossary(custom), usePublic ? builtins : []) }
+    const base = usePublic ? builtins : []
+    const data = summarizeGlossary(parseGlossary(custom), base)
+    return { data: { ...data, pairs: previewAliases(data, base) } }
   } catch (err) {
     return { error: err instanceof Error ? err.message : '목록을 확인하세요.' }
   }
+}
+
+const pageSize = 6
+const labels = { auto: '자동 교정', suggest: '제안만', blocked: '교정 제외', reference: '참고용', bundled: '기본 규칙' }
+
+function AliasList({ pairs, trusted, onChange }: {
+  pairs: AliasPreview[]; trusted: Set<string>; onChange(ids: string[]): void
+}) {
+  const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState('')
+  const [page, setPage] = useState(0)
+  const kind = (p: AliasPreview) => p.policy === 'eligible' ? (trusted.has(p.id) ? 'auto' : 'suggest') : p.policy
+  const blocked = pairs.filter(p => p.policy === 'blocked').length
+  const suggestions = pairs.filter(p => kind(p) === 'suggest').length
+  const search = query.toLowerCase().trim()
+  const matches = pairs.filter(p => (!filter || kind(p) === filter) && (!search || p.id.toLowerCase().includes(search)))
+  const last = Math.max(0, Math.ceil(matches.length / pageSize) - 1)
+  const start = Math.min(page, last) * pageSize
+  function toggle(id: string, checked: boolean) {
+    const next = new Set(trusted)
+    if (checked) next.add(id)
+    else next.delete(id)
+    onChange([...next])
+  }
+  return <section id="aliasPreview" aria-label="표기 교정 미리보기">
+    <b>표기 교정 미리보기</b>
+    <small>확실한 발음에만 자동 교정을 켜세요. 문맥에 따라 원문을 유지할 수 있습니다.</small>
+    {blocked > 0 && <small className="glossaryCaution" role="status">
+      일반어·단위·발음 충돌 등으로 {blocked}개를 교정에서 제외합니다.</small>}
+    {pairs.length > pageSize && <div className="inline">
+      <input type="search" placeholder="표기 또는 발음 검색" aria-label="표기 또는 발음 검색"
+        value={query} autoComplete="off" spellCheck={false} onChange={e => { setQuery(e.target.value); setPage(0) }} />
+      <select aria-label="교정 방식 필터" value={filter} onChange={e => { setFilter(e.target.value); setPage(0) }}>
+        <option value="">전체</option>
+        {Object.entries(labels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select>
+    </div>}
+    <div className="aliasSummary" aria-live="polite">
+      <span>제안만 {suggestions}개 · 자동 교정 {trusted.size}개</span>
+      <span>{matches.length ? (start + 1) + '–' + Math.min(start + pageSize, matches.length) + ' / ' + matches.length : '검색 결과 없음'}</span>
+      {last > 0 && <>
+        <button className="small" disabled={!start} onClick={() => setPage(start / pageSize - 1)}>이전</button>
+        <button className="small" disabled={start / pageSize >= last} onClick={() => setPage(start / pageSize + 1)}>다음</button>
+      </>}
+    </div>
+    {matches.slice(start, start + pageSize).map(p => {
+      const title = p.alias ? p.alias + ' → ' + p.term : p.term
+      const mode = kind(p)
+      return <div key={p.id} className="aliasRow" data-kind={mode}>
+        <div>{title}{p.reason && <small>{p.reason}</small>}</div>
+        {p.policy === 'eligible'
+          ? <label><input type="checkbox" aria-label={title + ' 자동 교정'} checked={trusted.has(p.id)}
+            onChange={e => toggle(p.id, e.target.checked)} />자동 교정</label>
+          : <span>{labels[mode]}</span>}
+      </div>
+    })}
+  </section>
 }
 
 export function Glossary() {
@@ -26,8 +86,10 @@ export function Glossary() {
   const endpoint = useRef('')
   const saving = useRef(false)
   const current = draft ?? saved
-  const { custom, enabled, usePublic, share } = current
+  const { custom, enabled, usePublic, share, allowedHints } = current
   const { data, error } = useMemo(() => preview(custom, usePublic), [custom, usePublic])
+  const trusted = useMemo(() => retainedTrust(data?.pairs ?? [], current.trustedAliases),
+    [data, current.trustedAliases])
 
   useLayoutEffect(() => watchGlossary(event => {
     if (event.type === 'prefs' && event.opts) {
@@ -36,10 +98,12 @@ export function Glossary() {
       const changed = endpoint.current !== server
       endpoint.current = server
       // Unrelated preferences can update while a local draft is being edited.
-      if (changed) setDraft(old => old && { ...old, share: false })
+      if (changed) setDraft(old => old && { ...old, share: false, allowedHints: '' })
       setSaved({
         custom: String(opts.customGlossary || ''), enabled: opts.localGlossary === true,
         usePublic: opts.publicGlossary !== false, share: Boolean(server) && opts.shareGlossary === true,
+        allowedHints: opts.shareGlossary === true ? String(opts.allowedHints || '') : '',
+        trustedAliases: Array.isArray(opts.trustedAliases) ? opts.trustedAliases : [],
       })
     } else if (event.type === 'glossarySaved') {
       saving.current = false
@@ -54,7 +118,10 @@ export function Glossary() {
   }), [])
 
   function update(change: Partial<Draft>) {
-    setDraft(old => ({ ...(old ?? saved), ...change }))
+    // Drop permissions for removed or conflicting pairs before a later import
+    // can revive them. An unfinished, unparsable edit can't be saved.
+    setDraft(old => ({ ...(old ?? saved), ...(data && { trustedAliases: [...trusted] }), ...change,
+      ...(change.share === false && { allowedHints: '' }) }))
     setFeedback('')
   }
 
@@ -76,12 +143,16 @@ export function Glossary() {
     }
   }
 
+  const listed = new Set(data?.pairs.map(pair => pair.term))
+  const selected = allowedHints.split('\n').map(t => t.trim()).filter(Boolean)
+  const invalidSelection = share && (!selected.length || selected.some(term => !listed.has(term)))
+
   function save() {
-    if (!draft || !data || saving.current || (share && !endpoint.current)) return
+    if (!draft || !data || invalidSelection || saving.current || (share && !endpoint.current)) return
     setPending(true)
     saving.current = true
-    postMessage({ action: 'saveGlossary', custom: data.custom, enabled, usePublic, share,
-      ...(share ? { destination: endpoint.current } : {}) })
+    postMessage({ action: 'saveGlossary', custom: data.custom, enabled, usePublic, share, trustedAliases: [...trusted],
+      ...(share ? { destination: endpoint.current, allowedHints: [...new Set(selected)].join('\n') } : {}) })
   }
 
   return <details id="localGlossaryPanel">
@@ -98,7 +169,7 @@ export function Glossary() {
           onChange={e => void load(e.currentTarget)} />
         <button id="addGlossaryFile" className="small" disabled={!data} onClick={() => file.current?.click()}>
           파일 합치기</button>
-        <button className="small danger" disabled={!custom} onClick={() => update({ custom: '', share: false })}>
+        <button className="small danger" disabled={!custom} onClick={() => update({ custom: '', share: false, trustedAliases: [] })}>
           내 목록 비우기</button>
       </div>
       <small>한 줄에 한 용어씩 붙여넣거나 UTF-8 TXT·CSV·TSV 파일을 합치세요. 최대 5,000행입니다.</small>
@@ -112,13 +183,23 @@ export function Glossary() {
         {data.items.length > 0 && ' · ' + data.items.slice(0, 3).map(r => r.term).join(', ')}</small>}
       {data && data.conflicts.length > 0 && <small className="glossaryCaution">
         표기가 겹치는 발음 {data.conflicts.length}개 · {data.conflicts.slice(0, 4).join(', ')}</small>}
+      {data && data.pairs.length > 0 && <AliasList key={String(data.pairs.length > pageSize)}
+        pairs={data.pairs} trusted={trusted} onChange={trustedAliases => update({ trustedAliases, share: false })} />}
       <label><input id="shareGlossary" type="checkbox" checked={share} disabled={!endpoint.current}
-        onChange={e => update({ share: e.target.checked })} />AI 대조 시 회의에서 찾은 용어 표기도 전송</label>
+        onChange={e => update({ share: e.target.checked })} />AI 대조 시 허용한 표기만 참고 용어로 전송</label>
+      {share && <>
+        <label htmlFor="allowedHints">허용할 표기 · 한 줄에 하나씩, 대소문자 구분</label>
+        <textarea id="allowedHints" rows={3} value={allowedHints} spellCheck={false} autoComplete="off"
+          autoCorrect="off" autoCapitalize="none" placeholder={'DemoPay\nKubernetes'}
+          onChange={e => update({ allowedHints: e.target.value })} />
+        {invalidSelection && <small className="glossaryCaution">목록에 있는 표기를 정확히 입력하세요.</small>}
+        <small>대조할 구간에서 찾은 표기만 추가합니다. 전사 본문과 직접 입력한 AI 참고 용어에는 이 제한이 적용되지 않습니다.</small>
+      </>}
       <small>{endpoint.current
-        ? '전송 대상 ' + endpoint.current + ' · 발음과 분야는 제외합니다. 내 목록을 수정하면 이 선택이 해제됩니다.'
+        ? '전송 대상 ' + endpoint.current + ' · 발음과 분야는 제외합니다. 목록이나 자동 교정 선택을 바꾸면 공유가 해제됩니다.'
         : 'AI 대조에 사용하려면 아래에서 사내 API 주소를 설정하세요.'}</small>
       <div className="inline">
-        <button id="saveGlossary" className="small primary" onClick={save} disabled={!data || !draft}>
+        <button id="saveGlossary" className="small primary" onClick={save} disabled={!data || !draft || invalidSelection}>
           {pending ? '저장 중' : '용어집 저장'}</button>
         <button className="small" disabled={!draft} onClick={() => { setDraft(null); setFeedback('') }}>
           변경 취소</button>

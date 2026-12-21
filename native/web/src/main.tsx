@@ -5,7 +5,10 @@ import { start } from './bridge'
 import '../../../ui/app.css'
 import '../../../ui/publishing.css'
 import './native.css'
+import '../../../ui/speakers.css'
+import '../../../ui/governance.css'
 import './transcription.css'
+import './comparison.css'
 
 const root = createRoot(document.getElementById('app')!)
 flushSync(() => root.render(<App />))

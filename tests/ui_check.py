@@ -87,14 +87,14 @@ def run():
         last('stop')
         click('[data-pick=b]')
         assert last("edit")["value"]=='50대'
-        send(type="saved",row=dict(session['rows'][1],status='manual',text='50대'))
+        send(type="saved",sessionId=session['id'],row=dict(session['rows'][1],status='manual',text='50대'))
         assert page.locator(".segment").count()==0
         click("[data-filter=all]")
         click("article [data-go=edit]")
         page.fill(".editing textarea","점검 완료")
         click("article [data-go=save]")
         assert last('edit')['value']=='점검 완료'
-        send(type='saved',row=dict(session['rows'][0],status='manual',text='점검 완료'))
+        send(type='saved',sessionId=session['id'],row=dict(session['rows'][0],status='manual',text='점검 완료'))
         page.fill('#query','50대')
         assert page.locator(".segment").count()==1
         for fmt in ['json','txt','srt','md']:

@@ -9,7 +9,13 @@ const BLOCK: usize = RATE / 50;
 const INVALID: &str = "오디오를 분석할 수 없습니다. 파일을 다시 확인하세요.";
 const EMPTY: &str = "소리가 너무 작거나 무음입니다. 입력 장치와 녹음 레벨을 확인하세요.";
 
-pub(super) fn intervals(wav: &Path, cancel: &AtomicBool) -> Result<Vec<[usize; 2]>, String> {
+#[derive(Debug)]
+pub(super) struct Span {
+    pub samples: [usize; 2],
+    pub sustained_signal: bool,
+}
+
+pub(super) fn intervals(wav: &Path, cancel: &AtomicBool) -> Result<Vec<Span>, String> {
     let mut reader = WavReader::open(wav).map_err(|_| INVALID)?;
     let spec = reader.spec();
     if (
@@ -39,6 +45,18 @@ pub(super) fn intervals(wav: &Path, cancel: &AtomicBool) -> Result<Vec<[usize; 2
     }
 
     let mut spans = vec![];
+    let mut push_span = |start: usize, end: usize| {
+        // 120 ms above roughly -54 dBFS can merit listening to an empty
+        // result. This is a review cue, never evidence of speech or a
+        // reason to trim audio. Reuse the VAD envelope without reading PCM again.
+        let sustained_signal = energy[start..end]
+            .windows(6)
+            .any(|window| window.iter().all(|&e| e >= 64.0 * 64.0));
+        spans.push(Span {
+            samples: [start * BLOCK, expected.min(end * BLOCK)],
+            sustained_signal,
+        });
+    };
     // Trim only very quiet gaps (> 1.5 s), with 240 ms of context on
     // either side. Ignore isolated mic clicks (< 3 frames).
     let mut active = energy
@@ -67,10 +85,10 @@ pub(super) fn intervals(wav: &Path, cancel: &AtomicBool) -> Result<Vec<[usize; 2
             let cut = (left + 12 * 50..=(left + 26 * 50).min(right - 5 * 50))
                 .min_by(|&x, &y| score(x).total_cmp(&score(y)))
                 .ok_or(INVALID)?;
-            spans.push([left * BLOCK, cut * BLOCK]);
+            push_span(left, cut);
             left = cut;
         }
-        spans.push([left * BLOCK, expected.min(right * BLOCK)]);
+        push_span(left, right);
     }
     if spans.is_empty() {
         return Err(EMPTY.into());
@@ -101,6 +119,25 @@ pub(super) fn audio(seconds: usize, sample: impl Fn(usize) -> i16) -> tempfile::
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bounds(file: &tempfile::NamedTempFile) -> Vec<[usize; 2]> {
+        intervals(file.path(), &AtomicBool::new(false))
+            .unwrap()
+            .iter()
+            .map(|span| span.samples)
+            .collect()
+    }
+
+    #[test]
+    fn a_sustained_quiet_signal_is_a_review_cue_but_not_an_isolated_peak() {
+        for (frames, expected) in [(1, false), (5, false), (6, true)] {
+            let file = audio(1, |i| if i < frames * BLOCK { 116 } else { 12 });
+            let spans = intervals(file.path(), &AtomicBool::new(false)).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].samples, [0, RATE]);
+            assert_eq!(spans[0].sustained_signal, expected);
+        }
+    }
+
     #[test]
     fn continuous_speech_has_no_missing_samples_and_cuts_at_pause() {
         let file = audio(71, |i| {
@@ -110,7 +147,7 @@ mod tests {
                 80
             }
         });
-        let spans = intervals(file.path(), &AtomicBool::new(false)).unwrap();
+        let spans = bounds(&file);
         assert_eq!(spans[0][0], 0);
         assert!((16 * RATE..17 * RATE).contains(&spans[0][1]));
         assert_eq!(spans.last().unwrap()[1], 71 * RATE);
@@ -123,7 +160,7 @@ mod tests {
     fn trims_long_silence_but_preserves_context_and_quiet_audio() {
         let file = audio(8, |i| if matches!(i / RATE, 1 | 6) { 6 } else { 0 });
         assert_eq!(
-            intervals(file.path(), &AtomicBool::new(false)).unwrap(),
+            bounds(&file),
             [
                 [RATE - 12 * BLOCK, 2 * RATE + 12 * BLOCK],
                 [6 * RATE - 12 * BLOCK, 7 * RATE + 12 * BLOCK]

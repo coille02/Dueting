@@ -46,15 +46,15 @@ def run():
                     modelIDs="local-model", baseURL="https://models.example.test/api")
         jira = dict(mode="off", quick="0", hasHook=False, hasToken=False)
         expect("boot")
-        send("state", session=doc, history=[doc], posted="")
+        send("state", session=doc, history=[doc], posted="",sourceVersion="v1",minutesStale=False)
         prefs()
         assert page.is_hidden("#issueBtn")
         go("edit")
         page.fill(".editing textarea", "직접 확정한 전사문")
         go("save")
-        expect("edit", id=0, value="직접 확정한 전사문")
+        expect("edit", sessionId=sid, id=0, value="직접 확정한 전사문")
         row.update(text="직접 확정한 전사문", status="manual")
-        send("saved", row=row)
+        send("saved", sessionId=sid, row=row,sourceVersion="v2",minutesStale=False)
         go("openMarkdown")
         expect("openMarkdown", id=sid)
         go("minutes")
@@ -63,8 +63,8 @@ def run():
         notes = "## 논의 내용\n점검 범위 확인\n\n## 후속 작업\n- 일정 확인 | 운영팀 | 금요일"
         page.fill("#documentText", notes)
         go("saveMinutes")
-        expect("saveMinutes", id=sid, value=notes)
-        send("minutesSaved", id=sid, minutes=notes)
+        expect("saveMinutes", id=sid, value=notes,sourceVersion="v2")
+        send("minutesSaved", id=sid, minutes=notes,sourceVersion="v3",minutesStale=False)
         doc["minutes"] = notes
         assert "저장됨" in page.inner_text("#saveState")
         go("previewWiki")
@@ -185,7 +185,7 @@ def run():
         assert page.inner_text("#wikiPaper li") == "공개 가능한 내용만"
         quiet()
         go("publish")
-        expect("publish", id=sid, target=target, summary="운영 회의 결과", description=edited, quick=False)
+        expect("publish", id=sid, target=target, summary="운영 회의 결과", description=edited, quick=False,source="minutes",sourceVersion="v3")
         send("busy", job="n8nCreate")
         assert page.is_hidden("#busyDialog [data-go=cancel]")
         send("published", key="OPS-42")
@@ -198,11 +198,47 @@ def run():
         assert page.is_hidden("[data-go=quickPublish]")
         go("leaveMinutes", "#docFooter")
 
-        send("state", session={**doc, "id": "other"}, history=[doc], posted="")
+        send("state", session={**doc, "id": "other"}, history=[doc], posted="",sourceVersion="v4",minutesStale=False)
         go("minutes")
         quiet()
         go("quickPublish")
-        expect("publish", id="other", target=target, summary="[회의록] 운영 회의", description=body, quick=True)
+        expect("publish", id="other", target=target, summary="[회의록] 운영 회의", description=body, quick=True,source="minutes",sourceVersion="v4")
+        quiet()
+        go("leaveMinutes", "#docFooter")
+        for label, changes in [
+            ("일부 전사", dict(state="partial")),
+            ("녹음 중단", dict(recordingInterrupted=True)),
+            ("재확인", dict(rows=[dict(row,status="check")])),
+            ("재확인", dict(rows=[dict(row,status="solo",text="")])),
+            ("동시 발화", dict(rows=[dict(row,speakerOverlap=True)])),
+            ("원문 대조 필요",dict(minutes="## 결정 사항\n- 배포 예정 〔원문 대조 필요〕")),
+            ("원문 대조 필요",dict(minutes="## 결정 사항\n- 배포 예정 〔근거 99:00:00〕")),
+            ("회의록", dict()),
+        ]:
+            send("state",session=dict(doc,**changes),history=[],posted="",sourceVersion="v5",
+                 minutesStale=not changes)
+            go("minutes")
+            assert page.is_hidden("[data-go=quickPublish]"),label
+            go("previewWiki")
+            assert label in page.inner_text("#issueHelp"),(label,page.inner_text("#issueHelp"))
+            assert page.is_enabled("[data-go=publish]")
+            go("backEditor", "#wikiDialog .footer")
+            go("leaveMinutes", "#docFooter")
+        mixed=dict(doc,rows=[row,dict(row,id=1,start=11,end=20,b="",bSkipped=True,status="solo")])
+        send("state",session=mixed,history=[],posted="",sourceVersion="v6",minutesStale=False)
+        go("minutes")
+        page.select_option("#sourceKind","b")
+        assert page.is_hidden("[data-go=quickPublish]")
+        assert "일부 구간" in page.input_value("#documentText")
+        page.select_option("#sourceKind","minutes")
+        page.fill("#documentText","## 결정 사항\n- 배포 보류 〔근거 00:00:00〕")
+        assert page.is_hidden("[data-go=quickPublish]")
+        page.locator("#sourceHint button").first.click()
+        expect("play", start=0,end=10)
+        go("previewWiki")
+        send("state",session=dict(mixed,rows=[dict(row,text="새 원문")]),history=[],posted="",
+             sourceVersion="v7",minutesStale=True)
+        assert page.is_disabled("[data-go=publish]")
         quiet()
         browser.close()
         print("Offline document editor, source isolation, AI revision, models, n8n and Jira bridge passed")

@@ -7,6 +7,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{atomic::AtomicBool, mpsc},
+    task::Poll,
     thread,
     time::{Duration, Instant},
 };
@@ -17,12 +18,64 @@ const TIMEOUT: &str = "전사 엔진이 응답하지 않습니다.";
 const POLL: Duration = Duration::from_millis(75);
 const LIMIT: u64 = 64 * 1024;
 
-struct Process(Child);
+struct Process {
+    child: Child,
+    reaped: bool,
+}
+
+impl Process {
+    // wait4 records this PID's high-water mark, including model load. Sampling
+    // after a response can miss spikes or the entire short-lived process.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn try_finish(&mut self) -> Result<Poll<Option<u64>>, String> {
+        use std::{io, mem::MaybeUninit, os::unix::process::ExitStatusExt, process::ExitStatus};
+        let mut usage = MaybeUninit::<libc::rusage>::uninit();
+        let mut status = 0;
+        let pid = self.child.id() as libc::pid_t;
+        // SAFETY: We own the child, and both output pointers are valid
+        // until wait4 returns. Only a positive return writes the usage.
+        let done = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, usage.as_mut_ptr()) };
+        if done < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(Poll::Pending);
+            }
+            self.reaped = error.raw_os_error() == Some(libc::ECHILD);
+            return Err(ERROR.into());
+        }
+        if done == 0 {
+            return Ok(Poll::Pending);
+        }
+        self.reaped = true;
+        if !ExitStatus::from_raw(status).success() {
+            return Err(ERROR.into());
+        }
+        // SAFETY: wait4 returned our PID and filled the resource usage.
+        let peak = unsafe { (*usage.as_ptr()).ru_maxrss };
+        let unit = if cfg!(target_os = "linux") { 1024 } else { 1 };
+        let bytes = u64::try_from(peak)
+            .ok()
+            .filter(|v| *v > 0)
+            .and_then(|v| v.checked_mul(unit));
+        Ok(Poll::Ready(bytes))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn try_finish(&mut self) -> Result<Poll<Option<u64>>, String> {
+        match self.child.try_wait().map_err(|_| ERROR)? {
+            None => Ok(Poll::Pending),
+            Some(status) if status.success() => Ok(Poll::Ready(None)),
+            Some(_) => Err(ERROR.into()),
+        }
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -32,7 +85,7 @@ pub(super) fn infer(
     count: usize,
     cancel: &AtomicBool,
     mut segment: impl FnMut(usize, &str),
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     check_cancel(cancel)?;
     if !executable.is_absolute() {
         return Err(START.into());
@@ -49,16 +102,17 @@ pub(super) fn infer(
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
     }
-    let mut process = Process(
-        command
+    let mut process = Process {
+        child: command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| START)?,
-    );
-    let mut input = process.0.stdin.take().ok_or(START)?;
-    let output = process.0.stdout.take().ok_or(START)?;
+        reaped: false,
+    };
+    let mut input = process.child.stdin.take().ok_or(START)?;
+    let output = process.child.stdout.take().ok_or(START)?;
     let (tx, rx) = mpsc::sync_channel(4);
     // Do blocking pipe I/O off the supervisor thread so cancellation
     // also works during model loading and when the child stalls.
@@ -69,7 +123,7 @@ pub(super) fn infer(
             }
             drop(input);
             let mut reader = BufReader::new(output);
-            loop {
+            for _ in 0..count {
                 let mut line = String::new();
                 if reader.by_ref().take(LIMIT).read_line(&mut line).is_err()
                     || !line.ends_with('\n')
@@ -79,14 +133,20 @@ pub(super) fn infer(
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     return;
                 };
-                if tx.send(value).is_err() {
+                if tx.send(Some(value)).is_err() {
                     return;
                 }
+            }
+            // Only an explicit EOF after the last row is success. A read
+            // error or even one trailing byte must fail the protocol.
+            if matches!(reader.fill_buf(), Ok([])) {
+                let _ = tx.send(None);
             }
         })
         .map_err(|_| START)?;
 
     let mut next = 0;
+    let mut eof = false;
     let mut last = Instant::now();
     loop {
         check_cancel(cancel)?;
@@ -95,29 +155,27 @@ pub(super) fn infer(
             return Err(TIMEOUT.into());
         }
         match rx.recv_timeout(POLL) {
-            Ok(value) => {
-                if value.get("error").is_some()
+            Ok(Some(value)) => {
+                if value.as_object().map(|fields| fields.len()) != Some(2)
+                    || value.get("error").is_some()
                     || next == count
                     || value["index"].as_u64() != Some(next as u64)
                 {
                     return Err(ERROR.into());
                 }
-                let text = value["text"].as_str().ok_or(ERROR)?;
-                segment(next, text.trim());
+                let text = value["text"].as_str().ok_or(ERROR)?.trim();
+                segment(next, text);
                 next += 1;
                 last = Instant::now();
             }
+            Ok(None) => eof = true,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if next != count {
+                if !eof || next != count {
                     return Err(ERROR.into());
                 }
-                if let Some(status) = process.0.try_wait().map_err(|_| ERROR)? {
-                    return if status.success() {
-                        Ok(())
-                    } else {
-                        Err(ERROR.into())
-                    };
+                if let Poll::Ready(peak_bytes) = process.try_finish()? {
+                    return Ok(peak_bytes);
                 }
                 thread::sleep(POLL);
             }
@@ -142,6 +200,8 @@ mod tests {
         for payload in [
             r#"{"index":1,"text":"B"}"#,
             r#"{"error":"secret"}"#,
+            r#"{"index":0,"text":"private","path":"secret"}"#,
+            r#"{"index":0,"status":"unsupported"}"#,
             "not JSON",
             "",
         ] {
@@ -159,6 +219,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_trailing_output_after_all_expected_rows() {
+        for tail in [
+            r#"echo 'not JSON'"#,
+            r#"printf '{"index":2'"#,
+            r#"printf '\377\n'"#,
+            r#"echo '{"index":2,"text":"extra"}'"#,
+        ] {
+            let child = script(&format!(
+                r#"echo '{{"index":0,"text":"first"}}'
+echo '{{"index":1,"text":"second"}}'
+{tail}"#
+            ));
+            let mut seen = Vec::new();
+            let result = infer(&child, Value::Null, 2, &AtomicBool::new(false), |_, text| {
+                seen.push(text.to_owned())
+            });
+            assert_eq!(seen, ["first", "second"]);
+            assert_eq!(result.unwrap_err(), ERROR);
+        }
+    }
+
+    #[test]
     fn cancellation_reclaims_the_child_staging_directory() {
         let child = script(
             r#"
@@ -168,12 +250,18 @@ exec /bin/sleep 30"#,
         );
         let cancel = AtomicBool::new(false);
         let mut staged = None;
-        let result = infer(&child, Value::Null, 2, &cancel, |_, text| {
-            let dir = std::path::PathBuf::from(text);
-            assert!(dir.join("weights").is_file());
-            staged = Some(dir);
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
+        let result = infer(
+            &child,
+            Value::Null,
+            2,
+            &cancel,
+            |_, text| {
+                let dir = std::path::PathBuf::from(text);
+                assert!(dir.join("weights").is_file());
+                staged = Some(dir);
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
         assert!(result.is_err());
         assert!(!staged.unwrap().exists());
     }
@@ -189,7 +277,14 @@ exec /bin/sleep 30"#,
                 thread::sleep(Duration::from_millis(150));
                 cancel.store(true, Ordering::SeqCst);
             });
-            assert!(infer(&script, Value::Null, 1, &cancel, |_, _| panic!()).is_err());
+            assert!(infer(
+                &script,
+                Value::Null,
+                1,
+                &cancel,
+                |_, _| panic!()
+            )
+            .is_err());
         });
         assert!(now.elapsed() < Duration::from_secs(3));
     }

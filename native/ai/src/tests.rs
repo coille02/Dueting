@@ -60,6 +60,29 @@ fn local_comparison_preserves_originals() {
 }
 
 #[test]
+fn decoration_only_results_never_hide_the_other_transcript() {
+    let mut req = request("review");
+    req["rows"] = json!([
+        {"a":"...", "b":"결정을 보류합니다", "quietCheck":true},
+        row("…", "삼십만 원입니다"),
+        row("A", "。"),
+        row("...", "?!")
+    ]);
+    let result = dispatch(&req, &|_| {}, &offline).unwrap();
+    let rows = result["rows"].as_array().unwrap();
+    for (r, (status, text)) in rows.iter().zip([
+        ("check", "결정을 보류합니다"),
+        ("single", "삼십만 원입니다"),
+        ("single", "A"),
+        ("empty", ""),
+    ]) {
+        assert_eq!(r["text"], text);
+        assert_eq!(r["status"], status);
+    }
+    assert_eq!(rows[0]["a"], "...");
+}
+
+#[test]
 fn a_single_decoder_does_not_trigger_disagreement_or_ai_review() {
     let mut req = request("review");
     let rows = vec![
@@ -119,6 +142,131 @@ fn risky_differences_stay_local() {
         assert_eq!(entry["status"], "check");
         assert_eq!(entry["text"], entry["a"]);
     }
+}
+
+#[test]
+fn questionable_measurements_and_quiet_spans_require_local_listening() {
+    let mut req = request("review");
+    req["rows"] = json!([
+        {"a":"보관 1,95일", "b":"", "bSkipped":true},
+        row("예산 12,30,000원", "예산 12,30,000원"),
+        row("0..1%", "0.1%"),
+        row("일지 BPS", "1Gbps"),
+        {"a":"", "b":"", "quietCheck":true, "bSkipped":true},
+        {"a":"", "b":"다른 녹음", "quietCheck":true},
+        {"a":"원문", "b":"대안", "quietCheck":true}
+    ]);
+    let rows = req["rows"].as_array().unwrap();
+    assert!(review_context(rows, KEY).is_empty());
+    let result = dispatch(&req, &|_| {}, &offline).unwrap();
+    for (i, r) in result["rows"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(r["status"], "check");
+        assert_eq!(&r["text"], if i == 5 { &r["b"] } else { &r["a"] });
+        assert!(r["reason"].as_str().unwrap().contains(if i < 4 {
+            "자릿수"
+        } else {
+            "작은 소리"
+        }));
+    }
+    for a in [
+        "보관 1,095일",
+        "1,350,000원",
+        "버전 2.0.0",
+        "10 Gbps",
+        "0.1%",
+        "1, 2, 3",
+    ] {
+        let value = json!({"a":a, "b":"", "bSkipped":true});
+        assert_eq!(compare(&[value])[0]["status"], "solo", "{a}");
+    }
+}
+
+#[test]
+fn equivalent_spoken_measurements_remain_original_and_distinct_from_value_errors() {
+    let mut req = request("review");
+    req["rows"] = json!([
+        row("수수료 영점 일 퍼센트", "수수료 0.1%"),
+        row("증설 열다섯 대", "증설 15대"),
+        row("일 퍼센트포인트", "1%p"),
+        row("0.1%", "일 퍼센트"),
+        row("0.1%", "0.1%p"),
+        row("1 GB/s", "1 GB"),
+        row("오전 9시 점검", "오후 9시 점검"),
+        row("1 GB/s, 2 GB/s", "2 GB/s, 1 GB/s"),
+        row("1 일 퍼센트", "1 일 퍼센트 추가")
+    ]);
+    let result = dispatch(&req, &|_| {}, &offline).unwrap();
+    for (i, r) in result["rows"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(r["text"], r["a"]);
+        assert_eq!(r["status"], "check");
+        assert_eq!(
+            r["reason"].as_str().unwrap().contains("같은 수치"),
+            i < 3,
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn approvals_and_decisions_do_not_become_ai_votes() {
+    let mut req = request("review");
+    req["rows"] = json!([
+        row("승인", "보류"),
+        row("이체 완료", "이체 예정"),
+        row("매수", "매도"),
+        row("정책 확정", "정책 미확정"),
+        row("청구서 결재", "청구서 미결재"),
+        row("지급 승인", "지급 미 승인"),
+        row("지급 승인", "지급 불승인"),
+        row("예산을 승인했습니다", "예산을 승인할 겁니다"),
+        row("배포됐습니다", "배포될 것입니다"),
+        row("승인", "승인 대기"),
+        row("해외 결제 차단", "해외 결제 차단 해제"),
+        row("수수료 0.1% 인상", "수수료 0.1% 인하"),
+        row("대금 환불", "대금 미환불"),
+        row("이체 가능", "이체 불가능"),
+        row("입금 확인", "출금 확인"),
+        row("본인인증 필수", "본인인증 선택"),
+        row("대금 입금", "대금 미입금"),
+        row("대금 이체", "대금 미이체"),
+        row("송금 처리", "미송금 처리"),
+        row("결제 차단", "결제 미차단"),
+        row("결제 차단 해제", "결제 차단 미해제"),
+        row("안건은 승인됐습니다", "안건은 승인 전입니다"),
+        row("입금이 됐습니다", "입금이 됐을 겁니다"),
+        row("결재가 났습니다", "결재가 나기 전입니다"),
+        row("작업할까요", "작업합니다"),
+        row("결제했습니다", "결재했습니다"),
+        row("변경을 승인합니다", "변경을 승인합니까?"),
+        row("payment approved", "payment pending"),
+    ]);
+    assert!(review_context(req["rows"].as_array().unwrap(), KEY).is_empty());
+    let result = dispatch(&req, &|_| {}, &offline).unwrap();
+    for entry in result["rows"].as_array().unwrap() {
+        assert_eq!(entry["status"], "check");
+        assert_eq!(entry["text"], entry["a"]);
+    }
+}
+
+#[test]
+fn refreshed_comparisons_preserve_manual_text_and_discard_old_suggestions() {
+    let mut req = request("review");
+    req["rows"] = json!([
+        {"a":"안건", "b":"안건", "text":"지난 제안", "beforeGlossary":"안건",
+            "glossarySuggestion":"다른 제안"},
+        {"a":"선택지", "b":"대안", "text":"직접 작성", "status":"manual",
+            "glossarySuggestion":"지난 제안", "quietCheck":true}
+    ]);
+    let rows = compare(req["rows"].as_array().unwrap());
+    assert_eq!(rows[0]["text"], "안건");
+    assert!(rows[0].get("beforeGlossary").is_none());
+    assert_eq!(rows[1]["text"], "직접 작성");
+    assert_eq!(rows[1]["status"], "manual");
+    assert!(rows.iter().all(|r| r.get("glossarySuggestion").is_none()));
+    assert_eq!(
+        dispatch(&req, &|_| {}, &offline).unwrap()["rows"],
+        json!(rows)
+    );
 }
 
 #[test]
@@ -619,6 +767,36 @@ mod minutes_regressions {
     }
 
     #[test]
+    fn percentage_readings_and_rate_units_keep_magnitude_and_scale() {
+        accept("수수료 영점 일 퍼센트", "수수료 0.1%");
+        accept("수수료 0.1%", "수수료 영점일 퍼센트");
+        accept("일 퍼센트 포인트 인상", "1%p 인상");
+        accept("대역폭 10 Gbps", "대역폭 10Gbps");
+        reject("수수료 영점\n일 퍼센트", "수수료 1%");
+        reject("마이너스영점 일 퍼센트", "수수료 0.1%");
+        reject("3 일 퍼센트", "수수료 1%");
+        accept("수수료 0.1%", "수수료 영점 일 프로");
+        reject("수수료 0.1%", "수수료 영점 이 프로");
+        reject("수수료 1%", "수수료 영점 일 퍼센트");
+        reject("수수료 영점 일 퍼센트", "수수료 1%");
+        reject("수수료 0.1%", "수수료 0.1%p");
+        reject("수수료 0.1%", "수수료 0.1%포인트");
+        reject("대역폭 1 GBps", "대역폭 1 Gbps");
+        reject("대역폭 1 Gbps", "대역폭 1 GB/s");
+        reject("기간은 1,095일", "기간은 1,95일");
+    }
+
+    #[test]
+    fn spoken_currency_requires_explicit_evidence() {
+        reject("한도 1억원", "한도 이억 원");
+        reject("오늘 100만원", "오늘 삼백만 원");
+        reject("한도 이억 원", "한도 이억 달러");
+        accept("한도 이억 원", "이억원");
+        accept("일정 확인", "이 프로젝트 일정 확인");
+        accept("안건 정리", "이 프로세스 안건 정리");
+    }
+
+    #[test]
     fn preserves_separated_minus_before_digits() {
         reject("센서 - 8도", "센서 8도");
         accept("센서 - 8도", "센서 -8도");
@@ -805,4 +983,188 @@ fn checks_joined_periods_and_keeps_qualified_times_unambiguous() {
     assert!(draft_with_discussion("오전여덟 시", "오전 8시").is_ok());
     assert!(draft_with_discussion("오후 두 시 반", "오전 2시 반").is_err());
     assert!(draft_with_discussion("오후 두 시 반", "2시").is_err());
+}
+
+#[test]
+fn suspiciously_sparse_audio_is_reviewable_even_if_both_decoders_agree() {
+    for b in ["", "보고합니다", "보고합니다."] {
+        let mut record = row("보고합니다", b);
+        record["coverageCheck"] = true.into();
+        record["bSkipped"] = b.is_empty().into();
+        assert_eq!(compare(&[record.clone()])[0]["status"], "check");
+        assert!(review_context(&[record], KEY).is_empty());
+    }
+}
+
+#[test]
+fn minutes_preserve_money_roles_scope_and_decision_direction() {
+    for (source, wrong) in [
+        ("입금 2만원, 출금 1만원", "입금 1만원, 출금 2만원"),
+        ("입금 수수료 2만원, 출금 수수료 1만원", "입금 수수료 1만원, 출금 수수료 2만원"),
+        ("이체 수수료 0.2%, 환불 수수료 0.5%", "이체 수수료 0.5%"),
+        ("입금 2건 총 2만원, 출금 1건 총 1만원", "입금 2건 총 1만원"),
+        ("입금 2만원, 출금 1만원", "입금, 1만원"),
+        ("A사 입금 2만원, B사 입금 1만원", "A사 입금 1만원"),
+        ("입금 수수료 2만원", "입금 2만원"),
+        ("이체 금액은 120만원 수수료는 1000원", "이체 금액은 1000원"),
+        ("2만원 송금 보류. 12만원 송금 승인", "2만원 송금 승인"),
+        ("월 한도 2만원 검토. 월 한도 12만원 승인", "2만원 승인"),
+        ("월 이체 한도 3,000만원", "일 이체 한도 3,000만원"),
+        ("월 한도 3,000만 원", "건 한도 3,000만 원"),
+        ("입금 2만 원 출금 1만 원", "출금 2만 원"),
+        ("2만원 입금, 1만원 출금", "1만원 입금"),
+        ("월 한도 3,000만 원", "건별 한도 3,000만 원"),
+        ("건당 한도 30만원, 월 한도 300만원", "월 한도 30만원"),
+        ("청구서 결재", "청구서 미결재"),
+        ("청구서 미결재. 예산 결재.", "청구서 결재"),
+        ("결제 차단 해제", "결제 차단"),
+        ("결제 차단", "결제 차단 해제"),
+        ("결재 미완료", "결재 완료"),
+        ("대금 입금", "대금 미입금"),
+        ("오늘 배포 보류", "오늘 배포 승인"),
+        ("조기 상환 승인 전입니다", "조기 상환 승인"),
+        ("오늘 배포하지 않습니다", "오늘 배포합니다"),
+        ("금리 인상 동결", "금리 인하 동결"),
+    ] {
+        assert!(draft_with_discussion(source, wrong).is_err(), "{source} -> {wrong}");
+        assert!(revise_discussion(source, wrong).is_err(), "{source} -> {wrong}");
+        assert!(draft_with_discussion(source, source).is_ok(), "{source}");
+    }
+    for (source, right) in [
+        ("입금 2만원, 출금 1만원", "출금 1만 원, 입금 2만 원"),
+        ("입금 2만원, 출금 1만원", "1만원 출금"),
+        ("월 한도 3,000만 원", "월별 한도 3,000만원"),
+        ("한도 월 3만원", "월 한도 3만원"),
+        ("입금 2건 총 2만원, 출금 1건 총 1만원", "입금 총 2만원"),
+        ("오늘 배포를 승인했습니다", "오늘 배포 승인"),
+    ] {
+        assert!(draft_with_discussion(source, right).is_ok(), "{source} -> {right}");
+    }
+}
+
+#[test]
+fn citations_use_only_unique_confirmed_audio_and_check_revision_locally() {
+    let mut req = draft();
+    req["sourceRows"] = json!([
+        {"text":"화요일 오전 참석자 민준","start":0.0,"pending":false},
+        {"text":"장비 교체 여부 검토 후 교체 보류.","start":755.97,"pending":false},
+        {"text":"민준이 일정 확인.","start":972,"pending":false}
+    ]);
+    let mut data = document();
+    let run = |req: &Value, data: &Value| {
+        dispatch(req, &|_|{}, &|_,payload| {
+            let content = submitted(payload);
+            assert!(content.get("sourceRows").is_none());
+            assert!(!content.to_string().contains("〔근거"));
+            if req["job"] == "minutesRevise" {
+                assert!(!content.to_string().contains("장비 교체 여부 검토 후"));
+            }
+            Ok(response(&data.to_string()))
+        })
+    };
+    let out = run(&req,&data).unwrap();
+    let notes = out["minutes"].as_str().unwrap();
+    assert!(notes.contains("교체 보류 〔근거 00:12:35〕"));
+    assert!(notes.contains("일정 확인 〔근거 00:16:12〕 | 민준 | 미기재"));
+    req["job"] = "minutesRevise".into();
+    req["minutes"] = out["minutes"].clone();
+    assert_eq!(run(&req,&data).unwrap(),out);
+    req["sourceRows"][2]["pending"] = true.into();
+    let pending = run(&req,&data).unwrap();
+    assert!(pending["minutes"].as_str().unwrap().contains("일정 확인 〔원문 대조 필요〕"));
+    req["sourceRows"][2]["pending"] = false.into();
+    data["tasks"][0]["work"] = "교체 여부 검토".into();
+    assert!(run(&req,&data).unwrap()["minutes"].as_str().unwrap()
+        .contains("교체 여부 검토 〔원문 대조 필요〕"));
+    data["tasks"][0]["work"] = "일정 확인 〔근거 00:00:01〕".into();
+    assert!(run(&req,&data).is_err());
+    data = document();
+    req["minutes"] = json!("입금 1만원, 출금 2만원");
+    req["sourceRows"] = json!([{"text":"입금 2만원, 출금 1만원","start":8.0,"pending":false}]);
+    let bad = json!({"when":"","attendees":[],"agenda":[],"discussion":["입금 1만원"],"decisions":[],"tasks":[]});
+    assert!(run(&req,&bad).is_err());
+    req["minutes"] = NOTE.into();
+    req["sourceRows"] = json!([{"text":"민준 화요일 오전 장비 교체 여부 검토 후 교체 승인. 민준이 일정 확인.","start":7,"pending":false}]);
+    assert!(run(&req,&data).is_err());
+}
+
+#[test]
+fn conflicting_early_decisions_are_not_presented_as_final() {
+    let mut req = draft();
+    req["lines"] = json!(["서버 증설 승인", "다음 분기로 서버 증설 보류"]);
+    req["sourceRows"] = json!([{"text":"서버 증설 승인","start":12,"pending":false},
+        {"text":"다음 분기로 서버 증설 보류","start":123,"pending":false}]);
+    let result = |choices:Value| {
+        let data=json!({"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":choices,"tasks":[]});
+        dispatch(&req,&|_|{},&|_,_|Ok(response(&data.to_string()))).unwrap()["minutes"].as_str().unwrap().to_owned()
+    };
+    let notes = result(req["lines"].clone());
+    assert!(notes.contains("다음 분기로 서버 증설 보류 〔근거 00:02:03〕"));
+    assert!(!notes.split("## 결정 사항").last().unwrap().contains("증설 승인"));
+    assert!(notes.contains("〔원문 대조 필요〕"));
+}
+
+#[test]
+fn evidence_does_not_blend_topics_owners_or_hypothetical_actions() {
+    let mut req = request("review");
+    req["rows"] = json!([row("월 한도 3,000만 원", "건별 한도 3,000만 원")]);
+    let result = dispatch(&req, &|_| {}, &offline).unwrap();
+    assert_eq!(result["rows"][0]["status"], "check");
+    for (source, claim) in [
+        ("입금이 됐습니다", "입금이 됐을 겁니다"),
+        ("본인인증 필수", "본인인증 선택"),
+        ("처리 승인이 필요합니다", "처리 승인"),
+        ("오늘 배포 승인 검토", "오늘 배포 승인"),
+        ("오늘 배포 승인 예정", "오늘 배포 승인"),
+        ("결제 가능", "결제 불가능"),
+        ("거래 승인 전", "거래 승인"),
+        ("배포 승인 여부 결정은 다음에", "배포 승인"),
+        ("서버 배포 하지 맙시다", "서버 배포"),
+        ("배포는 하지 말죠", "배포"),
+        ("예산 집행을 하지 말고", "예산 집행"),
+        ("승인해야 합니다", "승인"),
+        ("계좌 등록이 불가능합니다", "계좌 등록 가능"),
+    ] {
+        assert!(draft_with_discussion(source,claim).is_err(), "{source} -> {claim}");
+    }
+    assert!(draft_with_discussion("입금 2만원 출금 1만원", "출금 1만원").is_ok());
+    use grounding::{cite, Citation};
+    let rows = json!([
+        {"text":"영희는 휴가입니다. 민준이 점검 작업을 맡습니다.","start":0,"pending":false},
+        {"text":"배포 승인 예정","start":3,"pending":false},
+        {"text":"서버 10대 증설 승인","start":5,"pending":false},
+        {"text":"서버 5대 증설 승인","start":10,"pending":false}
+    ]);
+    let rows = rows.as_array().unwrap();
+    assert!(matches!(cite(rows,"점검 작업","영희",""), Citation::Unverified));
+    assert!(matches!(cite(rows,"배포 승인 예정","",""), Citation::Unverified));
+    assert!(matches!(cite(rows,"서버 10대 증설 승인","",""), Citation::Superseded));
+    assert!(matches!(cite(rows,"서버 5대 증설 승인","",""), Citation::At(10)));
+}
+
+#[test]
+fn timestamps_are_bound_to_the_exact_clause_and_complete_quantity() {
+    use grounding::{cite, Citation};
+    for (text, item, owner, due) in [
+        ("김민수는 월요일까지 계좌 점검, 박지훈은 금요일까지 서버 점검", "계좌 점검","박지훈","금요일"),
+        ("영희는 월요일까지 계좌 점검! 박지훈은 금요일까지 서버 점검", "계좌 점검","박지훈","금요일"),
+        ("서버 증설을 하지 않기로 했습니다", "서버 증설", "", ""),
+        ("배포 승인 여부 결정은 다음에", "배포 승인", "", ""),
+        ("배포 승인?", "배포 승인", "", ""),
+        ("2만원 송금 보류\n12만원 송금 승인", "2만원 송금 승인", "", ""),
+        ("2일 건물 점검\n민수는 12일 서버 점검", "서버 점검", "민수", "2일"),
+    ] {
+        let rows = json!([{"text":text,"start":5,"pending":false}]);
+        assert!(matches!(cite(rows.as_array().unwrap(),item,owner,due), Citation::Unverified), "{text}");
+    }
+    for (topic, later) in [("배포 승인", "배포 보류"), ("입금 승인", "입금 취소")] {
+        let rows = json!([{"text":topic,"start":5,"pending":false},{"text":later,"start":15,"pending":false}]);
+        let rows = rows.as_array().unwrap();
+        assert!(matches!(cite(rows,topic,"",""), Citation::Superseded), "{topic}");
+        assert!(matches!(cite(rows,later,"",""), Citation::At(15)));
+    }
+    for item in ["수수료 0.3% 승인", "결제 2,000원 승인"] {
+        let rows = json!([{"text":item,"start":7,"pending":false}]);
+        assert!(matches!(cite(rows.as_array().unwrap(),item,"",""), Citation::At(7)));
+    }
 }

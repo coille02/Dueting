@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod grounding;
 mod minutes;
 mod quantities;
 mod review;
@@ -11,6 +12,7 @@ use api::Session;
 use serde_json::{json, Value};
 
 pub use api::{DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
+pub use minutes::revision_text;
 pub use review::{compare, review_context};
 
 // Errors use fixed messages and local chunk indices. Provider replies, URLs,

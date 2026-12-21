@@ -80,17 +80,18 @@ fn build_tokenizer(root: &Path, target: &Path) -> Result<()> {
 #[cfg(unix)]
 pub(super) fn stage_qwen(root: &Path) -> Result<tempfile::TempDir> {
     let stage = tempfile::tempdir().map_err(|_| STAGING)?;
-    for entry in fs::read_dir(root).map_err(|_| INVALID)? {
-        let file = entry.map_err(|_| INVALID)?.path();
-        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if file.is_file()
-            && (matches!(name, "config.json" | "model.safetensors.index.json")
-                || name.ends_with(".safetensors"))
-        {
-            std::os::unix::fs::symlink(&file, stage.path().join(name)).map_err(|_| STAGING)?;
+    // Only expose the pinned 1.7B snapshot to the decoder.
+    for name in [
+        "config.json",
+        "model.safetensors.index.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ] {
+        let file = root.join(name);
+        if !file.is_file() {
+            return Err(INVALID);
         }
+        std::os::unix::fs::symlink(file, stage.path().join(name)).map_err(|_| STAGING)?;
     }
     let tokenizer = stage.path().join("tokenizer.json");
     build_tokenizer(root, &tokenizer)?;

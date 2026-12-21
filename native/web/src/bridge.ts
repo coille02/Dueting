@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { mount } from 'virtual:dueting-controller'
 import { Settings, type Command, type CredentialRequest } from './settings'
-import { qualities } from './transcription'
+import { qualities, archived } from './transcription'
 
 type NativeEvent = Parameters<Settings['receive']>[0] & Record<string, unknown>
 declare global {
@@ -61,5 +61,5 @@ export async function start() {
     glossaryListener?.(payload)
     window.receive(payload)
   })
-  mount({ postMessage }, qualities, settings)
+  mount({ postMessage }, qualities, settings, archived)
 }

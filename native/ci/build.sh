@@ -10,7 +10,7 @@ rustc -V
 unset CARGO_TARGET_DIR
 mkdir -p out native/.cached-asr
 asr=native/.cached-asr/dueting-asr
-if [[ ! -x "$asr" ]]; then
+if [[ ! -x "$asr" || "$("$asr" --koasr-modes </dev/null 2>/dev/null || true)" != "clean verbatim" ]]; then
   if ! xcrun -sdk macosx metal -v || ! xcrun -f metallib; then
     xcodebuild -downloadComponent MetalToolchain
   fi

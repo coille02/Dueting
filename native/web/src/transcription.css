@@ -46,3 +46,45 @@
 
 .glossary-tools { flex-wrap:wrap; margin:10px 0; padding:8px 12px; background:#f5f7f9; border-radius:10px }
 .glossary-change { display:block; color:#785318; background:#fff7d8; padding:6px 10px; margin-bottom:8px; border-radius:7px; overflow-wrap:anywhere; white-space:pre-wrap }
+.glossary-proposal {
+  margin: 10px 0;
+  padding: 10px 12px;
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  gap: 5px 12px;
+  background: #f1f7f6;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.glossary-proposal > span { color: #216a60; font-size: 12px; font-weight: 600 }
+.glossary-proposal button { grid-column: 2; grid-row: 1 / span 2; align-self: center }
+.glossary-proposal mark { background: #ffec96; color: #322a10 }
+.segment:has(.editing:not([hidden])) .glossary-proposal { display: none }
+#tools .toolRow:has([data-filter=terms]) { flex-wrap: wrap }
+.asrStats { display:block; margin-top:4px; font-variant-numeric:tabular-nums }
+.captureOption label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.captureOption input { accent-color: var(--teal); }
+.captureOption label span { font-size: 11px; color: #815623; }
+.captureOption small:not([hidden]) { display: block; margin: 5px auto 0; color: #80501b; max-width: 440px; }
+.captureAlert { color: #85420d; background: #fff5df; padding: 10px 14px; border-radius: 8px; }
+
+.asrOptions, .asrOptions label { display:flex; align-items:center; gap:7px; flex-wrap:wrap }
+.asrOptions { flex-wrap:wrap; gap:7px 18px; margin:10px 0; font-size:12px; color:#365c56 }
+.asrOptions select, .toolRow [data-opt=transcriptMode] { font-size:12px; min-height:30px; padding:4px 7px }
+.asrOptions input, #trackOption input { accent-color:var(--teal) }
+#trackOption { margin:8px auto 0 }
+#trackOption small:not([hidden]) { margin-top:2px; color:#57736e }
+.asrReport { margin:6px 0 10px; font-size:12px; font-variant-numeric:tabular-nums }
+.asrReport summary { font-weight:600; color:var(--teal); cursor:pointer }
+.asrReport > div { margin:8px 0; overflow-x:auto; border:1px solid var(--line); border-radius:9px }
+.asrReport table { width:100%; border-collapse:collapse; white-space:nowrap }
+.asrReport th, .asrReport td { text-align:right; padding:7px 6px }
+.asrReport thead { background:#f1f7f6 }
+.asrReport th:first-child { text-align:left; padding-left:10px }
+.asrReport tr+tr { border-top:1px solid var(--line) }
+.asrReport p { font-size:12px; margin:4px 0 }
+.asrReport small { font-size:11px; font-weight:400; line-height:1.55 }
+.asrRetry { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+#tools .toolRow .dim { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; max-width:19em }
+.asrReport th > small { display:inline; padding-left:4px }
