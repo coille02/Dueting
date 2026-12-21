@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   audio:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 9
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +85,6 @@ jobs:
           set -euo pipefail
           src="$RUNNER_TEMP/Conversion.swift"
           sed '/^@main/,$d' native/ci/SystemAudio.swift > "$src"
-          perl -pi -e 's/let status = c.convert/let status = c.convert/; s/throw Failure\.format/print("Conversion rejected at line", #line); throw Failure.format/g' "$src"
           cat >> "$src" <<'SWIFT'
           @main
           enum TestInput {
@@ -103,7 +102,18 @@ jobs:
                       let input = Input()
                       var frames=0, peak:Float=0
                       while let buffer = out.copyNextSampleBuffer() {
-                          if frames == 0 { print("rate",r,"samples",CMSampleBufferGetNumSamples(buffer),"ASBD", CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(buffer)!)!.pointee) }
+                          let count = CMSampleBufferGetNumSamples(buffer)
+                          print("Input Hz",r,"buffer samples",count,"output so far",frames)
+                          // End-of-file markers contain no input signal.
+                          if count == 0 { print("Empty marker after",frames,"samples"); continue }
+                          guard let desc=CMSampleBufferGetFormatDescription(buffer),
+                                let asbd=CMAudioFormatDescriptionGetStreamBasicDescription(desc)
+                                else {print("Missing format description");throw Failure.format}
+                          if frames == 0 { print("Source",asbd.pointee) }
+                          guard let fm=AVAudioFormat(streamDescription:asbd), (8_000...192_000).contains(fm.sampleRate)
+                                else {print("Unsupported stream format");throw Failure.format}
+                          guard AVAudioPCMBuffer(pcmFormat:fm, frameCapacity:AVAudioFrameCount(count)) != nil
+                                else {print("Buffer allocation failed");throw Failure.format}
                           let pcm=try input.mono(buffer)
                           frames += pcm.count
                           for v in pcm { peak = max(peak,abs(v)) }
