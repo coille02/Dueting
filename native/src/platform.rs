@@ -75,6 +75,19 @@ pub fn open(target: &str) -> Res<()> {
         Err("Finder 또는 브라우저에서 열 수 없습니다.".into())
     }
 }
+pub fn reveal(path: &Path) -> Res<()> {
+    if path.is_absolute()
+        && Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .status()
+            .is_ok_and(|status| status.success())
+    {
+        Ok(())
+    } else {
+        Err("Finder에서 회의 폴더를 표시할 수 없습니다.".into())
+    }
+}
 pub fn remove(path: &Path) -> Res<()> {
     trash::delete(path).map_err(|_| "기록을 휴지통으로 옮기지 못했습니다.".into())
 }

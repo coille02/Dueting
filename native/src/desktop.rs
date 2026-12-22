@@ -18,12 +18,26 @@ impl Bridge {
     }
 }
 #[tauri::command]
-fn dispatch(message: Value, state: tauri::State<'_, Arc<Bridge>>) -> Result<(), ()> {
+fn dispatch(
+    app: tauri::AppHandle,
+    message: Value,
+    state: tauri::State<'_, Arc<Bridge>>,
+) -> Result<(), ()> {
     if s(&message, "action") == "cancel" {
         state.cancel.store(true, Ordering::Release);
         return Ok(());
     }
-    state.pending.fetch_add(1, Ordering::AcqRel);
+    let queued = state.pending.fetch_add(1, Ordering::AcqRel);
+    if history::handles(s(&message, "action"))
+        && (queued > 0 || state.recording.load(Ordering::Acquire))
+    {
+        state.pending.fetch_sub(1, Ordering::AcqRel);
+        let _ = app.emit(
+            "dueting",
+            json!({"type":"warning","message":"녹음이나 진행 중인 작업을 마친 뒤 다시 시도하세요."}),
+        );
+        return Ok(());
+    }
     if state.tx.send(Message::Action(message)).is_err() {
         state.pending.fetch_sub(1, Ordering::AcqRel);
         return Err(());

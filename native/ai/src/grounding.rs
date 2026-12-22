@@ -1,6 +1,6 @@
 //! Local evidence for AI minutes. Neither the model nor its output provides a timestamp.
 use crate::{
-    quantities::{compare_measurements, Measurements, Quantities},
+    quantities::{compare_measurements, mentions_subject, subject_word, Measurements, Quantities},
     Safe,
 };
 use regex::Regex;
@@ -9,11 +9,11 @@ use std::{collections::HashMap, sync::LazyLock};
 
 pub(super) const CHECK: &str = "〔원문 대조 필요〕";
 
-static ACTION: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?:[미불]\s*)?(?:승인|결재|결제|체결|배포|입금|출금|지급|송금|환불|이체|완료|반영|",
+        r"(?:[미불]\s*)?(?:승인|결재|결제|체결|합의|결정|의결|채택|배포|입금|출금|지급|송금|환불|이체|완료|반영|",
         r"매수|매도|차단|해제|허용|실행|확정|집행|등록|증설|변경)|인상|인하|동결|거부|거절|반려|부결|가결|",
-        r"취소|중단|금지|보류|유보|연기|철회|폐기|반대|정정|불가|불허|실패|성공|필수|선택",
+        r"취소|중단|금지|보류|유보|연기|철회|번복|폐기|반대|정정|불가|불허|실패|성공|필수|선택",
     ))
     .unwrap()
 });
@@ -21,10 +21,36 @@ static MODIFIER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"않|없|아니|아닌|아님|아닙|못|말아|말자|지\s*(?:마|맙|말)|\b안(?:\s|했|됩|돼|하)|",
         r"예정|제안|미정|검토|요청|대기|계획|전입니다|전이|전$|기\s*전|",
-        r"필요|여부|해야|[할될을]\s*(?:것|겁니다|거예요)|할까요|할지|합니까|[?？]",
+        r"가능성|필요|여부|해야|[할될을]\s*(?:것|겁니다|거예요)|할까요|할지|합니까|[?？]",
     ))
     .unwrap()
 });
+
+static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|[.。!！,，\n])\s*(?:단|다만)(?:\s|[,，])|",
+        r"(?:(?:하|되|으|다|라|나|오|보|가|주|지|리|이|려)면|경우|때(?:에만|만|에는)?|[아어여해돼]야|야만|",
+        r"조건부(?:로)?|조건으로|전제로|한해(?:서)?|(?:통과|완료|성공|충족|확인)\s*시)",
+        r"(?:요|에만|에는|에)?(?:\s|[,，.。]|$)"
+    ))
+    .unwrap()
+});
+static WITHDRAWAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:(?:방금|앞서|앞선|이전|그|해당|아까)\s*)*(?:(?:승인|결정)(?:\s*건)?)?(?:은|는|을|를|이|가)?\s*",
+        r"(?:철회|취소|번복)(?:하기로\s*(?:(?:결정|합의)\s*)?)?",
+        r"(?:(?:하였|되었|했|됐)(?:습니다|다|음|어요)|합니다|됩니다|하겠습니다|한다|함|할게요)?$"
+    ))
+    .unwrap()
+});
+
+fn ends_in_condition(text: &str) -> bool {
+    let text = text.trim_end();
+    CONDITION
+        .find_iter(text)
+        .last()
+        .is_some_and(|m| m.end() == text.len())
+}
 
 fn clauses(text: &str) -> impl Iterator<Item = &str> {
     // Keep thousands separators and decimal points inside the same quote.
@@ -35,6 +61,33 @@ fn clauses(text: &str) -> impl Iterator<Item = &str> {
             if matches!(separator, "," | ".")
                 && text[..end].ends_with(|c: char| c.is_ascii_digit())
                 && text[end + 1..].starts_with(|c: char| c.is_ascii_digit())
+            {
+                return None;
+            }
+            let comma = matches!(separator, "," | "，");
+            if (comma || separator == "\n") && ends_in_condition(&text[start..end]) {
+                return None;
+            }
+            let next = text[end + separator.len()..].trim_start();
+            // Keep a trailing qualification with the statement it limits, even across rows.
+            if ["단", "다만"].iter().any(|word| {
+                next.strip_prefix(word).is_some_and(|rest| {
+                    rest.starts_with([',', '，']) || rest.starts_with(char::is_whitespace)
+                })
+            }) || (comma
+                && matches!(
+                    text[start..end].split_whitespace().next_back(),
+                    Some("단" | "다만")
+                ))
+            {
+                return None;
+            }
+            if comma
+                && ends_in_condition(
+                    next.split([',', '，', '.', '。', '\n', '!', '?'])
+                        .next()
+                        .unwrap_or_default(),
+                )
             {
                 return None;
             }
@@ -70,6 +123,12 @@ fn actions(clause: &str) -> Vec<String> {
     words
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum MeetingDetail {
+    Time,
+    Attendee,
+}
+
 pub(super) struct Evidence<'a> {
     pub numbers: Quantities<'a>,
     meanings: HashMap<Vec<String>, Vec<&'a str>>,
@@ -77,8 +136,11 @@ pub(super) struct Evidence<'a> {
 
 impl<'a> Evidence<'a> {
     pub fn new(source: &'a str) -> Self {
-        let mut meanings = HashMap::<_, Vec<_>>::new();
+        let mut meanings = HashMap::<Vec<String>, Vec<_>>::new();
         for clause in clauses(source) {
+            if WITHDRAWAL.is_match(clause) {
+                meanings.retain(|cues, _| !cues.iter().any(|c| c == "승인"));
+            }
             let cues = actions(clause);
             if cues.is_empty() {
                 continue;
@@ -109,22 +171,91 @@ impl<'a> Evidence<'a> {
         !self.meanings.is_empty()
     }
 
+    pub fn meeting_detail(&self, text: &str, detail: MeetingDetail) -> bool {
+        static OTHER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:다음|차기|지난|이전|향후|내일|추후|예정|불참|미참석|결석|취소|미정|아닙|아니|아님|아닌|제외|않|못|[?？])").unwrap()
+        });
+        static TIME: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:일시|회의\s*(?:시간|날짜|일자)?)(?:는|은|이|가)?\s*[:：]?\s*$").unwrap()
+        });
+        static ROSTER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:참석자|참여자)(?:는|은|이|가)?\s*[:：]?\s*(?:[\p{L}\d]+\s*[,，·]\s*)*$")
+                .unwrap()
+        });
+        static PRESENT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:\s*(?:님|씨))?(?:은|는|이|가|께서)?\s*(?:오늘\s*)?참석(?:했습니다|하셨습니다|합니다|하였습니다|$)").unwrap()
+        });
+        static NAME_END: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^(?:$|[\s,，·]|입니다|이에요|예요|님|씨)").unwrap());
+        let breaks = ['\n', '.', '。', '!', '！', ';'];
+        self.numbers.literal_contexts(text).any(|(head, tail)| {
+            let before = head.rsplit(breaks).next().unwrap_or_default();
+            let after = tail.split(breaks).next().unwrap_or_default();
+            if OTHER.is_match(before) || OTHER.is_match(after) || OTHER.is_match(text) {
+                return false;
+            }
+            match detail {
+                MeetingDetail::Time => {
+                    TIME.is_match(before)
+                        || after.trim_start().starts_with("참석자")
+                        || after.trim_start().starts_with("시작")
+                }
+                MeetingDetail::Attendee => {
+                    (ROSTER.is_match(before) && NAME_END.is_match(after))
+                        || (!before.ends_with(char::is_alphanumeric) && PRESENT.is_match(after))
+                }
+            }
+        })
+    }
+
+    pub fn supports_topic(&self, text: &str) -> bool {
+        static TOPIC: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(.+)\s+(실행|반영)(?:\s*(?:가능성|여부|가능 여부|방안))?(?:\s*(?:논의|검토))?[.。]?$").unwrap()
+        });
+        let Some(parts) = TOPIC.captures(text) else {
+            return false;
+        };
+        let subject = parts[1].trim_end_matches(['을', '를', '의', '이', '가', '은', '는']);
+        if subject.chars().count() < 2
+            || ACTION.is_match(subject)
+            || MODIFIER.is_match(subject)
+            || Quantities::has_values(text)
+        {
+            return false;
+        }
+        self.meanings
+            .values()
+            .flatten()
+            .any(|clause| clause.contains(subject) && clause.contains(&parts[2]))
+    }
+
     pub fn supports_actions(&self, text: &str) -> bool {
         let single = clauses(text).filter(|c| ACTION.is_match(c)).take(2).count() == 1;
         clauses(text).all(|clause| {
-            let Some(action) = ACTION.find(clause) else {
+            let Some(action) = ACTION.find_iter(clause).last() else {
                 return true;
             };
             let Some(matches) = self.meanings.get(&actions(clause)) else {
                 return false;
             };
-            // "청구서 미결재, 예산 결재" does not substantiate "청구서 결재".
-            let subject = clause[..action.start()]
+            let label = text
+                .split_once(clause)
+                .and_then(|(head, _)| head.trim_end().strip_suffix([',', '，']))
+                .and_then(|head| clauses(head).last())
+                .filter(|head| !ACTION.is_match(head))
+                .unwrap_or_default();
+            static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"^\s*(?:(?:대상|사항|안건)(?:은|는|이|가)?\s*[:：]?|[:：])\s*").unwrap()
+            });
+            let suffix = &clause[action.end()..];
+            let target = TARGET.find(suffix).map_or("", |m| &suffix[m.end()..]);
+            let subjects: Vec<_> = label
                 .split_whitespace()
-                .next_back()
-                .unwrap_or_default()
-                .trim_end_matches(['을', '를', '의', '이', '가', '은', '는']);
-            let named = subject.chars().count() >= 2 && self.numbers.contains_literal(subject);
+                .chain(clause[..action.start()].split_whitespace())
+                .chain(target.split_whitespace())
+                .map(subject_word)
+                .filter(|word| !word.is_empty() && !Quantities::has_values(word))
+                .collect();
             // A matching transaction, name and amount must occur together.
             // A comma cannot disconnect "입금, 1만원" from its one transaction.
             let local_amount = Quantities::has_values(clause);
@@ -135,11 +266,37 @@ impl<'a> Evidence<'a> {
             };
             let measured = local_amount || (claim != clause && Quantities::has_values(claim));
             matches.iter().any(|source| {
-                (!named || source.contains(subject))
+                (!CONDITION.is_match(source) || *source == clause)
+                    && subjects
+                        .iter()
+                        .all(|subject| mentions_subject(source, subject))
                     && (!measured || Quantities::new(source).supports(claim))
             })
         })
     }
+}
+
+pub(super) fn candidates(rows: &[Value], item: &str) -> Vec<usize> {
+    let terms: Vec<_> = item
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.trim_end_matches(['을', '를', '의', '이', '가', '은', '는']))
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+    let mut matches: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            let source = row["text"].as_str()?;
+            let score = if source.contains(item) {
+                usize::MAX
+            } else {
+                terms.iter().filter(|term| source.contains(**term)).count()
+            };
+            (score > 0).then_some((std::cmp::Reverse(score), i))
+        })
+        .collect();
+    matches.sort_unstable();
+    matches.into_iter().take(3).map(|(_, i)| i).collect()
 }
 
 pub(super) enum Citation {
@@ -162,6 +319,57 @@ impl Citation {
     }
 }
 
+static TENTATIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"[?？]|제안|미정|예정|철회|번복|유동적|불확실|가능성|잠정|추정|권고|희망|검토 중|",
+        r"어떨|어떻|건데|같습|같아|같다|듯|고\s*싶|면\s*좋|[할될을]\s*수\s*있|",
+        r"(?:까|가요|나요|다면|라면|하자|보자|합시다|하죠|하세요|어때요|지요|거예요)[.。]?$|",
+        r"(?:미|불)\s*(?:승인|확정|결정)"
+    ))
+    .unwrap()
+});
+
+pub(super) fn tentative(text: &str) -> bool {
+    CONDITION.is_match(text) || TENTATIVE.is_match(status(text))
+}
+
+fn confirmed(text: &str) -> bool {
+    static DECISION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:승인|보류|결정|합의|의결|채택|확정|가결|부결|거절|기각|반려|유보|연기|중단|금지|허용|폐기|기로)\s*",
+            r"(?:(?:하였|되었|했|됐)(?:습니다|다|음|어요)|합니다|됩니다|이다|입니다|한다|함|임|됨)?$"
+        )).unwrap()
+    });
+    let text = status(text);
+    !MODIFIER.is_match(text) && !tentative(text) && DECISION.is_match(text)
+}
+
+pub(super) enum Decision {
+    Confirmed(String),
+    Open(String),
+    Unsupported,
+}
+
+pub(super) fn decision(rows: &[Value], item: &str) -> Decision {
+    let quote = item.trim_end_matches(['.', '。']).trim_end();
+    let citation = cite(rows, item, "", "");
+    if matches!(citation, Citation::Superseded) {
+        return Decision::Open(format!("이후 변경 가능성 · {}", citation.annotate(item)));
+    }
+    let mut sources = rows
+        .iter()
+        .filter_map(|r| r["text"].as_str())
+        .flat_map(clauses)
+        .filter(|c| c.contains(quote));
+    if matches!(citation, Citation::At(_)) && confirmed(quote) && sources.all(confirmed) {
+        return Decision::Confirmed(citation.annotate(item));
+    }
+    if (tentative(quote) || MODIFIER.is_match(status(quote))) && sources.any(|c| c == quote) {
+        return Decision::Open(excerpt(rows, item).annotate(item));
+    }
+    Decision::Unsupported
+}
+
 fn topic_changed(topic: &str, later: &str) -> bool {
     if !ACTION.is_match(later) && !MODIFIER.is_match(later) && !later.contains("미루") {
         return false;
@@ -170,10 +378,23 @@ fn topic_changed(topic: &str, later: &str) -> bool {
     // no topic at all in short phrases such as "배포 승인".
     let common = topic.split(|c: char| !c.is_alphanumeric()).any(|word| {
         let word = word.trim_end_matches(['을', '를', '의', '이', '가', '은', '는']);
-        if matches!(
-            word,
-            "승인" | "확정" | "보류" | "취소" | "거절" | "완료" | "수수료" | "금액"
-        ) {
+        if [
+            "승인", "확정", "보류", "취소", "거절", "완료", "결정", "합의",
+        ]
+        .iter()
+        .any(|v| word.starts_with(v))
+            || matches!(
+                word,
+                "수수료"
+                    | "금액"
+                    | "했습니다"
+                    | "하였습니다"
+                    | "합니다"
+                    | "하기로"
+                    | "했다"
+                    | "한다"
+            )
+        {
             return false;
         }
         word.chars().count() >= 2 && later.contains(word)
@@ -183,13 +404,15 @@ fn topic_changed(topic: &str, later: &str) -> bool {
         "방금",
         "앞선",
         "이전 결정",
+        "그 결정",
+        "그 안건",
         "정정합니다",
         "최종적으로",
         "하지만",
     ]
     .iter()
     .any(|p| later.trim_start().starts_with(p));
-    (common || reversal)
+    (common || (reversal && (ACTION.is_match(topic) || confirmed(topic))))
         && (actions(topic) != actions(later)
             || MODIFIER.is_match(topic) != MODIFIER.is_match(later)
             || matches!(compare_measurements(topic, later), Measurements::Different))
@@ -212,7 +435,57 @@ pub(super) fn transcript(rows: &[Value]) -> Safe<String> {
 // owner, deadline or second speaker requires the listener to resolve the row.
 pub(super) fn cite(rows: &[Value], item: &str, owner: &str, due: &str) -> Citation {
     let quote = item.trim_end_matches(['.', '。']).trim_end();
-    if quote.is_empty() || (owner.is_empty() && due.is_empty() && MODIFIER.is_match(quote)) {
+    if owner.is_empty() && due.is_empty() && MODIFIER.is_match(status(quote)) {
+        return Citation::Unverified;
+    }
+    locate(rows, quote, owner, due, false)
+}
+
+pub(super) fn excerpt(rows: &[Value], item: &str) -> Citation {
+    let quote = item.trim_end_matches(['.', '。']).trim_end();
+    let whole = MODIFIER.is_match(status(quote)) || tentative(quote);
+    match locate(rows, quote, "", "", whole) {
+        Citation::Superseded
+            if !ACTION.is_match(quote) && !confirmed(quote) && !Quantities::has_values(quote) =>
+        {
+            Citation::Unverified
+        }
+        citation => citation,
+    }
+}
+
+fn identifies_owner(clause: &str, owner: &str, work: &str) -> bool {
+    static ACTOR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^\s*(?:(?:님|씨|(?:사원|주임|대리|과장|차장|부장|팀장|실장|매니저)님?)\s*)?",
+            r"(?:이|가|은|는|께서|에서|담당)(?:\s|$)"
+        ))
+        .unwrap()
+    });
+    static OTHER_ACTOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\S+(?:이|가|은|는|께서)(?:\s|$)").unwrap());
+    let Some((head, _)) = clause.split_once(work) else {
+        return false;
+    };
+    let context = &clause[..head.len() + work.len()];
+    context.match_indices(owner).any(|(start, _)| {
+        let prefix = &context[..start];
+        let suffix = &context[start + owner.len()..];
+        let earlier_actor = OTHER_ACTOR.is_match(prefix)
+            && !prefix.trim_end().ends_with("도록")
+            && !prefix.trim_end().ends_with('게');
+        !earlier_actor
+            && !prefix.ends_with(char::is_alphanumeric)
+            && (ACTOR
+                .find(suffix)
+                .is_some_and(|m| !OTHER_ACTOR.is_match(&suffix[m.end()..]))
+                || (prefix.trim_end().ends_with("담당자")
+                    && (suffix.is_empty() || suffix.trim_start().starts_with(work))))
+    })
+}
+
+fn locate(rows: &[Value], quote: &str, owner: &str, due: &str, whole: bool) -> Citation {
+    if quote.is_empty() {
         return Citation::Unverified;
     }
     let mut matching = rows.iter().enumerate().filter(|(_, row)| {
@@ -222,6 +495,7 @@ pub(super) fn cite(rows: &[Value], item: &str, owner: &str, due: &str) -> Citati
         }
         clauses(text).any(|clause| {
             if !clause.contains(quote)
+                || (whole && clause != quote)
                 || actions(clause) != actions(quote)
                 || MODIFIER.is_match(status(clause)) != MODIFIER.is_match(status(quote))
             {
@@ -230,10 +504,7 @@ pub(super) fn cite(rows: &[Value], item: &str, owner: &str, due: &str) -> Citati
             let amounts = Quantities::new(clause);
             amounts.contains_literal(quote)
                 && (due.is_empty() || amounts.contains_deadline(due))
-                && (owner.is_empty()
-                    || clause
-                        .match_indices(owner)
-                        .any(|(i, _)| !clause[..i].ends_with(char::is_alphanumeric)))
+                && (owner.is_empty() || identifies_owner(clause, owner, quote))
         })
     });
     let Some((index, row)) = matching.next() else {

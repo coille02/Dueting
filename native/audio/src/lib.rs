@@ -252,6 +252,31 @@ fn permission(ctl: &Control) -> Result<(), String> {
     Err(CANCEL.into())
 }
 
+fn device_name(device: &cpal::Device) -> Option<String> {
+    let name = device.description().ok()?.name().trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+pub fn default_input_name() -> Option<String> {
+    device_name(&cpal::default_host().default_input_device()?)
+}
+
+fn active_mic_mode() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_av_foundation::{AVCaptureDevice, AVCaptureMicrophoneMode as Mode};
+        // SAFETY: This read-only class property exists from macOS 12. Dueting requires 15.
+        match unsafe { AVCaptureDevice::activeMicrophoneMode() } {
+            Mode::Standard => Some("standard"),
+            Mode::VoiceIsolation => Some("voiceIsolation"),
+            Mode::WideSpectrum => Some("wideSpectrum"),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     permission(ctl)?;
@@ -259,6 +284,7 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
         return Err(CANCEL.into());
     }
     let device = cpal::default_host().default_input_device().ok_or(MIC)?;
+    let input_name = device_name(&device);
     let config = device.default_input_config().map_err(|_| MIC)?.config();
     let channels = config.channels as usize;
     let rate = config.sample_rate;
@@ -366,6 +392,8 @@ fn record(target: &Path, emit: &Emit, ctl: &Arc<Control>) -> Result<(), String> 
             };
             emit(
                 json!({"type": "recording", "paused": paused, "level": level,
+                        "inputDevice": input_name, "micLevel": (!paused && count > 0).then_some(level),
+                        "micMode": active_mic_mode(),
                         "seconds": frames as f64 / f64::from(rate),
                         "silenceSeconds":quiet.frames / u64::from(rate), "diskSeconds":disk}),
             );

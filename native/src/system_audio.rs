@@ -162,7 +162,7 @@ mod tests {
             &script,
             r#"#!/bin/sh
 [ "$#" = 1 ] || exit 3
-echo '{"type":"recording","seconds":1,"level":0.5}'
+echo '{"type":"recording","seconds":1,"level":0.5,"micLevel":0.0,"systemLevel":0.8,"inputDevice":"USB Mic"}'
 read -r cmd
 [ "$cmd" = pause ] || exit 4
 read -r cmd
@@ -180,6 +180,10 @@ read -r cmd
         let event = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(event["systemAudio"], true);
         assert_eq!(event["separateTracks"], false);
+        assert_eq!(event["inputDevice"], "USB Mic");
+        assert!(event["diskSeconds"].is_u64());
+        assert_eq!(event["micLevel"], 0.0);
+        assert_eq!(event["systemLevel"], 0.8);
         assert!(helper.active());
         helper.pause().unwrap();
         helper.finish().unwrap();

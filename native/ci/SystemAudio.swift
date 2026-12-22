@@ -28,9 +28,6 @@ private final class Wave {
     private let path: String
     private let file: FileHandle
     private(set) var frames = 0
-    private var energy = 0.0
-    private var measured = 0
-    private(set) var quiet = 0
 
     init(_ path: String) throws {
         let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
@@ -77,20 +74,10 @@ private final class Wave {
             let sample = value(frame)
             guard sample.isFinite else { throw Failure.format }
             let x = max(-1, min(1, Double(sample)))
-            energy += x * x
             pcm.append(Int16(clamping: Int((x * 32768).rounded())).littleEndian)
         }
         try file.write(contentsOf: pcm.withUnsafeBytes { Data($0) })
         frames += samples.count
-        measured += samples.count
-    }
-
-    func meter(paused: Bool) -> Double {
-        let power = energy / Double(max(1, measured))
-        quiet = paused || power >= 1e-6 ? 0 : quiet + measured
-        energy = 0
-        measured = 0
-        return paused ? 0 : max(0, min(1, 1 + 10 * log10(max(power, 1e-10)) / 55))
     }
 
     func close() throws {
@@ -100,11 +87,35 @@ private final class Wave {
     }
 }
 
+private struct Meter {
+    private var energy = 0.0
+    private var measured = 0
+    private(set) var quiet = 0
+
+    mutating func add(_ sample: Float) {
+        let x = max(-1, min(1, Double(sample)))
+        energy += x * x
+        measured += 1
+    }
+
+    mutating func read(paused: Bool) -> Double? {
+        let available = !paused && measured > 0
+        let power = energy / Double(max(1, measured))
+        quiet = paused || power >= 1e-6 ? 0 : quiet + measured
+        energy = 0
+        measured = 0
+        return available ? max(0, min(1, 1 + 10 * log10(max(power, 1e-10)) / 55)) : nil
+    }
+}
+
 // Commit the identical span to every output. Optional tracks keep full input
 // amplitude. The normal transcription WAV retains the original 50/50 mix.
 private final class Tracks {
     private let files: [Wave]
+    private var mixMeter = Meter()
+    private var sources = [Meter(), Meter()]
     private var quietNotified = Set<Int>()
+    var quiet: Int { mixMeter.quiet }
     var mixed: Wave { files[0] }
 
     init(_ path: String, separate: Bool) throws {
@@ -124,30 +135,38 @@ private final class Tracks {
     }
 
     func append(_ frames: ArraySlice<Frame>) throws {
-        try mixed.append(frames) { $0.x * 0.5 + $0.y * 0.5 }
+        try mixed.append(frames) { frame in
+            let mix = frame.x * 0.5 + frame.y * 0.5
+            mixMeter.add(mix)
+            sources[0].add(frame.x)
+            sources[1].add(frame.y)
+            return mix
+        }
         if files.count == 3 {
             try files[1].append(frames) { $0.x }
             try files[2].append(frames) { $0.y }
         }
     }
 
-    func meter(paused: Bool, report: (String) -> Void = warn) -> Double {
+    func meter(paused: Bool, report: (String) -> Void = warn)
+        -> (mixed: Double?, system: Double?, mic: Double?) {
         let threshold = 30 * rate
-        let wasQuiet = mixed.quiet >= threshold
-        let level = mixed.meter(paused: paused)
-        if !wasQuiet && mixed.quiet >= threshold {
+        let wasQuiet = quiet >= threshold
+        let level = mixMeter.read(paused: paused)
+        let system = sources[0].read(paused: paused)
+        let mic = sources[1].read(paused: paused)
+        if !wasQuiet && quiet >= threshold {
             report("30초 이상 입력 소리가 매우 작습니다. 음소거와 재생 장치를 확인하세요.")
         }
         // One source can mask a muted input in the combined meter.
-        for i in 1..<files.count {
-            _ = files[i].meter(paused: paused)
-            if files[i].quiet == 0 { quietNotified.remove(i) }
-            if mixed.quiet < threshold && files[i].quiet >= threshold && quietNotified.insert(i).inserted {
-                report(i == 1 ? "Mac 소리가 30초 이상 매우 작습니다. 원격 발언이 있다면 출력을 확인하세요."
+        for i in sources.indices {
+            if sources[i].quiet == 0 { quietNotified.remove(i) }
+            if quiet < threshold && sources[i].quiet >= threshold && quietNotified.insert(i).inserted {
+                report(i == 0 ? "Mac 소리가 30초 이상 매우 작습니다. 원격 발언이 있다면 출력을 확인하세요."
                     : "마이크 소리가 30초 이상 매우 작습니다. 발언 중이라면 음소거를 확인하세요.")
             }
         }
-        return level
+        return (level, system, mic)
     }
 
     func checkpoint() throws {
@@ -329,6 +348,7 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let target: String
     private let separate: Bool
     private var stream: SCStream?
+    private var inputDevice: String?
     private var timer: DispatchSourceTimer?
     private var inputs = [Input(), Input()]
     private var mixer = Mixer()
@@ -337,7 +357,6 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var ending = false
     private var beat = Date()
     private var checkpoint = Date.distantPast
-    private var disk: Int?
     private var diskWarning = false
 
     init(target: String, separate: Bool) {
@@ -360,6 +379,9 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard let display = content.displays.first else { throw Failure.permission }
                 let config = SCStreamConfiguration()
+                let microphone = AVCaptureDevice.default(for: .audio)
+                config.microphoneCaptureDeviceID = microphone?.uniqueID
+                let name = microphone?.localizedName
                 config.captureMicrophone = true
                 config.capturesAudio = true
                 config.excludesCurrentProcessAudio = true
@@ -369,7 +391,10 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 let capture = SCStream(filter: filter, configuration: config, delegate: self)
                 try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
                 try capture.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
-                queue.async { self.stream = capture }
+                queue.async {
+                    self.inputDevice = name
+                    self.stream = capture
+                }
                 try await capture.startCapture()
                 queue.async { self.watch() }
             } catch { queue.async { self.end(.permission) } }
@@ -403,19 +428,26 @@ private final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             if let stats = try? FileManager.default.attributesOfFileSystem(forPath: folder),
                let free = stats[.systemFreeSize] as? NSNumber {
                 let seconds = max(0, free.intValue - 64 * 1024 * 1024) / (2 * rate * (separate ? 3 : 1))
-                disk = seconds
                 if seconds == 0 { end(.disk); return }
                 if !diskWarning && seconds <= 600 { warn("녹음 가능한 저장 공간이 약 10분 이하입니다.") }
                 diskWarning = seconds <= 600
             }
         }
-        let level = wave?.meter(paused: paused) ?? 0
+        let levels = wave?.meter(paused: paused)
         var event: [String: Any] = [
             "type":"recording", "seconds":Double(wave?.mixed.frames ?? 0) / Double(rate),
-            "level":level, "paused":paused, "systemAudio":true, "separateTracks":separate,
-            "silenceSeconds":(wave?.mixed.quiet ?? 0) / rate
+            "level":levels?.mixed ?? 0, "paused":paused, "systemAudio":true, "separateTracks":separate,
+            "silenceSeconds":(wave?.quiet ?? 0) / rate
         ]
-        if let disk = disk { event["diskSeconds"] = disk }
+        if let name = inputDevice { event["inputDevice"] = name }
+        switch AVCaptureDevice.activeMicrophoneMode {
+        case .standard: event["micMode"] = "standard"
+        case .voiceIsolation: event["micMode"] = "voiceIsolation"
+        case .wideSpectrum: event["micMode"] = "wideSpectrum"
+        @unknown default: break
+        }
+        if let mic = levels?.mic { event["micLevel"] = mic }
+        if let system = levels?.system { event["systemLevel"] = system }
         emit(event)
     }
 
@@ -550,8 +582,13 @@ enum SystemAudio {
         try mixer.put([0.5,0.5], from: 0, at: 100, into: single)
         try mixer.put([0.5,0.5], from: 1, at: 100, into: single)
         try mixer.drain(into: single)
+        guard single.meter(paused: true).mic == nil else { throw Failure.format }
+        try single.append([Frame(0.5, 0)][...])
+        let systemOnly = single.meter(paused: false)
+        guard systemOnly.mic == 0, let active = systemOnly.system, active > 0.8,
+              single.meter(paused: false).system == nil else { throw Failure.format }
         try single.close()
-        try check(main, [16384,16384])
+        try check(main, [16384,16384,8192])
         guard !fm.fileExists(atPath: system.path), !fm.fileExists(atPath: mic.path)
         else { throw Failure.format }
         try fm.removeItem(at: main)
@@ -569,6 +606,9 @@ enum SystemAudio {
         try mixer.put([-0.5, -0.5, -0.5, -0.5], from: 1, at: 102, into: wave)
         try mixer.drain(into: wave)
         try wave.checkpoint()
+        let levels = wave.meter(paused: false)
+        guard let micLevel = levels.mic, let mixedLevel = levels.mixed,
+              levels.system == micLevel, micLevel > mixedLevel else { throw Failure.format }
         try check(main, [8192,8192,0,0,-8192,-8192])
         try check(system, [16384,16384,16384,16384,0,0])
         try check(mic, [0,0,-16384,-16384,-16384,-16384])

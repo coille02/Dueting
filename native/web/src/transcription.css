@@ -30,17 +30,14 @@
 .candidates.solo { grid-template-columns: 1fr }
 .modeSelect { max-width: 12em; font-size: 12px; min-height: 30px; padding: 4px 7px }
 #home .config .modelPair { margin: 9px 0 12px }
-@media (max-height:710px) {
-  #home #illustration { display: none }
-}
-@media (max-height:840px) {
+@media (max-height:980px) {
   #home { gap: 18px; padding-block: 18px }
   #illustration { width: min(80%, 340px); margin-bottom: 8px }
   .actions { margin: 16px 0 10px }
 }
 
 @media (max-height:610px) {
-  #home { gap: 10px; padding-block: 10px }
+  #home { gap: 8px; padding-block: 6px }
   .modeChoices label { padding-block: 6px }
 }
 
@@ -63,18 +60,44 @@
 .segment:has(.editing:not([hidden])) .glossary-proposal { display: none }
 #tools .toolRow:has([data-filter=terms]) { flex-wrap: wrap }
 .asrStats { display:block; margin-top:4px; font-variant-numeric:tabular-nums }
-.captureOption label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-.captureOption input { accent-color: var(--teal); }
-.captureOption label span { font-size: 11px; color: #815623; }
-.captureOption small:not([hidden]) { display: block; margin: 5px auto 0; color: #80501b; max-width: 440px; }
+.captureOption { max-width: 654px; margin: 14px auto 0; font-size: 13px; color: #405957; word-break: keep-all }
+.captureOption label { display: flex; align-items: center; gap: 6px; cursor: pointer }
+.captureOption input { accent-color: var(--teal); margin: 0 }
+.captureModes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px }
+.captureModes label { text-align: left; border: 1px solid var(--line); border-radius: 12px; padding: 10px 16px; gap: 11px; font-size: 14px }
+.captureModes label:hover { border-color: #97bdb6 }
+.captureModes label:has(:checked) { color: var(--dark); background: var(--light); border-color: var(--teal) }
+.captureModes small { margin-top: 0; color: #506864 }
+.deviceInfo { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 3px 8px; margin: 9px auto 4px; font-size: 12px }
+.deviceInfo b, #recordMic { margin-left: 4px; overflow-wrap: anywhere }
+.deviceInfo button { padding: 2px 6px; min-height: 24px; margin-right: 10px; color: var(--dark) }
+.captureOutput { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px 14px; margin-top: 5px }
+#captureFiles { color: var(--dark); font-weight: 600 }
+.captureOption .consent { margin-top: 3px; font-size: 12px; color: #80501b }
+.captureInputs { max-width: 455px; margin: 0 auto; font-size: 13px; color: #405957 }
+.captureInputs > div + div { display: flex; align-items: center; gap: 12px; margin-top: 9px; text-align: left }
+.captureInputs span:first-child { width: 64px }
+.captureInputs meter, .captureInputs span:last-child { flex: 1; height: 20px }
+.captureInputs meter::-webkit-meter-optimum-value { background: var(--teal) }
+#systemLevel::-webkit-meter-optimum-value { background: #6966ba }
+@media (max-height: 800px) {
+  #home #illustration { display: none }
+  #home .actions { margin: 12px 0 0 }
+}
+@media (max-height: 610px) {
+  #home h1 { display: none }
+  #home .actions { margin-top: 8px }
+  #home .big { min-height: 40px }
+  .captureOption { margin-top: 0 }
+  .captureModes label { padding-block: 6px }
+  .deviceInfo { margin-top: 6px }
+}
 .captureAlert { color: #85420d; background: #fff5df; padding: 10px 14px; border-radius: 8px; }
 
 .asrOptions, .asrOptions label { display:flex; align-items:center; gap:7px; flex-wrap:wrap }
 .asrOptions { flex-wrap:wrap; gap:7px 18px; margin:10px 0; font-size:12px; color:#365c56 }
 .asrOptions select, .toolRow [data-opt=transcriptMode] { font-size:12px; min-height:30px; padding:4px 7px }
-.asrOptions input, #trackOption input { accent-color:var(--teal) }
-#trackOption { margin:8px auto 0 }
-#trackOption small:not([hidden]) { margin-top:2px; color:#57736e }
+.asrOptions input { accent-color:var(--teal) }
 .asrReport { margin:6px 0 10px; font-size:12px; font-variant-numeric:tabular-nums }
 .asrReport summary { font-weight:600; color:var(--teal); cursor:pointer }
 .asrReport > div { margin:8px 0; overflow-x:auto; border:1px solid var(--line); border-radius:9px }

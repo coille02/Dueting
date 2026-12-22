@@ -43,9 +43,11 @@ export default defineConfig({
       }, app)
       return `export function mount(native, qualities, ModelList, archived) {
         ${read('documents.js')}
+        ${read('minutes-review.js')}
         ${read('publishing.js')}
         ${read('speakers.js')}
         ${read('governance.js')}
+        ${read('history.js')}
         ${read('comparison.js')}
         ${read('transcription.js')}
         ${controllerSource}

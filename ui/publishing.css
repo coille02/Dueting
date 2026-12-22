@@ -39,3 +39,18 @@
 #wikiPaper b{font-size:12px;color:var(--teal)}
 #issueSummary{margin-bottom:9px}
 @media(min-height:870px){#wikiPaper,#issueBody{height:clamp(420px,calc(94vh - 400px),595px)}}
+
+#minutesReview,#sourceHint{margin-top:8px}
+#minutesReview{font-size:13px;color:#6f4616;background:#fff6e5;border-radius:9px;padding:10px 14px;overflow-wrap:anywhere}
+#minutesDialog summary{cursor:pointer;font-weight:650}
+.reviewList{overflow:auto;max-height:clamp(102px,23vh,210px);overscroll-behavior:contain}
+.reviewRow{padding:8px 0;white-space:normal}
+.reviewRow+.reviewRow{border-top:1px solid #334b461f}
+.reviewRow>b{display:block}
+.reviewRow>button{margin:6px 6px 0 0}
+.sourceLine{display:flex;align-items:baseline;gap:10px;padding-top:4px;color:var(--ink)}
+.sourceLine button{flex-shrink:0;font-variant-numeric:tabular-nums;color:var(--dark)}
+.sourceLine span{min-width:0;white-space:pre-wrap}
+#draftHint[role]{border-radius:7px;padding:6px 10px;margin-top:7px;font-size:13px}
+#draftHint[role=status]{background:var(--light);color:var(--dark)}
+#minutesDialog .modalBody:has(#minutesReview:not([hidden])) .editorGrid textarea{height:clamp(155px,calc(60vh - 248px),350px)}

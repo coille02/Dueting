@@ -111,7 +111,7 @@ def run():
         ]:
             page.fill("#instruction", request)
             go(action)
-            expect(action, id=sid, instruction=request,
+            expect(action, id=sid, instruction=request, sourceVersion="v3",
                    **({"value": before} if action == "minutesRevise" else {}))
             send("busy", job=action)
             send("draft", id=sid, minutes=after)
@@ -233,6 +233,7 @@ def run():
         page.select_option("#sourceKind","minutes")
         page.fill("#documentText","## 결정 사항\n- 배포 보류 〔근거 00:00:00〕")
         assert page.is_hidden("[data-go=quickPublish]")
+        page.locator("#sourceHint summary").click()
         page.locator("#sourceHint button").first.click()
         expect("play", start=0,end=10)
         go("previewWiki")

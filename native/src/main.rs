@@ -1,5 +1,6 @@
 use dueting_audio::{Audio, Emit};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -16,6 +17,7 @@ mod comparison;
 mod documents;
 mod transcription;
 mod governance;
+mod history;
 mod privacy;
 mod speakers;
 #[cfg(any(test, target_os = "macos"))]
@@ -79,6 +81,8 @@ fn merge_fields(mut defaults: Value, src: &Value) -> Value {
 struct Controller {
     home: PathBuf,
     current: Value,
+    session_digest: std::cell::Cell<Option<[u8; 32]>>,
+    retry_version: Option<String>,
     opts: Value,
     profiles: Value,
     jira: Value,
@@ -102,6 +106,8 @@ impl Controller {
         let mut ctl = Self {
             home,
             current: json!({}),
+            session_digest: std::cell::Cell::new(None),
+            retry_version: None,
             opts: merge_fields(llm::defaults(), &saved["opts"]),
             profiles: if saved["profiles"].is_object() {
                 saved["profiles"].clone()
@@ -174,7 +180,7 @@ impl Controller {
         if uuid.to_string() != id {
             return Err(MISSING.into());
         }
-        let dir = self.home.join("Sessions").join(id);
+        let dir = self.sessions_dir()?.join(id);
         if dir.is_symlink() {
             return Err(MISSING.into());
         }
@@ -183,16 +189,39 @@ impl Controller {
     fn dir(&self) -> Res<PathBuf> {
         self.folder(s(&self.current, "id"))
     }
-    fn load(&self, id: &str) -> Res<Value> {
-        let doc = read(&self.folder(id)?.join("session.json")).ok_or(MISSING)?;
+    fn session_file(&self, id: &str) -> Res<fs::File> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.folder(id)?.join("session.json"))
+            .map_err(|_| MISSING)?;
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+            return Err(MISSING.into());
+        }
+        Ok(file)
+    }
+    fn session_hash(mut file: &fs::File) -> Res<[u8; 32]> {
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest).map_err(|_| MISSING)?;
+        Ok(digest.finalize().into())
+    }
+    fn parse_session(id: &str, file: fs::File) -> Res<Value> {
+        let doc: Value = serde_json::from_reader(std::io::BufReader::new(file)).map_err(|_| MISSING)?;
         if doc["id"] != id || !doc["rows"].is_array() {
             return Err(MISSING.into());
         }
         Ok(doc)
     }
-    fn state(&self) {
+    fn load(&self, id: &str) -> Res<Value> {
+        Self::parse_session(id, self.session_file(id)?)
+    }
+    fn input_device(&self) {
+        self.send(json!({"type":"inputDevice","name":dueting_audio::default_input_name()}))
+    }
+    fn history(&self) -> Vec<Value> {
         let mut history = vec![];
-        if let Ok(entries) = fs::read_dir(self.home.join("Sessions")) {
+        if let Some(entries) = self.sessions_dir().ok().and_then(|dir| fs::read_dir(dir).ok()) {
             for entry in entries.flatten() {
                 if let Ok(doc) = self.load(&entry.file_name().to_string_lossy()) {
                     history.push(json!({"id":doc["id"],"title":doc["title"],"created":doc["created"],"duration":doc["duration"],"state":doc["state"],"recordingInterrupted":doc["recordingInterrupted"],
@@ -207,19 +236,46 @@ impl Controller {
                 .partial_cmp(&a["created"].as_f64())
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        history
+    }
+    fn state(&self) {
         self.send(
-            json!({"type":"state","session":self.current,"tracks":self.available_tracks(),"history":history,"posted":self.posted(),
+            json!({"type":"state","session":self.current,"tracks":self.available_tracks(),"history":self.history(),"posted":self.posted(),
                 "sourceVersion":documents::version(&self.current),"minutesStale":documents::minutes_stale(&self.current)}),
         );
     }
+    fn check_session(&self) -> Res<()> {
+        if let Some(expected) = self.session_digest.get() {
+            let file = self.session_file(s(&self.current, "id"))?;
+            if Self::session_hash(&file)? != expected {
+                return Err(documents::CHANGED.into());
+            }
+        } else if self.dir()?.join("session.json").try_exists().map_err(|_| IO)? {
+            return Err(documents::CHANGED.into());
+        }
+        Ok(())
+    }
+    fn write_session(&self, doc: &Value) -> Res<()> {
+        let bytes = doc.to_string();
+        self.check_session()?;
+        atomic(&self.dir()?.join("session.json"), bytes.as_bytes())?;
+        self.session_digest.set(Some(Sha256::digest(bytes).into()));
+        Ok(())
+    }
+    fn commit_session(&mut self, next: Value) -> Res<()> {
+        self.write_session(&next)?;
+        self.current = next;
+        Ok(())
+    }
+    fn save_transcript(&mut self, next: Value) -> Res<()> {
+        self.commit_session(next)?;
+        self.state();
+        documents::sync(&self.current, &self.dir()?)
+    }
     fn save(&self) -> Res<()> {
-        let dir = self.dir()?;
-        atomic(
-            &dir.join("session.json"),
-            self.current.to_string().as_bytes(),
-        )?;
+        self.write_session(&self.current)?;
         if self.has_rows() {
-            documents::sync(&self.current, &dir)?
+            documents::sync(&self.current, &self.dir()?)?
         }
         Ok(())
     }
@@ -233,6 +289,7 @@ impl Controller {
         let id = Uuid::new_v4().to_string();
         let path = self.folder(&id)?;
         fs::create_dir(&path).map_err(|_| IO)?;
+        self.session_digest.set(None);
         self.current = json!({"id":id,"title":title,"created":chrono::Utc::now().timestamp_millis() as f64/1000.0,
      "duration":0,"state":"raw","rows":[],"peaks":[]});
         Ok(path.join("audio.wav"))
@@ -258,12 +315,14 @@ impl Controller {
     fn import(&mut self, path: &Path) -> Res<()> {
         let title = path.file_stem().unwrap_or_default().to_string_lossy();
         let old = self.current.clone();
+        let digest = self.session_digest.get();
         let target = self.begin(&title)?;
         if let Err(e) = dueting_audio::import_with_tracks(path, &target, |tracks| {
             platform::confirm("오디오 트랙을 합칠까요?", &format!("오디오 트랙이 {tracks}개입니다. 참석자 음성을 빠뜨리지 않도록 같은 시간대의 소리를 합칩니다. 배경음과 다른 언어 트랙이 함께 들어갈 수 있습니다."))
         }) {
             let _ = fs::remove_dir(target.parent().unwrap());
             self.current = old;
+            self.session_digest.set(digest);
             return Err(e);
         }
         self.ready_audio()
@@ -311,13 +370,7 @@ impl Controller {
                         d["asrStats"] = Value::Null;
                         d["glossaryApplied"] = false.into();
                         transcription::stamp(&mut d, &opts);
-                        if self
-                            .dir()
-                            .and_then(|dir| {
-                                atomic(&dir.join("session.json"), d.to_string().as_bytes())
-                            })
-                            .is_ok()
-                        {
+                        if self.write_session(&d).is_ok() {
                             self.send(json!({"type":"count","total":rows.len()}))
                         }
                     }
@@ -343,6 +396,7 @@ impl Controller {
         };
         if transcribing {
             let rows = result["rows"].as_array().ok_or("전사 결과가 없습니다.")?;
+            self.check_session()?;
             if self.has_rows() {
                 documents::before_retranscription(&self.current, &self.dir()?, rows)?;
             }
@@ -408,7 +462,13 @@ impl Controller {
             self.cancel.store(false, Ordering::Release);
             self.send(json!({"type":"busy","job":job}));
         }
-        let result = self.execute(m);
+        let result = match self.execute(m) {
+            Err(message) if matches!(action, "minutesDraft" | "minutesRevise") => {
+                self.send(json!({"type":"minutesError","id":m["id"],"message":message}));
+                Ok(())
+            }
+            result => result,
+        };
         if matches!(action, "pick" | "finish" | "retry" | "transcribe") {
             self.state()
         }
@@ -420,6 +480,9 @@ impl Controller {
     fn execute(&mut self, m: &Value) -> Res<()> {
         let action = s(m, "action");
         let value = s(m, "value");
+        if action != "saveMinutes" {
+            self.retry_version = None;
+        }
         governance::check(action, &self.opts, &self.jira)?;
         match action {
             "saveGovernance" => self.save_governance(m)?,
@@ -429,19 +492,27 @@ impl Controller {
                 if value.len() > 1024 * 1024 { return Err("1MB 이하의 본문을 선택하세요.".into()); }
                 self.send(json!({"type":"masked","nonce":m["nonce"],"text":privacy::redact(value)}));
             }
+            "inputDevice" => self.input_device(),
             "boot" => {
                 self.state();
+                self.input_device();
                 self.prefs();
                 self.speech("status")?
             }
             "new" => {
                 self.audio.stop();
                 self.current = json!({});
+                self.input_device();
                 self.state()
             }
             "load" => {
                 self.audio.stop();
-                self.current = self.load(value)?;
+                use std::io::Seek;
+                let mut file = self.session_file(value)?;
+                let digest = Self::session_hash(&file)?;
+                file.rewind().map_err(|_| MISSING)?;
+                self.current = Self::parse_session(value, file)?;
+                self.session_digest.set(Some(digest));
                 self.state()
             }
             "record" => {
@@ -537,22 +608,15 @@ impl Controller {
             | "jiraCheck" | "n8nSetup" | "n8nForget" | "publish" | "openIssue" => {
                 self.jira_action(m)?
             }
-            "edit" | "rename" if m["sessionId"] != self.current["id"] => {
+            "edit" if m["sessionId"] != self.current["id"] => {
                 return Err("다른 회의로 전환되어 변경을 저장하지 않았습니다.".into());
-            }
-            "rename" => {
-                if !value.trim().is_empty() && self.dir().is_ok() {
-                    self.current["title"] =
-                        json!(value.trim().chars().take(150).collect::<String>());
-                    self.save()?;
-                    self.state()
-                }
             }
             "edit" => {
                 if value.trim().is_empty() || value.chars().count() > 10_000 {
                     return Err("확정할 문장을 1자 이상 10,000자 이내로 작성하세요.".into());
                 }
-                let row = self.current["rows"]
+                let mut next = self.current.clone();
+                let row = next["rows"]
                     .as_array_mut()
                     .and_then(|rows| rows.iter_mut().find(|r| r["id"] == m["id"]))
                     .ok_or(MISSING)?;
@@ -565,10 +629,11 @@ impl Controller {
                     obj.remove("glossarySuggestion");
                 }
                 let mut event = json!({"type":"saved","sessionId":m["sessionId"],"row":row});
+                self.commit_session(next)?;
                 event["sourceVersion"] = json!(documents::version(&self.current));
                 event["minutesStale"] = json!(documents::minutes_stale(&self.current));
-                self.save()?;
-                self.send(event)
+                self.send(event);
+                documents::sync(&self.current, &self.dir()?)?
             }
             "saveMinutes" | "openMarkdown" | "wikiCopy" => {
                 if !self.has_rows() || m["id"] != self.current["id"] {
@@ -579,17 +644,40 @@ impl Controller {
                         if value.trim().is_empty() || value.len() > 1024 * 1024 {
                             return Err("회의록은 1MB 이하로 작성하세요.".into());
                         }
-                        documents::set_minutes(&mut self.current, m)?;
-                        self.save()?;
-                        self.send(json!({"type":"minutesSaved","id":m["id"],"minutes":value,"sourceVersion":documents::version(&self.current),"minutesStale":documents::minutes_stale(&self.current)}));
+                        let mut next = self.current.clone();
+                        if self.retry_version.as_deref() == Some(s(m, "sourceVersion")) {
+                            let mut retry = m.clone();
+                            retry["sourceVersion"] = documents::version(&next).into();
+                            documents::set_minutes(&mut next, &retry)?;
+                        } else {
+                            documents::set_minutes(&mut next, m)?;
+                        }
+                        self.commit_session(next)?;
+                        let mut event = json!({"type":"minutesSaved","id":m["id"],"minutes":value,
+                            "sourceVersion":documents::version(&self.current),"minutesStale":documents::minutes_stale(&self.current)});
+                        if let Some(review) = self.current.get("minutesReview") {
+                            event["minutesReview"] = review.clone();
+                        }
+                        self.retry_version = None;
+                        if self.dir().and_then(|dir| documents::sync(&self.current, &dir)).is_err() {
+                            let error = "회의 기록에 저장했지만 Markdown 파일을 쓰지 못했습니다. 폴더 권한과 남은 용량을 확인한 후 다시 저장하세요.";
+                            self.retry_version = Some(s(m, "sourceVersion").to_owned());
+                            event["markdownError"] = error.into();
+                            self.send(event);
+                            return Err(error.into());
+                        }
+                        self.send(event);
                     }
                     "wikiCopy" => {
                         platform::copy(value)?;
                         self.notice("Jira 마크업을 복사했습니다.")
                     }
                     _ => {
-                        self.save()?;
-                        platform::open(&self.dir()?.join("Markdown").to_string_lossy())?
+                        let path = self.dir()?.join("Markdown");
+                        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                            return Err(MISSING.into());
+                        }
+                        platform::open(&path.to_string_lossy())?
                     }
                 }
             }
@@ -608,22 +696,9 @@ impl Controller {
                 platform::copy(&documents::export(&self.current, "txt")?)?;
                 self.notice("전사문을 복사했습니다.")
             }
-            "reveal" => platform::open(
-                &self
-                    .dir()
-                    .unwrap_or_else(|_| self.home.join("Sessions"))
-                    .to_string_lossy(),
-            )?,
-            "trash" => {
-                if platform::confirm(
-                    "이 기록을 휴지통으로 옮길까요?",
-                    "앱에 보관된 음원과 전사문, 회의록을 함께 옮깁니다. 가져온 원본은 유지합니다.",
-                ) {
-                    self.audio.stop();
-                    platform::remove(&self.dir()?)?;
-                    self.current = json!({});
-                    self.state()
-                }
+            "revealStorage" => platform::open(self.sessions_dir()?.to_str().ok_or(MISSING)?)?,
+            action if history::handles(action) => {
+                self.record_action(m, platform::confirm, platform::remove, platform::reveal)?
             }
             _ => return Err("현재 사용할 수 없는 기능입니다.".into()),
         }
@@ -644,7 +719,7 @@ impl Controller {
                             self.notice("녹음이 중단되어 재생 가능한 구간을 확인하지 못했습니다.");
                         }
                     }
-                } else {
+                } else if self.check_session().is_ok() {
                     let _ = fs::remove_file(dir.join("session.json"));
                     let _ = fs::remove_dir(&dir);
                     self.current = json!({});
@@ -877,6 +952,188 @@ mod tests {
     #[test]
     fn full_local_roundtrip() {
         self_test().unwrap()
+    }
+
+    #[test]
+    fn blocked_minutes_actions_report_to_the_requesting_editor_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emit: Emit = Arc::new(move |event| tx.send(event).unwrap());
+        let mut app = Controller::new(dir.path().into(), emit, Arc::new(false.into())).unwrap();
+        app.current = json!({"id":"other","minutes":"직접 편집"});
+        app.opts["allowedOrigins"] = "https://allowed.invalid".into();
+        app.opts["baseURL"] = "https://blocked.invalid".into();
+        for action in ["minutesDraft", "minutesRevise"] {
+            app.dispatch(&json!({"action":action,"id":"original","value":"비공개"}))
+                .unwrap();
+            let events = rx.try_iter().collect::<Vec<_>>();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0], json!({"type":"busy","job":action}));
+            assert_eq!(events[1]["type"], "minutesError");
+            assert_eq!(events[1]["id"], "original");
+            assert!(s(&events[1], "message").contains("허용 목록"));
+            assert!(!events[1].to_string().contains("비공개"));
+            assert_eq!(events[2], json!({"type":"busy","job":""}));
+            assert_eq!(app.current["minutes"], "직접 편집");
+        }
+        assert!(app
+            .dispatch(&json!({"action":"review","id":"other"}))
+            .is_err());
+    }
+
+    fn meeting_session(home: &Path, emit: Emit) -> Controller {
+        let mut app = Controller::new(home.into(), emit, Arc::new(false.into())).unwrap();
+        app.begin("운영 회의").unwrap();
+        app.current["state"] = "done".into();
+        app.current["rows"] = json!([{"id":0,"text":"자료 전달","status":"manual","start":0,"end":5}]);
+        app.save().unwrap();
+        app
+    }
+
+    #[test]
+    fn restored_session_survives_transcript_and_speaker_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = meeting_session(home.path(), Arc::new(|_| {}));
+        let id = app.current["id"].clone();
+        let version = documents::version(&app.current);
+        let mut restored = app.current.clone();
+        restored["minutes"] = "복원한 회의록".into();
+        restored["minutesReview"] = json!({"tasks":["자료 전달 〔근거 00:00:00〕 | 미기재 | 미기재"],"items":[]});
+        let path = app.dir().unwrap().join("session.json");
+        atomic(&path, restored.to_string().as_bytes()).unwrap();
+        for action in [
+            #[cfg(not(target_os = "macos"))]
+            json!({"action":"openMarkdown","id":id}),
+            json!({"action":"edit","sessionId":id,"id":0,"value":"자료 전달 완료"}),
+            json!({"action":"saveSpeakers","id":id,"sourceVersion":version,"labels":[{"id":0,"speaker":"수진","overlap":false}]}),
+            json!({"action":"undoGlossary","id":id}),
+        ] {
+            assert!(app.dispatch(&action).is_err(), "{action}");
+            assert_eq!(read(&path).unwrap()["minutes"], restored["minutes"]);
+            assert_eq!(read(&path).unwrap()["minutesReview"], restored["minutesReview"]);
+            assert_eq!(app.current["rows"], restored["rows"]);
+        }
+        app.dispatch(&json!({"action":"load","value":id})).unwrap();
+        app.dispatch(&json!({"action":"edit","sessionId":id,"id":0,"value":"확정"})).unwrap();
+        let after = read(&path).unwrap();
+        assert_eq!(after["rows"][0]["text"], "확정");
+        assert_eq!(after["minutesReview"], restored["minutesReview"]);
+    }
+
+    #[test]
+    fn markdown_retry_keeps_edits_and_rejects_unrelated_revisions() {
+        for retry in ["event", "queued", "reopened", "restored"] {
+            let home = tempfile::tempdir().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut app = meeting_session(home.path(), Arc::new(move |e| tx.send(e).unwrap()));
+            let dir = app.dir().unwrap();
+            let md = dir.join("Markdown/회의록.md");
+            fs::create_dir(&md).unwrap();
+            let id = app.current["id"].clone();
+            let mut msg = json!({"action":"saveMinutes","id":id,"sourceVersion":documents::version(&app.current),
+                "value":"첫 저장","minutesReview":{"tasks":["자료 전달 〔근거 00:00:00〕 | 미기재 | 미기재"],"items":[]}});
+            let original = msg.clone();
+            assert!(app.dispatch(&msg).is_err());
+            let saved = app.load(id.as_str().unwrap()).unwrap();
+            assert_eq!(saved["minutes"], msg["value"]);
+            assert_eq!(saved["minutesReview"], msg["minutesReview"]);
+            let event = rx.try_iter().find(|e| e["type"] == "minutesSaved").unwrap();
+            assert!(!s(&event, "markdownError").is_empty());
+            assert_eq!(event["sourceVersion"], documents::version(&saved));
+            fs::remove_dir(&md).unwrap();
+            msg["value"] = "추가 편집".into();
+            match retry {
+                "event" => msg["sourceVersion"] = event["sourceVersion"].clone(),
+                "reopened" => {
+                    app.dispatch(&json!({"action":"new"})).unwrap();
+                    app.dispatch(&json!({"action":"load","value":id})).unwrap();
+                    assert_eq!(app.dispatch(&msg).unwrap_err(), documents::CHANGED);
+                    continue;
+                }
+                "restored" => {
+                    let mut other = saved;
+                    other["minutes"] = "복원본".into();
+                    atomic(&dir.join("session.json"), other.to_string().as_bytes()).unwrap();
+                    assert_eq!(app.dispatch(&msg).unwrap_err(), documents::CHANGED);
+                    assert_eq!(app.load(id.as_str().unwrap()).unwrap()["minutes"], "복원본");
+                    continue;
+                }
+                _ => {}
+            }
+            app.dispatch(&msg).unwrap();
+            let event = rx.try_iter().find(|e| e["type"] == "minutesSaved").unwrap();
+            assert!(event.get("markdownError").is_none());
+            assert!(fs::read_to_string(md).unwrap().contains("추가 편집"));
+            assert_eq!(app.dispatch(&original).unwrap_err(), documents::CHANGED);
+        }
+    }
+
+    #[test]
+    fn minutes_review_survives_reopen_and_stays_out_of_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emit: Emit = Arc::new(move |event| tx.send(event).unwrap());
+        let mut app = Controller::new(dir.path().into(), emit, Arc::new(false.into())).unwrap();
+        app.begin("주간 회의").unwrap();
+        app.current["state"] = "done".into();
+        app.current["rows"] = json!([{"id":8,"text":"논의","status":"manual","start":0,"end":2}]);
+        app.save().unwrap();
+
+        let id = app.current["id"].clone();
+        let review = json!({
+            "tasks":["비공개 점검 〔근거 00:00:00〕 | 개발팀 | 금요일",
+                     "비공개 보고 〔원문 대조 필요〕 | 미기재 | 미기재"],
+            "items":[{"section":"결정 사항","reason":"확인 필요","rows":[0],"text":"비공개 제안"},
+                     {"section":"논의 내용","reason":"근거 없음","rows":[]}]
+        });
+        let notes = "## 논의 내용\n- 직접 편집";
+        let save = json!({"action":"saveMinutes","id":id,"sourceVersion":documents::version(&app.current),
+            "value":notes,"minutesReview":review});
+        app.dispatch(&save).unwrap();
+        let saved = rx.try_iter().find(|e| e["type"] == "minutesSaved").unwrap();
+        assert_eq!(saved["minutesReview"], review);
+        app.dispatch(&json!({"action":"new"})).unwrap();
+        app.dispatch(&json!({"action":"load","value":id})).unwrap();
+        let reopened = rx.try_iter().find(|e| e["session"]["id"] == id).unwrap();
+        assert_eq!(reopened["session"]["minutesReview"], review);
+        assert_eq!(reopened["session"]["minutes"], notes);
+        assert_eq!(reopened["sourceVersion"], saved["sourceVersion"]);
+        assert_eq!(reopened["minutesStale"], false);
+        let md = app.dir().unwrap().join("Markdown/회의록.md");
+        assert_eq!(
+            fs::read_to_string(&md).unwrap(),
+            format!("# 회의록 · 주간 회의\n\n{notes}\n")
+        );
+        assert!(!documents::export(&app.current, "json")
+            .unwrap()
+            .contains("minutesReview"));
+
+        let clear = json!({"action":"saveMinutes","id":id,"value":notes,"sourceVersion":saved["sourceVersion"]});
+        app.dispatch(&clear).unwrap();
+        let event = rx.try_iter().find(|e| e["type"] == "minutesSaved").unwrap();
+        assert!(event.get("minutesReview").is_none());
+        assert_ne!(event["sourceVersion"], saved["sourceVersion"]);
+        assert!(app.dispatch(&clear).is_err());
+        assert!(app
+            .load(id.as_str().unwrap())
+            .unwrap()
+            .get("minutesReview")
+            .is_none());
+
+        let mut external = app.current.clone();
+        external["minutes"] = "다른 창에서 편집".into();
+        atomic(
+            &app.dir().unwrap().join("session.json"),
+            external.to_string().as_bytes(),
+        )
+        .unwrap();
+        let mut late = save;
+        late["sourceVersion"] = event["sourceVersion"].clone();
+        assert_eq!(app.dispatch(&late).unwrap_err(), documents::CHANGED);
+        assert_eq!(
+            app.load(id.as_str().unwrap()).unwrap()["minutes"],
+            external["minutes"]
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ export function App() {
   return <>
     <Workspace />
     <Settings />
+    <HistoryDialogs />
     <ExportDialog />
     <MinutesDialog />
     <WikiDialog />
@@ -49,17 +50,31 @@ function Workspace() {
           <div className="welcome">
             <div id="illustration" aria-hidden="true"></div>
             <h1>회의 내용을 기록하세요</h1>
-            <p>Mac에서 음성을 전사하고, 필요한 구간은 두 모델의 결과를 비교하세요.</p>
-            <div className="actions">
-              <button data-go="record" className="primary big"><span className="dot"></span>녹음 시작</button>
-              <button data-go="pick" className="big"><span data-icon="file"></span>파일 가져오기</button>
-            </div>
-            <div className="caption captureOption"><label><input id="systemAudio" type="checkbox" autoComplete="off" /> 이번 녹음에 Mac 소리 포함 <span>실험 기능</span></label>
-              <small id="captureNotice" hidden>마이크와 다른 앱의 소리를 함께 저장합니다. 참석자 동의를 확인하고 알림음을 꺼 주세요.</small>
-              <div id="trackOption" hidden>
-                <label><input id="separateTracks" type="checkbox" autoComplete="off" /> 마이크와 Mac 소리도 각각 파일로 저장</label>
-                <small>혼합본 포함 3개 파일 · 1시간에 약 346 MB</small>
+            <div className="captureOption">
+              <div className="captureModes" role="radiogroup" aria-label="이번 녹음 환경">
+                <label><input id="roomAudio" type="radio" name="captureMode" autoComplete="off" defaultChecked />
+                  <span>회의실·대면<small>마이크만 · 현장 대화와 별도 회의실 스피커</small></span>
+                </label>
+                <label><input id="systemAudio" type="radio" name="captureMode" autoComplete="off" />
+                  <span>이 Mac에서 Meet 재생<small>마이크와 Mac 소리 · 실험 기능</small></span>
+                </label>
               </div>
+              <div className="deviceInfo">
+                <span>기본 마이크 <b id="defaultMic">확인 불가</b></span>
+                <button className="small" data-go="inputDevice" disabled aria-label="기본 마이크 새로고침">새로고침</button>
+                <span>마이크 모드는 녹음 중에 표시됩니다.</span>
+              </div>
+              <div id="roomHint">회의실 스피커와 먼 자리의 발언까지 담으려면 ‘표준’ 모드로 시작하세요.</div>
+              <div id="meetHint" hidden>혼자 참여한다면 Mac 소리에 원격 발언이 담기는지 확인한 뒤 ‘음성 분리’를 비교해 보세요.</div>
+              <div className="captureOutput">
+                <label id="trackOption" hidden><input id="separateTracks" type="checkbox" autoComplete="off" /> 마이크와 Mac 소리도 각각 파일로 저장</label>
+                <span id="captureFiles" role="status"></span>
+              </div>
+              <div className="consent">녹음 전 참석자의 동의를 확인하세요. <span id="captureNotice" hidden>다른 앱 소리도 녹음됩니다. 알림음을 꺼 주세요.</span></div>
+            </div>
+            <div className="actions">
+              <button data-go="record" className="primary big" disabled><span className="dot"></span><span id="recordLabel">준비 중</span></button>
+              <button data-go="pick" className="big"><span data-icon="file"></span>파일 가져오기</button>
             </div>
           </div>
           <div id="homeConfig"></div>
@@ -68,7 +83,13 @@ function Workspace() {
           <div className="record-card">
             <div className="record-label"><i className="dot"></i><span id="recTitle">마이크 준비 중</span></div>
             <div id="recTime">00:00:00</div>
-            <canvas id="meter" height="240" width="1200"></canvas>
+            <canvas id="meter" height="240" width="1200" aria-hidden="true"></canvas>
+            <div className="captureInputs" id="captureInputs">
+              <div>입력 장치 <b id="recordMic">확인 불가</b> · macOS 마이크 모드 <b id="micMode">확인 중</b></div>
+              <small id="isolationNotice" hidden>음성 분리로 먼 사람의 목소리가 작아질 수 있습니다. 여러 사람이 함께 있다면 ‘표준’을 권장합니다.</small>
+              <div><span>마이크</span><meter id="micLevel" aria-label="마이크 입력 음량" hidden /><span>입력 대기</span></div>
+              <div id="systemInput" hidden><span>Mac 소리</span><meter id="systemLevel" aria-label="Mac 소리 음량" hidden /><span>입력 대기</span></div>
+            </div>
             <div className="actions">
               <button data-go="pause" className="big" id="pauseBtn">일시정지</button>
               <button data-go="finish" className="big primary"><span className="square"></span>녹음 종료</button>
@@ -94,6 +115,29 @@ function Workspace() {
     </main>
     </>
   )
+}
+
+function HistoryDialogs() {
+  return <>
+    <dialog id="historyMenu" aria-labelledby="historyLabel">
+      <div id="historyLabel"></div>
+      <div role="menu" aria-labelledby="historyLabel">
+        <button role="menuitem" data-go="historyRename"><span data-icon="edit"></span>회의 이름 변경</button>
+        <button role="menuitem" data-go="historyReveal"><span data-icon="folder"></span>Finder에서 보기</button>
+        <button role="menuitem" data-go="historyTrash" className="danger"><span data-icon="trash"></span>휴지통으로 이동</button>
+      </div>
+    </dialog>
+    <dialog id="historyRename" aria-labelledby="historyRenameLabel">
+      <div className="modalBody">
+        <h2 id="historyRenameLabel">회의 이름 변경</h2>
+        <input id="historyTitle" aria-label="회의 이름" maxLength={150} required />
+      </div>
+      <div className="footer">
+        <button data-go="close">취소</button>
+        <button className="primary" data-go="historySave">저장</button>
+      </div>
+    </dialog>
+  </>
 }
 
 function Settings() {
@@ -165,7 +209,7 @@ function Settings() {
       <Updates />
      </div>
      <div className="footer">
-       <span>Dueting 2.0.0 · 빌드 11</span>
+       <span>Dueting 2.0.0 · 빌드 12</span>
        <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
        <button className="primary" data-go="prefsDone">완료</button>
      </div>
@@ -221,6 +265,7 @@ function MinutesDialog() {
        <div><label htmlFor="documentText" id="editorTitle">로컬 Markdown</label>
         <textarea id="documentText" spellCheck="false" maxLength={200000}></textarea></div>
       </div>
+      <div id="minutesReview" hidden></div>
       <div className="inline"><small id="saveState" role="status"></small><span className="spacer"></span><small id="docDestination"></small></div>
      </div>
      <div className="footer" id="docFooter">

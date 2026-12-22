@@ -2,6 +2,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
+mod meeting_facts;
+
 const KEY: &str = "example-only-test";
 fn request(job: &str) -> Value {
     json!({"job":job, "key":KEY, "opts":{"baseURL":"https://ai.example.org:8443/api/v1/", "glossary":"비공개 용어집"}})
@@ -1166,5 +1168,503 @@ fn timestamps_are_bound_to_the_exact_clause_and_complete_quantity() {
     for item in ["수수료 0.3% 승인", "결제 2,000원 승인"] {
         let rows = json!([{"text":item,"start":7,"pending":false}]);
         assert!(matches!(cite(rows.as_array().unwrap(),item,"",""), Citation::At(7)));
+    }
+}
+
+mod draft_sections;
+
+mod timed_minutes {
+    use super::*;
+
+    fn generate(lines: &[&str], data: &Value) -> Result<Value, String> {
+        let mut req = request("minutesDraft");
+        req["lines"] = json!(lines);
+        req["sourceRows"] = Value::Array(
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, text)| json!({"text":text, "start":i * 10, "pending":false}))
+                .collect(),
+        );
+        dispatch(&req, &|_| {}, &|_, _| Ok(response(&data.to_string())))
+    }
+
+    #[test]
+    fn complete_meeting_preserves_usable_text_in_all_four_offline_attempts() {
+        let mut rows = vec!["운영 현황을 공유합니다."; 68];
+        rows[15] = "과제를 실행할 것인지 검토가 필요합니다.";
+        rows[28] = "KPI에 반영하지 않을 것 같습니다.";
+        rows[37] = "기존 방식을 유지하면 어떨까요?";
+        rows[49] = "배포 보류를 확정했습니다.";
+        rows[58] = "서비스 비용은 20만원입니다.";
+        rows[63] = "민준이 일정 확인.";
+        let mut req = request("minutesDraft");
+        req["lines"] = json!(rows);
+        req["holdTasks"] = true.into();
+        req["sourceRows"] = Value::Array(rows.iter().enumerate().map(|(i,text)|
+            json!({"text":text,"start":i*19,"pending":false})).collect());
+        for topic in ["KPI 반영", "KPI 반영 여부", "KPI 반영", "KPI 반영 여부"] {
+            let reply = json!({
+                "when":"","attendees":[],"agenda":["운영 현황"],
+                "discussion":["과제 실행 가능성",topic,"서비스 비용은 200만원입니다."],
+                "decisions":[rows[37],rows[49]],
+                "tasks":[{"work":"일정 확인","owner":"민준","due":""}]
+            });
+            let out = dispatch(&req, &|_| {}, &|_, payload| {
+                let body = submitted(payload);
+                assert_eq!(body["source"].as_str().unwrap().lines().count(), 68);
+                assert_eq!(body.as_object().unwrap().len(), 3);
+                Ok(response(&reply.to_string()))
+            }).unwrap();
+            let text = out["minutes"].as_str().unwrap();
+            assert!(text.contains(topic) && text.contains("과제 실행 가능성"), "{out}");
+            assert!(text.contains("## 미결 사항\n- 기존 방식을 유지하면 어떨까요"), "{out}");
+            assert!(text.contains("## 결정 사항\n- 배포 보류를 확정했습니다"), "{out}");
+            assert!(!text.contains("200만원") && !text.contains("일정 확인"));
+            assert_eq!(out["taskCandidates"].as_array().unwrap().len(), 1);
+            assert_eq!(out["reviewItems"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn discussion_topics_are_not_confirmed_actions() {
+        let lines = [
+            "과제를 실행할 것인지 검토가 필요합니다.",
+            "KPI에 반영하지 않을 것 같습니다.",
+        ];
+        let doc = json!({"when":"","attendees":[],"agenda":[],
+            "discussion":["과제 실행 가능성","KPI 반영","KPI 반영 여부"], "decisions":[],"tasks":[]});
+        let out = generate(&lines, &doc).unwrap();
+        let minutes = out["minutes"].as_str().unwrap();
+        assert!(minutes.contains("## 논의 내용\n- 과제 실행 가능성\n- KPI 반영\n- KPI 반영 여부\n"));
+        assert!(out.get("reviewItems").is_none());
+    }
+
+    #[test]
+    fn partial_draft_quarantines_contradictions_and_invented_metadata() {
+        let lines = [
+            "회의 안건은 운영입니다.",
+            "정산 승인은 보류합니다.",
+            "계좌 입금 2만원. 출금 1만원.",
+            "KPI에 반영하지 않습니다.",
+            "민준이 일정 확인.",
+        ];
+        let doc = json!({
+            "when":"","attendees":[],"agenda":["운영"],
+            "discussion":["정산 승인", "입금 1만원", "KPI 반영했습니다", "운영"],
+            "decisions":["외부 계약 체결"],
+            "tasks":[{"work":"일정 확인","owner":"수진","due":""},
+                     {"work":"일정 확인","owner":"민준","due":"금요일"}]
+        });
+        let out = generate(&lines, &doc).unwrap();
+        let minutes = out["minutes"].as_str().unwrap();
+        assert!(minutes.contains("## 논의 내용\n- 운영 〔근거 00:00:00〕\n"));
+        for bad in [
+            "정산 승인",
+            "입금 1만원",
+            "KPI 반영",
+            "계약",
+            "일정",
+            "수진",
+            "금요일",
+        ] {
+            assert!(!minutes.contains(bad), "{bad}");
+        }
+        let review = out["reviewItems"].as_array().unwrap();
+        assert_eq!(review.len(), 6);
+        assert_eq!(review[0]["section"], "논의 내용");
+        assert_eq!(review[0]["text"], "정산 승인");
+        assert_eq!(review[0]["rows"], json!([1]));
+        assert_eq!(review[1]["rows"], json!([2]));
+        assert_eq!(review[2]["rows"], json!([3]));
+        assert_eq!(review[3]["rows"], json!([]));
+        assert_eq!(review[4]["rows"], json!([4]));
+        assert_eq!(review[5]["rows"], json!([4]));
+    }
+
+    #[test]
+    fn no_safe_content_or_invalid_shape_always_fails() {
+        let lines = ["민준이 일정 확인.", "정산 승인 보류"];
+        let mut doc = json!({"when":"","attendees":["민준"],"agenda":[],
+            "discussion":["정산 승인"],"decisions":[],"tasks":[]});
+        assert!(generate(&lines, &doc).is_err());
+        doc["agenda"] = json!(["일정"]);
+        for due in [
+            json!(KEY),
+            json!("<script>"),
+            json!(123),
+            json!("주말 | 월요일"),
+        ] {
+            doc["tasks"] = json!([{"work":"작업 99건","owner":"","due":due}]);
+            let err = generate(&lines, &doc).unwrap_err();
+            assert!(!err.contains(KEY));
+            assert!(!err.contains("민준"));
+        }
+        doc["tasks"] = json!([]);
+        doc["reviewItems"] = json!([]);
+        assert!(generate(&lines, &doc).is_err());
+    }
+
+    #[test]
+    fn hold_tasks_is_local_and_keeps_the_existing_output_when_disabled() {
+        let mut req = draft();
+        req["sourceRows"] = json!([
+            {"text":"화요일 오전 참석자 민준","start":0,"pending":false},
+            {"text":"장비 교체 여부 검토 후 교체 보류.","start":10,"pending":false},
+            {"text":"민준이 일정 확인.","start":20,"pending":false}
+        ]);
+        let run = |req: &Value| {
+            dispatch(req, &|_| {}, &|_, payload| {
+                let model_input = submitted(payload);
+                assert!(model_input.get("holdTasks").is_none());
+                Ok(response(&document().to_string()))
+            })
+            .unwrap()
+        };
+        let original = run(&req);
+        assert!(original.get("taskCandidates").is_none());
+        let task = "일정 확인 〔근거 00:00:20〕 | 민준 | 미기재";
+        assert!(original["minutes"].as_str().unwrap().contains(task));
+        req["holdTasks"] = true.into();
+        for job in ["minutesDraft", "minutesRevise"] {
+            req["job"] = job.into();
+            req["minutes"] = original["minutes"].clone();
+            let out = run(&req);
+            let text = out["minutes"].as_str().unwrap();
+            assert!(text.ends_with("## 후속 작업\n"));
+            assert!(!text.contains("일정 확인"));
+            assert_eq!(out["taskCandidates"], json!([task]));
+        }
+    }
+
+    #[test]
+    fn tentative_phrases_never_become_confirmed_decisions() {
+        let lines = [
+            "기술 코치를 유지하면서 같이 하면 어떨까?",
+            "겸직으로 유지할 예정이라고 이해하고 있을 건데",
+            "일정 변경을 제안합니다",
+            "심사 승인일 것 같습니다",
+            "인력 배치 확정인가요",
+            "세미나 개최 여부는 미정",
+            "신규 계약을 철회합니다",
+            "증설 검토 후 증설 보류",
+            "평가 기준을 유지하기로 했습니다",
+            "소모품 구매를 승인했습니다",
+        ];
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[],"decisions":lines,"tasks":[]});
+        let out = generate(&lines, &doc).unwrap();
+        let text = out["minutes"].as_str().unwrap();
+        let (open, confirmed) = text.split_once("## 결정 사항").unwrap();
+        assert!(open.contains("## 미결 사항"));
+        for line in &lines[..7] {
+            assert!(open.contains(line), "{line}");
+            assert!(!confirmed.contains(line));
+        }
+        for line in &lines[7..] {
+            assert!(confirmed.contains(&format!("{line} 〔근거 ")), "{line}");
+        }
+    }
+
+    #[test]
+    fn stripped_uncertainty_and_invented_decisions_and_tasks_require_review() {
+        let lines = [
+            "기술 코치 체계를 유지하면 어떨까요?",
+            "신규 장비 구매 승인이라면 진행하죠",
+            "민준은 휴가입니다. 유리가 송장 확인.",
+            "운영 회의",
+        ];
+        let doc = json!({"when":"","attendees":[],"agenda":["운영 회의"],"discussion":[],
+            "decisions":["기술 코치 체계를 유지한다", "신규 장비 구매 승인", "신규 사업 합의"],
+            "tasks":[{"work":"송장 확인","owner":"민준","due":""},{"work":"법무팀 연락","owner":"","due":""}]});
+        let out = generate(&lines, &doc).unwrap();
+        let text = out["minutes"].as_str().unwrap();
+        assert!(!text.contains("민준"));
+        assert!(!text.contains("법무팀"));
+        assert!(text.contains("## 결정 사항\n\n## 후속 작업"));
+        assert!(out["reviewItems"].as_array().unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn conditional_approval_cannot_lose_its_condition() {
+        let approval = "배포 승인합니다.";
+        let mut doc = json!({"when":"","attendees":[],"agenda":["운영 회의"],"discussion":[],
+            "decisions":[approval],"tasks":[]});
+        for condition in [
+            "부하 검증을 통과하면 배포 승인합니다.",
+            "법무팀 동의를 받으면, 배포 승인합니다.",
+            "점검에 성공할 경우 배포 승인합니다.",
+            "검증을 전제로 배포 승인합니다.",
+            "부하 검증 통과 시 배포 승인합니다.",
+            "보안팀 동의가 있을 때만 배포 승인합니다.",
+            "선행 작업이 끝난 때에만, 배포 승인합니다.",
+            "품질 확인을 거쳐야만 배포 승인합니다.",
+            "배포 승인합니다. 다만 보안팀의 동의가 필수입니다.",
+            "배포 승인합니다. 단, 사내망에서만 진행하세요.",
+            "검증 성공하면 배포 승인합니다.",
+            "배포 승인합니다, 부하 검증 통과 시.",
+            "배포 승인합니다. 단, 검증 성공하면요.",
+            "배포 승인합니다. 단, 부하 검증 통과 시에만 가능합니다.",
+        ] {
+            let out = generate(&["운영 회의", condition], &doc).unwrap();
+            assert!(
+                !out["minutes"].as_str().unwrap().contains(approval),
+                "{out}"
+            );
+            assert_eq!(out["reviewItems"][0]["text"], approval, "{out}");
+        }
+        let full = "부하 검증을 통과하면 배포 승인합니다.";
+        doc["decisions"] = json!([full]);
+        let out = generate(&[full], &doc).unwrap();
+        assert!(
+            out["minutes"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("## 미결 사항\n- {full}")),
+            "{out}"
+        );
+        doc["decisions"] = json!([approval]);
+        let out = generate(&["부하 검증을 통과했습니다.", approval], &doc).unwrap();
+        assert!(
+            out["minutes"]
+                .as_str()
+                .unwrap()
+                .contains("## 결정 사항\n- 배포 승인합니다. 〔근거 00:00:10〕"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn withdrawn_approval_requires_review_even_when_the_topic_is_omitted() {
+        let approval = "신규 배포를 승인했습니다.";
+        let doc = json!({"when":"","attendees":[],"agenda":["운영 회의"],"discussion":[],
+            "decisions":[approval],"tasks":[]});
+        for lines in [
+            vec![approval, "승인 철회합니다."],
+            vec![approval, "승인을 취소합니다."],
+            vec![approval, "승인을 철회하기로 했습니다."],
+            vec![approval, "해당 결정은 번복하기로 결정했습니다."],
+            vec![approval, "앞선 승인이 취소되었습니다."],
+            vec![approval, "철회합니다."],
+            vec![approval, "방금 승인을 철회합니다."],
+            vec!["신규 배포를 승인했습니다. 승인 철회합니다."],
+        ] {
+            let out = generate(&lines, &doc).unwrap();
+            assert!(
+                !out["minutes"].as_str().unwrap().contains(approval),
+                "{out}"
+            );
+            assert_eq!(out["reviewItems"][0]["text"], approval, "{out}");
+        }
+        let out = generate(&[approval, "예산안 승인을 철회합니다."], &doc).unwrap();
+        assert!(
+            out["minutes"]
+                .as_str()
+                .unwrap()
+                .contains("## 결정 사항\n- 신규 배포를 승인했습니다."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn amounts_stay_with_their_subject() {
+        let wrong = "서버 비용은 30만원입니다.";
+        let right = "네트워크 비용 30만 원";
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[wrong,right],
+            "decisions":[],"tasks":[]});
+        for lines in [
+            vec!["서버 비용은 20만원입니다.", "네트워크 비용은 30만원입니다."],
+            vec!["서버 비용은 20만원, 네트워크 비용은 30만원입니다."],
+            vec!["서버 비용은 20만원이고 네트워크 비용은 30만원입니다."],
+            vec!["20만원은 서버 비용입니다.", "30만원은 네트워크 비용입니다."],
+        ] {
+            let out = generate(&lines, &doc).unwrap();
+            let text = out["minutes"].as_str().unwrap();
+            assert!(text.contains(right) && !text.contains(wrong), "{out}");
+            assert_eq!(out["reviewItems"][0]["text"], wrong, "{out}");
+        }
+    }
+
+    #[test]
+    fn approval_requires_the_same_target_in_the_same_clause() {
+        let wrong = "서버 교체 승인했습니다.";
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[wrong,"모니터 교체 승인"],
+            "decisions":[],"tasks":[]});
+        for first in ["신규 사업은 보류했습니다.", "서버 교체를 보류했습니다."]
+        {
+            let out = generate(&[first, "모니터 교체를 승인했습니다."], &doc).unwrap();
+            let text = out["minutes"].as_str().unwrap();
+            assert!(
+                text.contains("모니터 교체 승인") && !text.contains(wrong),
+                "{out}"
+            );
+            assert_eq!(out["reviewItems"][0]["text"], wrong, "{out}");
+        }
+    }
+
+    #[test]
+    fn short_or_comma_separated_targets_still_bind_to_their_own_values() {
+        for (first, second, wrong, right) in [
+            ("앱 비용은 20만원입니다.", "웹 비용은 30만원입니다.", "앱 비용은 30만원입니다.", "웹 비용은 30만원입니다."),
+            ("서버 비용은 20만원입니다.", "네트워크 비용은 30만원입니다.", "서버 비용, 30만원입니다.", "서버 비용, 20만원입니다."),
+            ("앱 비용은 20만원입니다.", "웹앱 비용은 30만원입니다.", "앱 비용 30만원", "웹앱 비용 30만원"),
+            ("배포 일정은 보류했습니다.", "배포 예산은 승인했습니다.", "배포 일정은 승인했습니다.", "배포 예산 승인"),
+            ("앱 교체를 보류했습니다.", "웹 교체를 승인했습니다.", "앱 교체 승인", "웹 교체 승인"),
+            ("앱 교체를 보류했습니다.", "웹 교체를 승인했습니다.", "앱 교체, 승인", "웹 교체, 승인"),
+        ] {
+            let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[wrong,right],
+                "decisions":[],"tasks":[]});
+            let out = generate(&[first,second], &doc).unwrap();
+            let text = out["minutes"].as_str().unwrap();
+            assert!(text.contains(right) && !text.contains(&format!("- {wrong}")), "{out}");
+            assert_eq!(out["reviewItems"][0]["text"], wrong, "{out}");
+        }
+    }
+
+    #[test]
+    fn task_candidates_distinguish_the_actor_from_the_recipient() {
+        let work = "일정 확인 결과를 전달하기로 했습니다.";
+        for line in [
+            "수진이 민준에게 일정 확인 결과를 전달하기로 했습니다.",
+            "민준한테 수진이 일정 확인 결과를 전달하기로 했습니다.",
+            "민준이 받도록 수진이 일정 확인 결과를 전달하기로 했습니다.",
+            "민준이 확인할 수 있게 수진 과장이 일정 확인 결과를 전달하기로 했습니다.",
+            "수진 대리가 민준 부장님께 일정 확인 결과를 전달하기로 했습니다.",
+            "수진이 담당자 민준에게 일정 확인 결과를 전달하기로 했습니다.",
+            "수진이 담당자 민준 님께 일정 확인 결과를 전달하기로 했습니다.",
+            "수진이 민준 님께 일정 확인 결과를 전달하기로 했습니다.",
+        ] {
+            let mut req = request("minutesDraft");
+            req["lines"] = json!([line]);
+            req["holdTasks"] = true.into();
+            req["sourceRows"] = json!([{"text":line,"start":9,"pending":false}]);
+            for (owner, expected) in [
+                ("민준", "〔원문 대조 필요〕 | 미기재 | 미기재"),
+                ("수진", "〔근거 00:00:09〕 | 수진 | 미기재"),
+            ] {
+                let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[],
+                    "decisions":[],"tasks":[{"work":work,"owner":owner,"due":""}]});
+                let out = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+                assert_eq!(
+                    out["taskCandidates"],
+                    json!([format!("{work} {expected}")]),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_actor_in_the_work_quote_still_counts() {
+        let work = "수진이 일정 확인 결과를 전달하기로 했습니다.";
+        let text = format!("민준이 받도록 {work}");
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":[],
+            "decisions":[],"tasks":[{"owner":"민준","work":work,"due":""},{"owner":"수진","work":work,"due":""}]});
+        let out = generate(&[&text], &doc).unwrap();
+        let notes = out["minutes"].as_str().unwrap();
+        assert!(!notes.contains("| 민준 |") && notes.contains("| 수진 |"), "{notes}");
+    }
+
+    #[test]
+    fn project_names_cannot_borrow_the_same_cost_label_or_approval() {
+        let lines = [
+            "A 프로젝트 비용은 20만원입니다.",
+            "B 프로젝트 비용은 30만원입니다.",
+            "A 프로젝트 교체는 보류했습니다.",
+            "B 프로젝트 교체를 승인했습니다.",
+        ];
+        let doc = json!({"when":"","attendees":[],"agenda":["프로젝트"],
+            "discussion":["A 프로젝트 비용 30만원","A 프로젝트 교체 승인",
+                          "A 프로젝트 비용 20만원","B 프로젝트 교체 승인"],
+            "decisions":[],"tasks":[]});
+        let out = generate(&lines, &doc).unwrap();
+        let text = out["minutes"].as_str().unwrap();
+        assert!(
+            text.contains("A 프로젝트 비용 20만원") && text.contains("B 프로젝트 교체 승인"),
+            "{out}"
+        );
+        assert!(
+            !text.contains("30만원") && !text.contains("A 프로젝트 교체 승인"),
+            "{out}"
+        );
+        assert_eq!(out["reviewItems"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_chunk_boundary_cannot_hide_a_condition_or_a_withdrawal() {
+        for (first, second, claim) in [
+            ("검증에 성공하면", "배포 승인합니다.", "배포 승인합니다."),
+            (
+                "배포 승인합니다.",
+                "단, 보안팀 동의가 필수입니다.",
+                "배포 승인합니다.",
+            ),
+            (
+                "보안팀 동의가 있을 때만",
+                "배포 승인합니다.",
+                "배포 승인합니다.",
+            ),
+            (
+                "배포 승인합니다.",
+                "승인을 철회하기로 했습니다.",
+                "배포 승인합니다.",
+            ),
+            (
+                "배포 승인합니다.",
+                "단, 검증에 성공하면요.",
+                "배포 승인합니다.",
+            ),
+            (
+                "배포 승인합니다.",
+                "방금 승인을 철회합니다.",
+                "배포 승인합니다.",
+            ),
+        ] {
+            let mut req = request("minutesDraft");
+            let prefix = format!("운영 회의\n\n{first}\n");
+            let padding = "가".repeat(12_000 - prefix.chars().count());
+            let tail = "가".repeat(200);
+            let lines = ["운영 회의", &padding, first, second, &tail];
+            req["lines"] = json!(lines);
+            req["sourceRows"] = Value::Array(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| json!({"text":line, "start":i*10, "pending":false}))
+                    .collect(),
+            );
+            let out = dispatch(&req, &|_| {}, &|_, payload| {
+                let source = submitted(payload)["source"].as_str().unwrap().to_owned();
+                assert_ne!(source.contains(first), source.contains(second));
+                let decisions = if source.contains(claim) {
+                    vec![claim]
+                } else {
+                    vec![]
+                };
+                Ok(response(
+                    &json!({"when":"","attendees":[],"agenda":["운영 회의"],
+                    "discussion":[],"decisions":decisions,"tasks":[]})
+                    .to_string(),
+                ))
+            })
+            .unwrap();
+            assert!(!out["minutes"].as_str().unwrap().contains(claim), "{out}");
+            assert_eq!(out["reviewItems"][0]["text"], claim, "{out}");
+        }
+    }
+
+    #[test]
+    fn exact_topics_and_open_questions_have_local_evidence() {
+        let lines = [
+            "과제 실행 가능성",
+            "KPI 반영 여부",
+            "운영 인원을 늘리는 건 어떨까요?",
+        ];
+        let doc = json!({"when":"","attendees":[],"agenda":[],"discussion":lines,"decisions":[],"tasks":[]});
+        let out = generate(&lines, &doc).unwrap();
+        let text = out["minutes"].as_str().unwrap();
+        assert!(text.contains(
+            "## 논의 내용\n- 과제 실행 가능성 〔근거 00:00:00〕\n- KPI 반영 여부 〔근거 00:00:10〕"
+        ));
+        assert!(text.contains("## 미결 사항\n- 운영 인원을 늘리는 건 어떨까요? 〔근거 00:00:20〕"));
     }
 }

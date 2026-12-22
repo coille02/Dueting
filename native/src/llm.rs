@@ -59,6 +59,17 @@ fn account(url: &str) -> String {
     format!("llm:{:x}", Sha256::digest(url))
 }
 
+fn draft_event(doc: &Value, result: &Value) -> Value {
+    json!({
+        "type":"draft", "id":doc["id"], "sourceVersion":documents::version(doc),
+        "minutes":result["minutes"],
+        "minutesReview":{
+            "tasks":result["taskCandidates"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            "items":result["reviewItems"].as_array().map(Vec::as_slice).unwrap_or_default()
+        }
+    })
+}
+
 impl Controller {
     pub fn key_source(&self) -> String {
         let url = s(&self.opts, "baseURL");
@@ -241,7 +252,11 @@ impl Controller {
                 {
                     return Err("회의록을 작성할 녹음을 다시 선택하세요.".into());
                 }
+                if m.get("sourceVersion").is_some() && m["sourceVersion"] != documents::version(&self.current) {
+                    return Err("전사문이 변경됐습니다. 편집기를 다시 열어 주세요.".into());
+                }
                 crate::privacy::check_outbound(s(m, "instruction"))?;
+                request["holdTasks"] = true.into();
                 request["instruction"] = s(m, "instruction").into();
                 // Local-only evidence. Never include original A/B, speaker identities or
                 // audio metadata in the model input, even when revising older notes.
@@ -259,11 +274,14 @@ impl Controller {
                     request["minutes"] = s(m, "value").into();
                     ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
                 };
-                (title, format!("{source}와 수정 요청을 보냅니다. 이 Mac에서 현재 전사문과 대조한 뒤 결과를 편집기에만 표시합니다.\n\n{url}\n{model}"))
+                (title, format!("{source}와 수정 요청을 보냅니다. 원문 대조 후 편집기와 검토 목록을 교체합니다. 직전 내용은 편집기에서 복원할 수 있습니다. 저장과 Jira 등록은 별도입니다.\n\n{url}\n{model}"))
             }
             _ => return Err("요청한 작업을 찾을 수 없습니다.".into()),
         };
         if !platform::confirm(title, &body) {
+            if matches!(job, "minutesDraft" | "minutesRevise") {
+                self.send(json!({"type":"minutesCancelled","id":m["id"]}));
+            }
             return Ok(());
         }
         let key = environment_key(url)
@@ -279,34 +297,26 @@ impl Controller {
             }
         }
         request["key"] = key.into();
-        let result = match dueting_ai::run(&request, &|event| self.send(event)) {
-            Err(message) if matches!(job, "minutesDraft" | "minutesRevise") => {
-                self.send(json!({"type":"minutesError","id":self.current["id"],"message":message}));
-                return Ok(());
-            }
-            result => result?,
-        };
+        let result = dueting_ai::run(&request, &|event| self.send(event))?;
         match job {
             "modelsFetch" => self.send(json!({"type":"modelList","ids":result["models"]})),
             "ping" => self.notice("선택한 사내 모델의 연결과 응답 형식을 확인했습니다."),
-            "minutesDraft" | "minutesRevise" => self
-                .send(json!({"type":"draft","id":self.current["id"],"minutes":result["minutes"]})),
+            "minutesDraft" | "minutesRevise" => self.send(draft_event(&self.current, &result)),
             "review" if result["keptPrevious"] != true => {
-                terminology::merge_review(&mut self.current, &self.opts, result["rows"].clone());
+                let mut next = self.current.clone();
+                terminology::merge_review(&mut next, &self.opts, result["rows"].clone());
                 if result["rows"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|r| r["status"] == "suggested"))
                 {
-                    self.current["reviewModel"] = model.into();
+                    next["reviewModel"] = model.into();
                 } else {
-                    if let Some(obj) = self.current.as_object_mut() {
+                    if let Some(obj) = next.as_object_mut() {
                         obj.remove("reviewModel");
                     }
                     self.notice("새 추천이 없습니다. 확인이 필요한 구간은 직접 들어 보세요.");
                 }
-                let saved = self.save();
-                self.state();
-                saved?;
+                self.save_transcript(next)?;
             }
             _ => (),
         }
@@ -317,6 +327,41 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_event_keeps_review_candidates_local_and_separate() {
+        let doc = json!({"id":"m","rows":[{"text":"요청"}]});
+        let result = json!({"minutes":"## 논의 내용\n- 점검\n\n## 후속 작업\n",
+            "taskCandidates":["검토 | 미기재 | 미기재"],
+            "reviewItems":[{"section":"안건","reason":"확인 필요","rows":[0]}]});
+        let event = draft_event(&doc, &result);
+        assert_eq!(event["minutes"], result["minutes"]);
+        assert_eq!(event["sourceVersion"], documents::version(&doc));
+        assert_eq!(event["minutesReview"]["tasks"], result["taskCandidates"]);
+        assert_eq!(event["minutesReview"]["items"], result["reviewItems"]);
+        assert_eq!(draft_event(&doc, &json!({"minutes":"점검"}))["minutesReview"],
+            json!({"tasks":[],"items":[]}));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn minutes_cancel_and_stale_request_do_not_change_the_editor_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = Controller::new(
+            tmp.path().to_owned(), Arc::new(move |event| tx.send(event).unwrap()),
+            Arc::new(false.into()),
+        ).unwrap();
+        app.opts["baseURL"] = "https://a.invalid".into();
+        app.current = json!({"id":"m","rows":[{"text":"점검 예정"}],"minutes":"직접 편집"});
+        let before = app.current.clone();
+        let mut request = json!({"action":"minutesDraft", "id":"m", "sourceVersion":documents::version(&before)});
+        app.ai_action(&request).unwrap();
+        assert!(rx.try_iter().any(|e| e["type"]=="minutesCancelled" && e["id"]=="m"));
+        request["sourceVersion"] = "old".into();
+        assert!(app.ai_action(&request).unwrap_err().contains("변경"));
+        assert_eq!(app.current, before);
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]

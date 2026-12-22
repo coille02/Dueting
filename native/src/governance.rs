@@ -287,13 +287,9 @@ impl Controller {
         let Some(exempt) = policy["autoTrashExempt"].as_array() else {
             return (0, 0);
         };
-        let root = self.home.join("Sessions");
-        if [&self.home, &root]
-            .iter()
-            .any(|p| !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
-        {
+        let Ok(root) = self.sessions_dir() else {
             return (0, 1);
-        }
+        };
         let Ok(entries) = fs::read_dir(root) else {
             return (0, 1);
         };
@@ -684,5 +680,9 @@ mod tests {
         ctl.opts = policy;
         ctl.apply_startup_retention();
         assert!(ready.exists());
+        let moved = temp.path().join("other");
+        fs::rename(&sessions, &moved).unwrap();
+        symlink(moved, sessions).unwrap();
+        assert_eq!(ctl.sweep(&ctl.opts, later, |_| panic!("linked root")), (0, 1));
     }
 }

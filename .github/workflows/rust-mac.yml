@@ -70,7 +70,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/browser"
           "$RUNNER_TEMP/browser/bin/pip" install playwright==1.55.0
           export CHROME_BIN="$(command -v google-chrome)"
-          for suite in smoke governance_check speakers_check comparison_check transcription_check; do
+          for suite in smoke minutes_check history_check governance_check speakers_check comparison_check transcription_check; do
             "$RUNNER_TEMP/browser/bin/python" "tests/$suite.py"
           done
   build:

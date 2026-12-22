@@ -174,15 +174,9 @@ impl Controller {
         if enable && self.opts["localGlossary"] != true {
             return Err("설정에서 로컬 용어 교정을 먼저 켜세요.".into());
         }
-        let old = self.current.clone();
-        let n = apply(&mut self.current, &self.opts, enable);
-        if let Err(err) = self.save() {
-            self.current = old;
-            // A Markdown failure may follow a successful session.json write.
-            let _ = self.save();
-            return Err(err);
-        }
-        self.state();
+        let mut next = self.current.clone();
+        let n = apply(&mut next, &self.opts, enable);
+        self.save_transcript(next)?;
         if enable {
             let suggestions = self.current["rows"].as_array().into_iter().flatten()
                 .filter(|r| r["glossarySuggestion"].is_string()).count();

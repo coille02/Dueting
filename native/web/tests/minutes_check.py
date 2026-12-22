@@ -1,0 +1,224 @@
+"""Exercise draft review, evidence playback and Jira preview in the offline bundle."""
+import os
+
+from smoke import mount, sync_playwright
+
+
+def check_task_clicks(page):
+    def emit(kind, **kw):
+        page.evaluate("event => window.emit(event)", dict(type=kind, **kw))
+
+    def go(action):
+        page.locator(f"[data-go={action}]").first.click()
+
+    def commands():
+        return page.evaluate("commands.splice(0)")
+
+    errors = mount(page)
+    assert commands() == [dict(action="boot")]
+    opts = dict(quality="koasr", language="ko", model="mock", modelIDs="mock",
+                glossary="", baseURL="https://ai.example.test/v1")
+    emit("prefs", opts=opts, keySource="키체인", ready=dict(a=True, b=False), jira=dict(mode="off"))
+    labels = ["접근권한 확인", "일정 조율", "배포 계획 다시 확인"]
+    rows = [dict(id=i, start=i*10, end=i*10+5, a=label, b="", text=label+" 부탁드립니다.",
+                 status="check" if i == 2 else "solo") for i, label in enumerate(labels)]
+    doc = dict(id="multi", title="운영 회의", state="done", created=1700000000, duration=25,
+               quality="koasr", language="ko", rows=rows, peaks=[0.1, 0.5])
+    emit("state", session=doc, history=[doc], sourceVersion="a")
+    go("minutes")
+    go("minutesDraft")
+    assert commands()[0]["action"] == "minutesDraft"
+    tags = ["근거 00:00:00", "근거 00:00:10", "원문 대조 필요"]
+    tasks = [f"{label} 〔{tag}〕 | 미기재 | 미기재" for label, tag in zip(labels, tags)]
+    emit("draft", id=doc["id"], sourceVersion="a", minutes="## 논의 내용\n- 권한 검토 〔근거 00:00:00〕\n\n## 후속 작업\n",
+         minutesReview=dict(tasks=tasks, items=[]))
+    queue = page.locator("#minutesReview")
+    accept = queue.locator("[data-review=accept]")
+    accept.first.dblclick(delay=60)
+    go("previewWiki")
+    wiki = page.input_value("#issueBody")
+    assert commands() == []
+    assert accept.count() == 2 and labels[0] in wiki and labels[1] not in wiki, wiki
+    go("backEditor")
+    queue.locator("[data-review=dismiss]").first.click()
+
+    def play_candidate(container):
+        item = container.locator(".reviewRow").filter(has_text=labels[2])
+        button = item.locator("[data-evidence]")
+        assert button.count() == 1 and "후보" in button.inner_text(), item.inner_text()
+        button.click()
+        assert commands() == [dict(action="play", start=20, end=25)]
+
+    play_candidate(queue)
+    accept.first.press("Enter")
+    evidence = page.locator("#sourceHint")
+    evidence.locator("summary").click()
+    play_candidate(evidence)
+    go("saveMinutes")
+    saved, = commands()
+    assert "minutesReview" not in saved and tasks[2] in saved["value"]
+    emit("minutesSaved", id=doc["id"], minutes=saved["value"], sourceVersion="b", minutesStale=False)
+    go("leaveMinutes")
+    go("minutes")
+    evidence.locator("summary").click()
+    play_candidate(evidence)
+    assert not errors, errors
+
+
+def check_review_position(page):
+    errors = mount(page)
+
+    def emit(kind, **kw):
+        page.evaluate("event => window.emit(event)", dict(type=kind, **kw))
+
+    rows = [dict(id=i, start=i*10, end=i*10+5, a="검증", b="", text=f"검증 작업 {i}번 요청", status="solo")
+            for i in range(68)]
+    tasks = [f"검증 작업 {i}번 요청 〔근거 00:00:{i*10:02}〕 | 미기재 | 미기재" for i in range(6)]
+    notes = "## 논의 내용\n" + "".join("- " + task.split(" |")[0] + "\n" for task in tasks)
+    doc = dict(id="meeting", title="검증", state="done", created=1700000000, duration=680, peaks=[.1],
+               quality="koasr", language="ko", rows=rows, minutes=notes, minutesReview=dict(tasks=tasks, items=[]))
+    emit("state", session=doc, history=[doc], sourceVersion="a", minutesStale=False)
+    page.click("[data-go=minutes]")
+    page.click("#sourceHint summary")
+    lists = page.locator("#minutesDialog .reviewList")
+    before = lists.evaluate_all("els => els.map(el => { el.scrollTop = el.scrollHeight; return el.scrollTop })")
+    assert len(before) == 2 and min(before) > 0
+    editor = page.locator("#documentText")
+    editor.press("End")
+    editor.press("x")
+    assert lists.evaluate_all("els => els.map(el => el.scrollTop)") == before
+    editor.fill(notes.replace("00:00:50", "00:01:00"))
+    page.locator("#sourceHint [data-evidence]").last.click()
+    assert page.evaluate("commands.at(-1)") == dict(action="play", start=60, end=65)
+    page.locator("#minutesReview [data-review=accept]").nth(4).click()
+    assert tasks[4] in editor.input_value()
+    assert min(lists.evaluate_all("els => els.map(el => el.scrollTop)")) > 0
+    assert not errors, errors
+
+
+def run():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("CHROME_BIN"))
+        page = browser.new_page(offline=True, viewport={"width": 920, "height": 575})
+        errors = mount(page)
+
+        def emit(kind, **kw):
+            page.evaluate("event => window.emit(event)", dict(type=kind, **kw))
+
+        def go(action):
+            page.locator(f"[data-go={action}]").first.click()
+
+        def commands():
+            return page.evaluate("commands.splice(0)")
+
+        assert commands() == [dict(action="boot")]
+        opts = dict(quality="koasr", language="ko", model="mock", modelIDs="mock",
+                    glossary="", baseURL="https://ai.example.test/v1")
+        emit("prefs", opts=opts, keySource="키체인", ready=dict(a=True, b=False), jira=dict(mode="off"))
+        spoken = "접근권한 확인 후 일정 조율 부탁드립니다."
+        row = dict(id=0, start=0, end=5, a=spoken, b="", text=spoken, status="solo", reason="단독")
+        doc = dict(id="sample", title="운영 회의", state="done", created=1700000000,
+                   quality="koasr", language="ko", duration=5, rows=[row], peaks=[0.1, 0.5])
+        emit("state", session=doc, history=[doc], sourceVersion="a")
+        go("minutes")
+        editor = page.locator("#documentText")
+        editor.fill("직접 작성한 메모")
+        go("leaveMinutes")
+        assert page.is_visible("#discardNotes")
+        go("minutesDraft")
+        request = dict(action="minutesDraft", id="sample", instruction="", sourceVersion="a")
+        assert page.is_disabled("[data-go=minutesDraft]")
+        assert page.is_disabled("[data-go=minutesRevise]")
+        sent = commands()
+        assert sent == [request], sent
+        emit("busy", job="minutesDraft")
+        emit("progress", stage="사내 모델 회의록 정리 1/1", progress=0)
+        assert "0%" not in page.inner_text("#busyDialog")
+        assert "사내 모델 응답 대기 중" in page.inner_text("#stage")
+        emit("progress", stage="원문 대조 중", progress=0.9)
+        assert "원문 대조 중" in page.inner_text("#stage") and "90%" not in page.inner_text("#busyDialog")
+        emit("minutesCancelled", id="sample")
+        emit("busy", job="")
+        assert page.is_visible("#draftHint") and "취소" in page.inner_text("#draftHint")
+        assert editor.input_value() == "직접 작성한 메모"
+
+        go("minutesDraft")
+        assert commands() == [request]
+        emit("busy", job="minutesDraft")
+        draft = "## 논의 내용\n- 권한 점검 〔근거 00:00:00〕\n\n## 후속 작업\n"
+        tasks = ["접근권한 확인 〔근거 00:00:00〕 | 미기재 | 미기재", "일정 조율 〔근거 00:00:00〕 | 미기재 | 미기재"]
+        items = [dict(section="논의 내용", reason="원문 불일치", rows=[0], text="위험 문구")]
+        emit("draft", id="sample", sourceVersion="a", minutes=draft, minutesReview=dict(tasks=tasks, items=items))
+        emit("busy", job="")
+        assert editor.input_value() == draft
+        assert page.is_hidden("#discardNotes") and page.is_visible("[data-go=saveMinutes]")
+        assert editor.bounding_box()["y"] + 80 < page.locator("#docFooter").bounding_box()["y"]
+        review = page.locator("#minutesReview")
+        accept = review.locator("[data-review=accept]")
+        assert accept.count() == 2 and accept.first.is_visible()
+        play = page.locator("#sourceHint [data-evidence]").first
+        if not play.is_visible():
+            page.locator("#sourceHint summary").first.click()
+        play.click()
+        assert commands() == [dict(action="play", start=0, end=5)]
+
+        accept.first.click()
+        approved = editor.input_value()
+        assert approved.split("## 후속 작업")[1].strip() == "- " + tasks[0]
+        assert "위험 문구" not in approved and "일정 조율" not in approved
+        go("previousDraft")
+        assert editor.input_value() == "직접 작성한 메모" and not accept.count()
+        go("previousDraft")
+        assert editor.input_value() == approved and accept.count() == 1
+        pending = dict(tasks=tasks[1:], items=items)
+        go("saveMinutes")
+        assert commands() == [dict(action="saveMinutes", id="sample", value=approved,
+                                   sourceVersion="a", minutesReview=pending)]
+        emit("minutesSaved", id="sample", minutes=approved, sourceVersion="b", minutesReview=pending)
+        go("leaveMinutes")
+        go("minutes")
+        assert editor.input_value() == approved and accept.count() == 1
+        assert "일정 조율" in review.inner_text() and "원문 불일치" in review.inner_text()
+        go("previewWiki")
+        wiki = page.input_value("#issueBody")
+        assert "|접근권한 확인" in wiki and "일정 조율" not in wiki and "위험 문구" not in wiki
+        go("backEditor")
+        review.locator("[data-review=dismiss]").click()
+        review.locator("[data-review=discard]").click()
+        assert editor.input_value() == approved and not accept.count()
+        assert commands() == [] and not errors, errors
+        go("saveMinutes")
+        assert commands() == [dict(action="saveMinutes", id="sample", value=approved, sourceVersion="b")]
+        editor.fill(approved + "추가 편집")
+        emit("minutesSaved", id="sample", minutes=approved, sourceVersion="partial", minutesStale=False,
+             markdownError="Markdown 저장에 실패했습니다. 권한을 확인하세요.")
+        assert "권한" in page.inner_text("#draftHint") and "Markdown" in page.inner_text("#saveState")
+        assert editor.input_value() == approved + "추가 편집"
+        go("saveMinutes")
+        assert commands() == [dict(action="saveMinutes", id="sample", value=approved + "추가 편집",
+                                   sourceVersion="partial")]
+        emit("minutesSaved", id="sample", minutes=approved+"추가 편집", sourceVersion="c", minutesStale=False)
+        assert "실패" not in page.inner_text("#saveState") and "권한" not in page.inner_text("#draftHint")
+        go("leaveMinutes")
+        go("minutes")
+        assert review.is_hidden()
+        editor.fill("유지할 내용")
+        go("minutesDraft")
+        assert commands() == [dict(request, sourceVersion="c")]
+        emit("draft", id="sample", sourceVersion="b", minutes="오래된 응답")
+        assert editor.input_value() == "유지할 내용"
+        assert "변경" in page.inner_text("#draftHint")
+        page.evaluate("""() => {window.__TAURI_INTERNALS__.invoke = async () => {throw Error('not-for-display')}}""")
+        go("minutesDraft")
+        page.locator("#draftHint").filter(has_text="앱과 통신할 수 없습니다").wait_for()
+        assert page.is_enabled("[data-go=minutesDraft]")
+        assert editor.input_value() == "유지할 내용" and "not-for-display" not in page.inner_text("body")
+        assert not errors, errors
+        check_task_clicks(browser.new_page(offline=True, viewport={"width": 1300, "height": 980}))
+        check_review_position(browser.new_page(offline=True, viewport={"width": 1120, "height": 740}))
+        browser.close()
+        print("Minutes cancellation, evidence, review, restoration and Jira preview passed")
+
+
+if __name__ == "__main__":
+    run()

@@ -27,6 +27,10 @@ function dispatch(message: Command) {
   // The native app emits safe, localized errors via the event stream.
   // Never echo raw IPC rejection strings, which can contain request data.
   void invoke('dispatch', { message }).catch(() => {
+    if (message.action === 'minutesDraft' || message.action === 'minutesRevise') {
+      window.receive({ type: 'minutesError', id: message.id, message: '앱과 통신할 수 없습니다. 기존 내용을 유지했습니다. 다시 시도하세요.' })
+      return
+    }
     if (message.action === 'saveGlossary') glossaryListener?.({ type: 'error' })
     warn('앱과 통신할 수 없습니다. 작업 결과를 확인해 주세요.')
   })

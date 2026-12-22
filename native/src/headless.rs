@@ -24,6 +24,9 @@ pub fn export(_: &str, _: &str) -> Option<PathBuf> {
 pub fn open(_: &str) -> Res<()> {
     Err("Finder 없음".into())
 }
+pub fn reveal(_: &Path) -> Res<()> {
+    Err("Finder 없음".into())
+}
 pub fn remove(_: &Path) -> Res<()> {
     Err("휴지통 없음".into())
 }
