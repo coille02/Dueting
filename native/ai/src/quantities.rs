@@ -281,7 +281,11 @@ pub(crate) fn compare_measurements(a: &str, b: &str) -> Measurements {
     let (mut ai, mut bi) = (0, 0);
     let mut same_context = !left.is_empty();
     for ((x, cx), (y, cy)) in left.iter().zip(&right) {
-        if cx != cy || x.unit == AMBIGUOUS || x.value != y.value || x.unit != y.unit {
+        if cx.qualifiers != cy.qualifiers
+            || x.unit == AMBIGUOUS
+            || x.value != y.value
+            || x.unit != y.unit
+        {
             return Measurements::Different;
         }
         let (Some(ax), Some(by)) = (a.get(ai..x.span.start), b.get(bi..y.span.start)) else {
@@ -297,7 +301,6 @@ pub(crate) fn compare_measurements(a: &str, b: &str) -> Measurements {
         Measurements::Other
     }
 }
-
 
 // A claim may omit qualifiers but cannot transfer a value between transactions
 // or from a monthly limit to a per-payment limit.
@@ -336,35 +339,105 @@ fn qualifiers(text: &str) -> Qualifiers<'_> {
     Qualifiers { action, period, fee: text.contains("수수료") }
 }
 
-fn qualified(text: &str) -> Vec<(Quantity<'_>, Qualifiers<'_>)> {
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    qualifiers: Qualifiers<'a>,
+    subject: &'a str,
+}
+
+fn qualified(text: &str) -> Vec<(Quantity<'_>, Context<'_>)> {
+    static MONEY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("^(?:{CURRENCY})$")).unwrap());
     let groups = quantities(text);
-    let mut result: Vec<Qualifiers<'_>> = Vec::with_capacity(groups.len());
+    let mut result: Vec<Context<'_>> = Vec::with_capacity(groups.len());
     let mut postfix = false;
     let mut left = 0;
-    let breaks = [',', '.', ';', '\n', '|', '。'];
+    let breaks = [',', '，', '.', ';', '\n', '|', '。', '!', '?'];
     for (i, q) in groups.iter().enumerate() {
         let previous = &text[left..q.span.start];
-        let before = previous.rsplit(breaks).next().unwrap_or_default();
+        let before = previous
+            .trim_end()
+            .trim_end_matches([',', '，'])
+            .rsplit(breaks)
+            .next()
+            .unwrap_or_default();
         let right = groups.get(i + 1).map_or(text.len(), |n| n.span.start);
-        let after = text[q.span.end..right].split(breaks).next().unwrap_or_default();
+        let mut end = q.span.end;
+        if !q.unit.is_empty() && !text[q.span.clone()].ends_with(q.unit) {
+            let rest = text[end..right].trim_start();
+            if rest.starts_with(q.unit) {
+                end = right - rest.len() + q.unit.len();
+            }
+        }
+        let after = text[end..right]
+            .split(breaks)
+            .next()
+            .unwrap_or_default();
         let mut prefix = qualifiers(before);
         let suffix = qualifiers(after);
         if i == 0 || previous.contains(breaks) {
             postfix = prefix == Qualifiers::default() && suffix != Qualifiers::default();
         } else if !postfix && prefix.action.is_none() {
             // The amount in "입금 2건 총 2만원" belongs to the same transaction.
-            prefix.action = result[i - 1].action;
-            prefix.period = prefix.period.or(result[i - 1].period);
+            prefix.action = result[i - 1].qualifiers.action;
+            prefix.period = prefix.period.or(result[i - 1].qualifiers.period);
         }
-        result.push(if postfix { suffix } else { prefix });
-        left = q.span.end;
+        let subject = if MONEY.is_match(q.unit) || q.value.contains(['$', '€', '₩', '¥', '£'])
+        {
+            if before.trim().is_empty() {
+                after
+            } else if matches!(subject_word(before.trim()), "비용" | "금액") {
+                previous
+                    .rsplit(['.', ';', '\n', '|', '。', '!', '?'])
+                    .next()
+                    .unwrap_or_default()
+            } else {
+                before
+            }
+        } else {
+            ""
+        };
+        result.push(Context {
+            qualifiers: if postfix { suffix } else { prefix },
+            subject,
+        });
+        left = end;
     }
     groups.into_iter().zip(result).collect()
 }
 
+pub(super) fn subject_word(word: &str) -> &str {
+    let stem = word.trim_matches([':', ',', '，']).trim_end_matches("입니다");
+    stem.strip_suffix(['을', '를', '의', '이', '가', '은', '는'])
+        .unwrap_or(stem)
+}
+
+fn subject_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，'))
+}
+
+pub(super) fn mentions_subject(source: &str, word: &str) -> bool {
+    subject_words(source)
+        .any(|token| token == word || subject_word(token) == word)
+}
+
+impl Context<'_> {
+    fn covers(&self, claim: &Self) -> bool {
+        self.qualifiers.covers(&claim.qualifiers)
+            && subject_words(claim.subject).all(|word| {
+                let word = subject_word(word);
+                matches!(word, "" | "이고" | "이며" | "비용" | "금액")
+                    || (claim.qualifiers.period.is_some() && matches!(word, "월" | "일" | "연" | "건"))
+                    || claim.qualifiers.action == Some(word)
+                    || qualifiers(word).period.is_some()
+                    || mentions_subject(self.subject, word)
+            })
+    }
+}
+
 pub(crate) struct Quantities<'a> {
     source: &'a str,
-    values: HashMap<(String, &'a str), Vec<Qualifiers<'a>>>,
+    values: HashMap<(String, &'a str), Vec<Context<'a>>>,
     spans: Vec<Range<usize>>,
 }
 
@@ -391,9 +464,14 @@ impl<'a> Quantities<'a> {
     }
 
     pub(crate) fn supports(&self, text: &str) -> bool {
-        qualified(text).into_iter().all(|(q, claim)| {
-            self.values.get(&(q.value, q.unit))
-                .is_some_and(|entries| entries.iter().any(|entry| entry.covers(&claim)))
+        self.first_unsupported(text).is_none()
+    }
+
+    pub(super) fn first_unsupported(&self, text: &str) -> Option<usize> {
+        qualified(text).into_iter().find_map(|(q, claim)| {
+            let supported = self.values.get(&(q.value, q.unit))
+                .is_some_and(|entries| entries.iter().any(|entry| entry.covers(&claim)));
+            (!supported).then_some(q.span.start)
         })
     }
 
@@ -406,10 +484,19 @@ impl<'a> Quantities<'a> {
         self.spans.get(next).is_none_or(|span| offset <= span.start)
     }
 
+    pub(super) fn literal_contexts<'b>(
+        &'b self,
+        text: &'b str,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'b {
+        self.source.match_indices(text).filter_map(move |(start, _)| {
+            let end = start + text.len();
+            (self.boundary(start) && self.boundary(end))
+                .then(|| (&self.source[..start], &self.source[end..]))
+        })
+    }
+
     pub(crate) fn contains_literal(&self, text: &str) -> bool {
-        self.source
-            .match_indices(text)
-            .any(|(start, _)| self.boundary(start) && self.boundary(start + text.len()))
+        self.literal_contexts(text).next().is_some()
     }
 
     pub(crate) fn contains_deadline(&self, text: &str) -> bool {

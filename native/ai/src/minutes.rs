@@ -1,7 +1,7 @@
 use crate::{
     api::{sensitive, Session},
-    grounding::{self, Citation},
-    progress, Emit, Safe, Transport,
+    grounding::{self, Citation, Decision, MeetingDetail},
+    progress, quantities::Quantities, Emit, Safe, Transport,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -11,9 +11,12 @@ const BATCH_CHARS: usize = 12_000;
 const MAX_BATCHES: usize = 32;
 const BAD_REPLY: &str = "사내 모델의 응답을 회의록 JSON으로 읽을 수 없습니다.";
 const SHAPE: &str = "응답 형식이나 항목 수가 올바르지 않습니다.";
+const NO_CONTENT: &str = "원문에서 확인할 수 있는 회의록 본문이 없습니다. 기존 내용을 유지합니다.";
 const BAD_INPUT: &str = "회의록을 만들 전사문이나 수정할 회의록을 확인하세요.";
 const SECRET: &str =
     "인증 정보로 보이는 문자열이 있습니다. 전사문, 회의록 및 수정 요청을 확인하세요.";
+const OPEN: usize = FIELDS.len();
+const MAX_REVIEW: usize = 500;
 const UNKNOWN: &str = "미기재";
 const FIELDS: [(&str, &str); 6] = [
     ("when", "일시"),
@@ -27,8 +30,10 @@ const FIELDS: [(&str, &str); 6] = [
 struct Invalid(&'static str, &'static str);
 
 enum Evidence {
+    Topic,
     Summary,
     Literal,
+    Meeting(MeetingDetail),
     Deadline,
 }
 
@@ -40,8 +45,11 @@ mode가 draft면 전사 자료를 간결하게 요약하고, revise면 기존 �
 일시, 참석자 이름, 작업 담당자, 기한, 숫자는 자료에 명시된 표현만 그대로 사용하세요.
 한글로 쓴 수량은 한글로 유지하세요. 예를 들어 ‘여덟 시간’은 그대로 쓰세요.
 숫자와 단위를 함께 복사하고, 서로 다른 발언의 숫자와 단위를 조합하지 마세요.
-언급된 사람을 참석자로 추정하지 마세요. 제안, 미정, 보류를 결정으로 바꾸지 마세요.
+언급된 사람을 참석자로 추정하지 마세요. 질문, 제안, 예정, 미정은 discussion에 원문 그대로 남기세요.
+보류로 확정한 경우에만 보류 결정을 기록하세요. 승인이나 실행으로 바꾸지 마세요.
+조건부 승인은 조건을 포함한 원문 전체를 discussion에 남기세요. 철회한 승인은 제외하세요.
 확정된 결정만 decisions에, 실제로 요청하거나 약속한 후속 작업만 tasks에 넣으세요.
+작업을 맡은 사람이 명시된 경우에만 owner를 채우세요. 전달받는 사람을 담당자로 추정하지 마세요.
 결정과 후속 작업은 발언 중 핵심 구절을 그대로 인용하되 시각이나 근거 표시는 넣지 마세요.
 입금과 출금, 월 한도와 건별 한도를 구분하세요. 앞선 결정이 번복되면 마지막 결정만 남기세요.
 모든 값은 한 줄짜리 평문입니다. 표, 링크, 마크업, 코드, 설명 없이 아래 모양의 JSON 객체만 출력하세요.
@@ -49,7 +57,7 @@ mode가 draft면 전사 자료를 간결하게 요약하고, revise면 기존 �
 attendees, agenda, discussion, decisions는 각각 문자열 배열이고 tasks는 작업 객체 배열입니다.
 "#;
 static LIST_MARKER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*[-+][ \t]+").unwrap());
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*[-+*][ \t]+").unwrap());
 static CITATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r" ?〔(?:근거 [0-9]{2}:[0-9]{2}:[0-9]{2}|원문 대조 필요)〕").unwrap()
 });
@@ -59,7 +67,8 @@ pub fn revision_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 static INVALID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\p{C}\p{Z}&&[^ ]]|[{}|〔〕\x60]|\[~|!\S+!|\]\(|!\[|<[/!A-Za-z]|^h[1-6]\. ").unwrap()
+    Regex::new(r"[\p{C}\p{Z}&&[^ ]]|[{}|〔〕\x60]|\[~|!\S+!|\]\(|!\[|<[/!A-Za-z]|^h[1-6]\. ")
+        .unwrap()
 });
 
 // Split at utterance or word boundaries when possible, retaining delimiters.
@@ -93,8 +102,10 @@ pub(super) fn chunks(mut source: &str) -> Safe<Vec<&str>> {
 #[derive(Default)]
 struct Notes {
     // Preserve insertion order and remove duplicates across chunks, per section.
-    fields: [Vec<String>; 6],
-    seen: [HashSet<String>; 6],
+    fields: [Vec<String>; OPEN + 1],
+    seen: [HashSet<String>; OPEN + 1],
+    review: Vec<Value>,
+    empty_parts: usize,
 }
 
 impl Notes {
@@ -104,48 +115,71 @@ impl Notes {
         }
     }
 
-    fn append(&mut self, data: &Value, source: &str, key: &str,
-        rows: Option<&[Value]>, transcript: Option<&grounding::Evidence<'_>>) -> Result<(), Invalid> {
-        use Evidence::{Deadline, Literal, Summary};
+    fn defer(
+        &mut self,
+        rows: Option<&[Value]>,
+        item: &str,
+        error: Invalid,
+        numbers: &Quantities<'_>,
+    ) -> Result<(), Invalid> {
+        let Some(rows) = rows else {
+            return Err(error);
+        };
+        if self.review.len() >= MAX_REVIEW {
+            return Err(Invalid("본문", "재확인할 항목이 너무 많습니다."));
+        }
+        let Invalid(section, reason) = error;
+        self.review.push(json!({
+            "section": section, "reason": reason,
+            "rows": grounding::candidates(rows, item),
+            "text": review_excerpt(item, numbers),
+        }));
+        Ok(())
+    }
+
+    fn append(
+        &mut self,
+        data: &Value,
+        source: &str,
+        key: &str,
+        rows: Option<&[Value]>,
+        transcript: Option<&grounding::Evidence<'_>>,
+        draft: bool,
+    ) -> Result<(), Invalid> {
+        use Evidence::{Deadline, Literal, Meeting, Summary, Topic};
         if data.as_object().map(|obj| obj.len()) != Some(FIELDS.len()) {
             return Err(Invalid("전체", SHAPE));
         }
         let chunk = grounding::Evidence::new(source);
-        let plain = |value: &Value, field: &'static str, evidence: Evidence, optional: bool|
-         -> Result<String, Invalid> {
-            let raw = value.as_str().ok_or(Invalid(field, SHAPE))?;
-            if raw.chars().count() > 1000 {
-                return Err(Invalid(field, "한 항목이 1,000자를 넘습니다."));
-            }
-            let text = raw.trim();
-            if text.is_empty() || text == UNKNOWN {
-                return if optional {
-                    Ok(String::new())
-                } else {
-                    Err(Invalid(field, "빈 항목이 있습니다."))
-                };
-            }
-            if sensitive(text, key) {
-                return Err(Invalid(field, "인증 정보로 보이는 응답을 차단했습니다."));
-            }
-            if INVALID.is_match(text) {
-                return Err(Invalid(field, "허용되지 않는 서식이나 문자가 있습니다."));
-            }
+        let check = |text: &str, field: &'static str, evidence: Evidence| {
             for proof in std::iter::once(&chunk).chain(transcript) {
                 if !proof.numbers.supports(text) {
-                    return Err(Invalid(field, "원문과 숫자, 단위, 거래 유형 또는 한도 기준이 다릅니다."));
+                    return Err(Invalid(
+                        field,
+                        "원문과 대상, 숫자, 단위, 거래 유형 또는 한도 기준이 다릅니다.",
+                    ));
                 }
                 let supported = match evidence {
-                    Summary => {
+                    Topic if proof.supports_topic(text) => true,
+                    Topic | Summary => {
                         if !proof.supports_actions(text) {
-                            // An untimed text import may have no decision language to compare.
                             if rows.is_none() && !proof.has_actions() {
                                 return Ok(Citation::Unverified.annotate(text));
                             }
-                            return Err(Invalid(field, "승인·보류, 거래 상태 또는 부정 표현이 원문과 다릅니다."));
+                            return Err(Invalid(
+                                field,
+                                "대상과 조건, 승인·보류, 거래 상태 또는 부정 표현을 원문과 대조하세요.",
+                            ));
                         }
                         true
                     }
+                    Meeting(detail) if !proof.meeting_detail(text, detail) => {
+                        return Err(Invalid(
+                            field,
+                            "이번 회의의 일시 또는 참석자인지 원문을 확인하세요.",
+                        ));
+                    }
+                    Meeting(_) => true,
                     Literal => proof.numbers.contains_literal(text),
                     Deadline => proof.numbers.contains_deadline(text),
                 };
@@ -155,54 +189,154 @@ impl Notes {
             }
             Ok(text.to_owned())
         };
-        self.insert(0, &plain(&data["when"], FIELDS[0].1, Literal, true)?);
+        let review_rows = rows.filter(|_| draft);
         let mut content = false;
-        for (i, (field, label)) in FIELDS.iter().copied().enumerate().skip(1) {
-            let values = data[field].as_array().ok_or(Invalid(label, SHAPE))?;
+        for (i, (field, label)) in FIELDS.iter().copied().enumerate() {
+            let values = if field == "when" {
+                std::slice::from_ref(&data[field])
+            } else {
+                data[field]
+                    .as_array()
+                    .ok_or(Invalid(label, SHAPE))?
+                    .as_slice()
+            };
             if values.len() > 100 {
                 return Err(Invalid(label, "항목이 100개를 넘습니다."));
             }
             content |= i >= 2 && !values.is_empty();
             for value in values {
-                if field == "tasks" {
+                let (text, owner, due) = if field == "tasks" {
                     if value.as_object().map(|obj| obj.len()) != Some(3) {
                         return Err(Invalid(label, SHAPE));
                     }
-                    let work = plain(&value["work"], label, Summary, false)?;
-                    let owner = plain(&value["owner"], "담당자", Literal, true)?;
-                    let due = plain(&value["due"], "기한", Deadline, true)?;
-                    let work = match rows {
-                        Some(rows) => grounding::cite(rows, &work, &owner, &due).annotate(&work),
-                        None => work,
-                    };
-                    self.insert(
-                        i,
-                        &format!("{work} | {} | {}", or_unknown(&owner), or_unknown(&due)),
-                    );
+                    (
+                        plain(&value["work"], key, label, false)?,
+                        plain(&value["owner"], key, "담당자", true)?,
+                        plain(&value["due"], key, "기한", true)?,
+                    )
                 } else {
-                    let evidence = if field == "attendees" { Literal } else { Summary };
-                    let item = plain(value, label, evidence, false)?;
-                    if let ("decisions", Some(rows)) = (field, rows) {
-                        let citation = grounding::cite(rows, &item, "", "");
-                        if matches!(citation, Citation::Superseded) {
-                            self.insert(3, &format!("이후 변경 가능성 · {}", citation.annotate(&item)));
-                        } else {
-                            self.insert(i, &citation.annotate(&item));
-                        }
-                    } else {
-                        self.insert(i, &item);
+                    (plain(value, key, label, field == "when")?, "", "")
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                let evidence = match field {
+                    "when" => Meeting(MeetingDetail::Time),
+                    "attendees" => Meeting(MeetingDetail::Attendee),
+                    "agenda" | "discussion" => Topic,
+                    _ => Summary,
+                };
+                let checked = check(text, label, evidence).and_then(|item| {
+                    if !owner.is_empty() {
+                        check(owner, "담당자", Literal)?;
                     }
+                    if !due.is_empty() {
+                        check(due, "기한", Deadline)?;
+                    }
+                    Ok(item)
+                });
+                let item = match checked {
+                    Err(error) => {
+                        self.defer(review_rows, text, error, &chunk.numbers)?;
+                        continue;
+                    }
+                    Ok(item) => item,
+                };
+                match (field, rows) {
+                    ("tasks", _) => {
+                        let citation = rows.map(|r| grounding::cite(r, &item, owner, due));
+                        let (work, owner, due) = match citation {
+                            None => (item, owner, due),
+                            Some(at @ Citation::At(_)) => (at.annotate(&item), owner, due),
+                            Some(unverified @ Citation::Unverified)
+                                if chunk.numbers.contains_literal(&item)
+                                    && transcript
+                                        .is_some_and(|m| m.numbers.contains_literal(&item)) =>
+                            {
+                                (unverified.annotate(&item), "", "")
+                            }
+                            _ => {
+                                let error =
+                                    Invalid(label, "원문에서 요청이나 약속을 확인하지 못했습니다.");
+                                self.defer(review_rows, &item, error, &chunk.numbers)?;
+                                continue;
+                            }
+                        };
+                        self.insert(
+                            i,
+                            &format!("{work} | {} | {}", or_unknown(owner), or_unknown(due)),
+                        );
+                    }
+                    ("decisions", Some(rows)) => match grounding::decision(rows, &item) {
+                        Decision::Confirmed(text) => self.insert(i, &text),
+                        Decision::Open(text) => self.insert(OPEN, &text),
+                        Decision::Unsupported => {
+                            let error =
+                                Invalid(label, "확정한 결정인지 원문에서 확인할 수 없습니다.");
+                            self.defer(review_rows, &item, error, &chunk.numbers)?;
+                        }
+                    },
+                    ("agenda" | "discussion", Some(rows)) => {
+                        let citation = grounding::excerpt(rows, &item);
+                        if matches!(citation, Citation::Superseded) {
+                            self.defer(
+                                review_rows,
+                                &item,
+                                Invalid(label, "이후 발언에서 내용이 바뀌었습니다."),
+                                &chunk.numbers,
+                            )?;
+                        } else if field == "discussion"
+                            && grounding::tentative(&item)
+                            && !chunk.supports_topic(&item)
+                            && chunk.numbers.contains_literal(&item)
+                            && transcript.is_some_and(|m| m.numbers.contains_literal(&item))
+                        {
+                            self.insert(OPEN, &citation.annotate(&item));
+                        } else if matches!(citation, Citation::At(_)) {
+                            self.insert(i, &citation.annotate(&item));
+                        } else {
+                            self.insert(i, &item);
+                        }
+                    }
+                    _ => self.insert(i, &item),
                 }
             }
         }
         if !content {
-            return Err(Invalid("본문", "모델이 회의록 내용을 비워 두었습니다."));
+            if !draft {
+                return Err(Invalid("본문", "모델이 회의록 내용을 비워 두었습니다."));
+            }
+            self.empty_parts += 1;
         }
         Ok(())
     }
 
-    fn render(self) -> Safe<String> {
-        let [dates, attendees, agenda, discussion, decisions, tasks] = self.fields;
+    fn render(mut self, hold_tasks: bool) -> Safe<Value> {
+        if self.fields[2..].iter().all(Vec::is_empty) {
+            return Err(NO_CONTENT);
+        }
+        if self.empty_parts > 0 {
+            if self.review.len() >= MAX_REVIEW {
+                return Err("재확인할 항목이 너무 많습니다.");
+            }
+            self.review.push(json!({
+                "section": "요약 누락",
+                "reason": format!("전사문 {}개 구간에 요약이 없습니다. 원문을 확인하세요.", self.empty_parts),
+                "rows": []
+            }));
+        }
+        let [dates, attendees, agenda, discussion, decisions, mut tasks, open] = self.fields;
+        let mut result = json!({});
+        let task_chars = if hold_tasks {
+            let length: usize = tasks.iter().map(|s| s.chars().count() + 3).sum();
+            result["taskCandidates"] = std::mem::take(&mut tasks).into();
+            length
+        } else {
+            0
+        };
+        if !self.review.is_empty() {
+            result["reviewItems"] = self.review.into();
+        }
         let date = if dates.len() == 1 { &dates[0] } else { UNKNOWN };
         let mut text = format!(
             "## 회의 개요\n- 일시: {date}\n- 참석자: {}\n",
@@ -211,19 +345,75 @@ impl Notes {
         for (label, section) in [
             ("안건", agenda),
             ("논의 내용", discussion),
+            ("미결 사항", open),
             ("결정 사항", decisions),
             ("후속 작업", tasks),
         ] {
+            if label == "미결 사항" && section.is_empty() {
+                continue;
+            }
             text.push_str(&format!("\n## {label}\n"));
             for item in section {
                 text.push_str(&format!("- {item}\n"));
             }
         }
-        if text.chars().count() > 100_000 {
+        if text.chars().count() + task_chars > 100_000 {
             return Err("작성된 초안이 너무 깁니다. 더 짧게 정리하도록 요청하세요.");
         }
-        Ok(text)
+        result["minutes"] = text.into();
+        Ok(result)
     }
+}
+
+fn review_excerpt(item: &str, numbers: &Quantities<'_>) -> String {
+    const LIMIT: usize = 200;
+    const WINDOW: usize = LIMIT - 2;
+    let len = item.chars().count();
+    if len <= LIMIT {
+        return item.to_owned();
+    }
+    let focus = numbers
+        .first_unsupported(item)
+        .or_else(|| grounding::ACTION.find(item).map(|m| m.start()))
+        .unwrap_or(0);
+    let center = item[..focus].chars().count();
+    let start = center.saturating_sub(WINDOW / 2).min(len - WINDOW);
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    excerpt.extend(item.chars().skip(start).take(WINDOW));
+    if start + WINDOW < len {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+fn plain<'a>(
+    value: &'a Value,
+    key: &str,
+    field: &'static str,
+    optional: bool,
+) -> Result<&'a str, Invalid> {
+    let raw = value.as_str().ok_or(Invalid(field, SHAPE))?;
+    if raw.chars().count() > 1000 {
+        return Err(Invalid(field, "한 항목이 1,000자를 넘습니다."));
+    }
+    let text = raw.trim();
+    if text.is_empty() || text == UNKNOWN {
+        return if optional {
+            Ok("")
+        } else {
+            Err(Invalid(field, "빈 항목이 있습니다."))
+        };
+    }
+    if sensitive(text, key) {
+        return Err(Invalid(field, "인증 정보로 보이는 응답을 차단했습니다."));
+    }
+    if INVALID.is_match(text) || LIST_MARKER.is_match(text) {
+        return Err(Invalid(field, "허용되지 않는 서식이나 문자가 있습니다."));
+    }
+    Ok(text)
 }
 
 fn or_unknown(text: &str) -> &str {
@@ -262,7 +452,10 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
     if source.trim().is_empty() {
         return Err(BAD_INPUT.into());
     }
-    let rows = request.get("sourceRows").map(|r| r.as_array().map(Vec::as_slice).ok_or(BAD_INPUT)).transpose()?;
+    let rows = request
+        .get("sourceRows")
+        .map(|r| r.as_array().map(Vec::as_slice).ok_or(BAD_INPUT))
+        .transpose()?;
     let local = rows.map(grounding::transcript).transpose()?;
     let transcript = local.as_deref().map(grounding::Evidence::new);
     // Reject the entire input before sending anything, including a secret in
@@ -284,13 +477,23 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
         } else {
             std::borrow::Cow::Borrowed(*source)
         };
+        emit(
+            json!({"type":"progress","stage":"원문 대조 중","progress":(i as f64 + 0.9) / parts.len() as f64}),
+        );
         notes
-            .append(&data, &evidence, session.key, rows, transcript.as_ref())
+            .append(
+                &data,
+                &evidence,
+                session.key,
+                rows,
+                transcript.as_ref(),
+                mode == "draft",
+            )
             .map_err(|Invalid(field, reason)| {
                 format!("{context} · {field} · {reason} 기존 내용을 유지합니다.")
             })?;
     }
-    let text = notes.render()?;
+    let result = notes.render(request["holdTasks"] == true)?;
     emit(json!({"type":"progress","stage":"회의록 초안 준비 완료","progress":1.0}));
-    Ok(json!({"minutes":text}))
+    Ok(result)
 }

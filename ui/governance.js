@@ -135,7 +135,7 @@ const Governance = (() => {
       saved = e.opts;
       updates.toggleAttribute('data-network-blocked', !!saved.blockUpdates);
       if (!dirty || saving) reset();
-    } else if (e.type === 'state') {
+    } else if (e.type === 'state' || e.type === 'history') {
       history = e.history || [];
       renderKeep();
       review();

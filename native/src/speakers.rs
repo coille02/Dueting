@@ -61,7 +61,8 @@ impl Controller {
                 return Err(INVALID.into());
             }
         }
-        for (row, item) in self.current["rows"]
+        let mut next = self.current.clone();
+        for (row, item) in next["rows"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
@@ -78,8 +79,7 @@ impl Controller {
                 fields.insert("speakerOverlap".into(), json!(true));
             }
         }
-        self.save()?;
-        self.state();
+        self.save_transcript(next)?;
         self.notice("화자 표시를 저장했습니다.");
         Ok(())
     }

@@ -28,3 +28,33 @@
 }
 #credentialDialog label { display: block; margin-top: 16px }
 #credential { width: 100%; margin-top: 6px }
+
+.historyRow { display: flex; align-items: center; border-radius: 8px }
+.historyRow.active { background: #d9ece8 }
+#history .historyRow [data-go=load] { flex: 1; min-width: 0; padding: 8px 4px 8px 8px; gap: 7px }
+#history .historyRow.active [data-go=load] { color: var(--dark) }
+#history .historyRow [data-go=historyMenu] {
+  width: 31px; min-height: 32px; font-size: 19px; justify-content: center; padding: 0;
+}
+#history .historyRow button:focus-visible { outline-offset: -3px }
+#history .historyRow [aria-expanded=true] { background: #d7e6e2; color: var(--dark) }
+#history .historyRow small { font-variant-numeric: tabular-nums; letter-spacing: -.35px }
+@media (max-width: 1060px) {
+  #history .historyRow svg { display: none }
+  #history .historyRow small { font-size: 10.5px }
+}
+#historyMenu {
+  margin: 0; inset: auto; width: 196px; padding: 6px; border-radius: 12px;
+  box-shadow: 0 8px 28px #102b2d24;
+}
+#historyMenu::backdrop { background: transparent; backdrop-filter: none }
+#historyLabel {
+  padding: 6px 10px 9px; margin-bottom: 4px; border-bottom: 1px solid var(--line);
+  color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#historyMenu button {
+  width: 100%; border: 0; justify-content: flex-start; padding: 8px 10px; gap: 9px; font-size: 13px;
+}
+#historyMenu .danger { color: #a33427 }
+#historyRename { width: min(400px, 90vw) }
+#historyTitle { width: 100%; margin-top: 14px }

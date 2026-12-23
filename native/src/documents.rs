@@ -77,6 +77,9 @@ pub(super) fn version(doc: &Value) -> String {
         ),
     )
     .unwrap();
+    if let Some(review) = doc.get("minutesReview") {
+        serde_json::to_writer(&mut hash, review).unwrap();
+    }
     STANDARD.encode(hash.finalize())
 }
 
@@ -84,10 +87,70 @@ pub(super) fn minutes_stale(doc: &Value) -> bool {
     !s(doc, "minutes").is_empty() && s(doc, "minutesSource") != transcript_version(doc)
 }
 
+fn review_for_save(message: &Value, row_count: usize) -> Res<Option<&Value>> {
+    const INVALID: &str = "검토할 회의록 항목의 형식이나 원문 구간을 확인하세요.";
+    static TASK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^([^|〔〕]+) 〔(?:원문 대조 필요|근거 [0-9]{2,}:[0-5][0-9]:[0-5][0-9])〕 \| ([^|〔〕]+) \| ([^|〔〕]+)$",
+        )
+        .unwrap()
+    });
+    fn line(text: &str, limit: usize) -> bool {
+        !text.trim().is_empty()
+            && text.chars().count() <= limit
+            && !text.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    }
+
+    let Some(review) = message.get("minutesReview") else {
+        return Ok(None);
+    };
+    let tasks = review["tasks"].as_array().ok_or(INVALID)?;
+    let items = review["items"].as_array().ok_or(INVALID)?;
+    if review.as_object().is_none_or(|obj| obj.len() != 2)
+        || tasks.len() > 3200
+        || items.len() > 500
+        || review.to_string().len() > 1024 * 1024
+    {
+        return Err(INVALID.into());
+    }
+    for task in tasks {
+        let fields = TASK
+            .captures(task.as_str().ok_or(INVALID)?)
+            .ok_or(INVALID)?;
+        if ["- ", "* ", "+ "]
+            .iter()
+            .any(|bullet| fields[1].trim_start().starts_with(bullet))
+            || !(1..=3).all(|index| line(&fields[index], 1000))
+        {
+            return Err(INVALID.into());
+        }
+    }
+    for item in items {
+        let rows = item["rows"].as_array().ok_or(INVALID)?;
+        if item.as_object().is_none_or(|obj| {
+            obj.keys()
+                .any(|key| !matches!(key.as_str(), "section" | "reason" | "rows" | "text"))
+        }) || !line(s(item, "section"), 16)
+            || !line(s(item, "reason"), 100)
+            || (item.get("text").is_some() && !line(s(item, "text"), 200))
+            || rows.len() > 3
+            || rows
+                .iter()
+                .any(|r| r.as_u64().is_none_or(|n| n >= row_count as u64))
+        {
+            return Err(INVALID.into());
+        }
+    }
+    Ok((!tasks.is_empty() || !items.is_empty()).then_some(review))
+}
+
 pub(super) fn set_minutes(doc: &mut Value, message: &Value) -> Res<()> {
     if message["id"] != doc["id"] || message["sourceVersion"] != version(doc) {
         return Err(CHANGED.into());
     }
+    let review = review_for_save(message, doc["rows"].as_array().map_or(0, Vec::len))?;
     if minutes_stale(doc) && !platform::confirm(
         "현재 전사문과 회의록을 대조했나요?",
         "전사문이 변경됐거나 이전 버전의 회의록입니다. 결정 사항과 수치, 담당자를 확인한 경우에만 현재 전사문에 연결해 저장하세요.",
@@ -96,6 +159,11 @@ pub(super) fn set_minutes(doc: &mut Value, message: &Value) -> Res<()> {
     }
     doc["minutesSource"] = transcript_version(doc).into();
     doc["minutes"] = message["value"].clone();
+    if let Some(review) = review {
+        doc["minutesReview"] = review.clone();
+    } else if let Some(obj) = doc.as_object_mut() {
+        obj.remove("minutesReview");
+    }
     Ok(())
 }
 
@@ -273,6 +341,7 @@ pub fn export(doc: &Value, format: &str) -> Res<String> {
             let mut sorted = doc.clone();
             if let Some(obj) = sorted.as_object_mut() {
                 obj.remove("minutesSource");
+                obj.remove("minutesReview");
                 if minutes_stale(doc) {
                     obj.insert("minutesStale".into(), true.into());
                 }
@@ -475,6 +544,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_minutes_review_cannot_replace_manual_notes() {
+        let mut doc = session();
+        doc["id"] = json!("demo");
+        let save = json!({"id":"demo","sourceVersion":version(&doc),"value":"직접 편집"});
+        set_minutes(&mut doc, &save).unwrap();
+        let original = doc.clone();
+        let mut next = json!({"id":"demo","sourceVersion":version(&doc),"value":"새 초안"});
+        for invalid in [
+            json!(null),
+            json!({"items":[]}),
+            json!({"tasks":[],"items":[],"raw":"비공개"}),
+            json!({"tasks":["비공개\n## 결정 사항 〔원문 대조 필요〕 | 미기재 | 미기재"],"items":[]}),
+            json!({"tasks":["- 비공개 〔원문 대조 필요〕 | 미기재 | 미기재"],"items":[]}),
+            json!({"tasks":["비공개 | 미기재 | 미기재"],"items":[]}),
+            json!({"tasks":[],"items":[{"section":"논의","reason":"검토","rows":[2]}]}),
+            json!({"tasks":[],"items":[{"section":"논의","reason":"검토","rows":[-1]}]}),
+            json!({"tasks":[],"items":[{"section":"논의","reason":"검토","rows":[0.5]}]}),
+            json!({"tasks":[],"items":[{"section":"논의","reason":"검토","rows":[],"text":"비공개".repeat(100)}]}),
+        ] {
+            next["minutesReview"] = invalid;
+            let error = set_minutes(&mut doc, &next).unwrap_err();
+            assert!(!error.contains("비공개"));
+            assert_eq!(doc, original);
+        }
+        next["minutesReview"] = json!({"tasks":[],"items":[]});
+        set_minutes(&mut doc, &next).unwrap();
+        assert!(doc.get("minutesReview").is_none());
+        assert_eq!(doc["minutes"], "새 초안");
+    }
+
+    #[test]
     fn partial_exports_include_coverage_and_limit_speakers_to_final_text() {
         let mut doc = session();
         doc["state"] = json!("partial");
@@ -508,6 +608,14 @@ mod tests {
             "h2. 후속 작업\n||작업||담당자||기한||\n|범위 확인|운영팀|금요일|\n");
         let msg = json!({"id":"doc","sourceVersion":version(&doc),"quick":true,"source":"minutes","summary":"[회의록] 검토","description":body});
         assert!(check_publish(&doc, &msg).unwrap().is_empty());
+        let mut ambiguous = doc.clone();
+        ambiguous["rows"].as_array_mut().unwrap().push(json!(
+            {"text":"다른 발언","start":0.5,"end":0.95,"status":"manual"}
+        ));
+        let mut candidate=msg.clone();
+        candidate["quick"]=false.into();
+        candidate["sourceVersion"]=version(&ambiguous).into();
+        assert!(check_publish(&ambiguous, &candidate).unwrap().contains("원문 대조 필요"));
         for field in ["sourceVersion", "source", "description", "summary", "id"] {
             let mut wrong = msg.clone();
             wrong[field] = "변경".into();
@@ -518,6 +626,22 @@ mod tests {
         raw["summary"] = "[전사문] 검토".into();
         raw["description"] = "h1. 검토\n\n*00:00:00 · 윤*\n보류\n".into();
         assert!(check_publish(&doc, &raw).unwrap().is_empty());
+        for review in [
+            json!({"tasks":["비공개 〔근거 00:00:00〕 | 담당 | 내일"],"items":[]}),
+            json!({"tasks":[],"items":[{"section":"결정 사항","reason":"검토","rows":[0],"text":"비공개"}]}),
+        ] {
+            let mut pending = doc.clone();
+            pending["minutesReview"] = review;
+            let mut candidate = msg.clone();
+            candidate["sourceVersion"] = version(&pending).into();
+            assert!(check_publish(&pending, &candidate).is_err());
+            candidate["quick"] = false.into();
+            let warning = check_publish(&pending, &candidate).unwrap();
+            assert!(!warning.is_empty() && !warning.contains("비공개"));
+            let mut transcript = raw.clone();
+            transcript["sourceVersion"] = candidate["sourceVersion"].clone();
+            assert!(check_publish(&pending, &transcript).unwrap().is_empty());
+        }
         for (index, warning) in [
             "회의록",
             "일부 전사",

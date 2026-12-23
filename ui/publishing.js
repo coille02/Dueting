@@ -13,15 +13,21 @@ const Publishing = (() => {
   const summary = el('issueSummary'), body = el('issueBody');
   let config = {}, changed = false, receipt = '', session = '', draft = '', original = '', previous = null;
   let wiki = null, published = false;
-  let revision = '', opened = '', minutesStale = false;
+  let revision = '', opened = '', markdownError = '', minutesStale = false, savedStale = false;
+  let review = MinutesReview.normalize(), savedReview = '', requesting = false;
+  const queue = el('minutesReview');
+  const pendingCount = () => review.tasks.length + review.items.length;
   const custom = new Map();
   const evidence = new Map();
   const enabled = () => ['direct','n8n'].includes(config.mode);
   const canPublish = () => enabled() && (config.mode === 'n8n' ? config.hasHook : config.hasToken);
   const sourceNames = {minutes:'회의록',final:'전사문',a:'전사 원문 A',b:'전사 원문 B'};
   const selected = () => source.value === 'minutes';
-  const hasMinutes = () => !!docs.render({minutes:draft},'minutes','jira');
-  const dirty = () => original !== draft;
+  const hasMinutes = () => !!docs.render({minutes:draft},'minutes','jira') &&
+    draft.split('\n').some(line=>!/^\s*(?:#{1,3} .+|- (일시|참석자)[:：] *(?:미기재)?)?\s*$/.test(line));
+  const dirty = () => original !== draft || savedReview !== JSON.stringify(review);
+  const canSave = () => !!draft.trim() && (hasMinutes() || pendingCount()>0 || (original===draft && (dirty() || markdownError))) &&
+    !(minutesStale && pendingCount());
   const allowed = () => session && session === doc.id && !doc.demo && doc.rows?.length;
   const outdated = () => !allowed() || opened !== revision;
   const targetLabel = () => config.mode === 'n8n' ? 'n8n 경유' : '직접 연결';
@@ -70,9 +76,13 @@ const Publishing = (() => {
   function warnings() {
     const items = [docs.coverage(doc,source.value)];
     if(outdated()) items.push('기록이 변경됐습니다. 편집기를 다시 열어 주세요.');
-    if(selected() && minutesStale) items.push('이 회의록이 현재 전사문과 일치하는지 확인하고 다시 저장하세요.');
+    if(selected() && markdownError) items.push('Markdown 저장 실패 · 다시 저장하세요.');
+    if(selected() && minutesStale) items.push(pendingCount() ?
+      '전사문 변경됨 · 초안을 다시 작성하거나 이전 후보를 제외하세요.' :
+      '이 회의록이 현재 전사문과 일치하는지 확인하고 다시 저장하세요.');
+    if(selected() && pendingCount()) items.push('검토 중 '+pendingCount()+'건은 본문에서 제외됩니다.');
     if(selected() && (draft.includes('〔원문 대조 필요〕') ||
-      draft.split('〔근거 ').slice(1).some(part=>!part.includes('〕') || !evidence.has(part.split('〕',1)[0])))) {
+      draft.split('〔근거 ').slice(1).some(part=>!part.includes('〕') || evidence.get(part.split('〕',1)[0])?.length!==1))) {
       items.push('원문 대조 필요');
     }
     if(dirty()) items.push('저장하지 않은 회의록');
@@ -85,44 +95,65 @@ const Publishing = (() => {
     return canPublish() && config.quick==='1' && revision && !receipt && !published && !custom.size &&
       doc.state==='done' && !warnings() && (!selected() || !!doc.minutes);
   }
-  function showEvidence() {
-    const hint = el('sourceHint');
-    if(!selected()) return;
-    hint.replaceChildren();
-    hint.hidden = true;
-    if(outdated() || !draft.includes('〔근거 ')) return;
-    const stamps = new Set(Array.from(draft.matchAll(/〔근거 (\d{2,}:\d\d:\d\d)〕/g),m=>m[1]));
-    for(const stamp of stamps) for(const row of evidence.get(stamp)||[]) {
-      if(hint.hidden) {hint.hidden=false; hint.append('근거 재생 ')}
-      const play = document.createElement('button');
-      play.className='small';
-      play.textContent = [stamp,row.speaker,row.speakerOverlap?'동시 발화':''].filter(Boolean).join(' · ');
-      play.title = row.text || '해당 구간 재생';
-      play.onclick = () => {
-        if(!job && !outdated()) post('play',{start:row.start,end:row.end});
-      };
-      hint.append(play,' ');
-    }
+  function playSource(row) {
+    if(!job && !outdated() && !minutesStale) post('play',{start:row.start,end:row.end});
   }
-  function refresh() {
+  function resolve(action,i) {
+    if(job || requesting || !selected() || outdated())return;
+    if(action==='accept') {
+      if(minutesStale)return;
+      const next = MinutesReview.includeTask(draft,review.tasks[i]);
+      if(next.length>text.maxLength) {draftError('본문을 줄인 뒤 다시 추가하세요.');return}
+      draft=text.value=next;
+    }
+    const key = action==='discard'?'items':'tasks';
+    review={...review,[key]:review[key].filter((_,n)=>n!==i)};
+    draftStatus(action==='accept'?'후속 작업을 본문에 추가했습니다. 저장 전입니다.':'검토 목록에서 제외했습니다. 저장 전입니다.');
+    resumeEditing();
+    refresh();
+  }
+  function showEvidence(typing) {
+    const hint=el('sourceHint');
+    if(!selected()) {
+      queue.hidden=true;
+      return;
+    }
+    if(outdated()) {
+      hint.replaceChildren();
+      hint.hidden=true;
+      queue.replaceChildren();
+      queue.hidden=true;
+      return;
+    }
+    if(!typing) MinutesReview.showQueue(queue,review,evidence,doc.rows,minutesStale,playSource,resolve);
+    MinutesReview.showEvidence(hint,minutesStale?'':draft,evidence,doc.rows,playSource);
+  }
+  function refresh({typing=false}={}) {
     const have = !selected() || hasMinutes();
-    button('minutesDraft').disabled = outdated() || !hasKey || !opts.model;
-    button('minutesRevise').disabled = outdated() || !hasKey || !opts.model || !have;
+    button('minutesDraft').disabled = requesting || outdated() || !hasKey || !opts.model;
+    button('minutesRevise').disabled = button('minutesDraft').disabled || !have;
     button('saveMinutes').hidden = !selected();
-    button('saveMinutes').disabled = !have || outdated();
+    button('saveMinutes').disabled = !canSave() || outdated();
     button('previewWiki').disabled = !have || outdated();
     button('quickPublish').hidden = !quickAllowed();
     button('quickPublish').disabled = !have;
     button('previousDraft').hidden = previous === null;
     el('priorColumn').hidden = !selected() || previous === null;
-    el('previousText').value = previous || '';
+    el('previousText').value = previous?.draft || '';
     el('docDestination').textContent = enabled() ? config.project + ' · ' + config.issueType + ' · ' + targetLabel() : '이 Mac에 저장 · Jira 연동 꺼짐';
     el('lastIssue').hidden = !receipt;
     el('lastIssue').textContent = receipt + ' 열기';
     el('saveState').textContent = warnings() || (!selected() ? '자동 저장된 전사문' :
         doc.minutes ? '로컬 회의록 저장됨' : '직접 작성하거나 AI로 초안을 만드세요.');
-    el('usedModel').textContent = hasKey && opts.model ? opts.model : '설정에서 사내 모델과 키를 등록하세요.';
-    showEvidence();
+    el('usedModel').textContent = outdated() ? '전사문 변경됨 · 편집기를 다시 열어 주세요.' :
+      !opts.model ? '설정에서 사내 모델을 선택하세요.' : !hasKey ? '설정에서 사내 API 키를 등록하세요.' :
+      opts.model + (requesting?' · 요청 중':' · 작성 가능');
+    showEvidence(typing);
+  }
+  function draftStatus(message) {
+    draftHint.classList.remove('warning');
+    draftHint.setAttribute('role','status');
+    draftHint.textContent=message;
   }
   function draftError(message='') {
     if(!message && draftHint.textContent===defaultHint) return;
@@ -131,7 +162,12 @@ const Publishing = (() => {
     else draftHint.removeAttribute('role');
     draftHint.textContent = message || defaultHint;
   }
+  function resumeEditing() {
+    el('discardNotes').hidden=true;
+    el('docFooter').hidden=false;
+  }
   function showSource() {
+    resumeEditing();
     const notes = selected();
     el('documentHeading').textContent = notes ? '회의록 편집' : '전사문';
     el('draftControls').hidden = !notes;
@@ -149,6 +185,7 @@ const Publishing = (() => {
     if(!doc.id || doc.demo || !doc.rows?.length) return;
     session = doc.id;
     opened = revision;
+    minutesStale=savedStale;
     previous = null; wiki = null; published = false; custom.clear();
     evidence.clear();
     for(const row of doc.rows) {
@@ -158,22 +195,28 @@ const Publishing = (() => {
       evidence.get(stamp).push(row);
     }
     draft = original = doc.minutes || docs.template(doc);
+    review = MinutesReview.normalize(doc.minutesReview);
+    savedReview = JSON.stringify(review);
+    requesting=false;
     el('instruction').value = '';
     for(const key of ['a','b']) source.querySelector('option[value="'+key+'"]').disabled = !doc.rows.some(row=>row[key]?.trim());
     source.value = 'minutes';
-    el('docFooter').hidden = false; el('discardNotes').hidden = true;
     showSource();
     editor.showModal();
     if(viaJira && hasMinutes()) wikiPreview();
     else if(viaJira) toast('회의록을 작성하거나 위에서 전사문을 선택하세요.');
   }
   function closeEditor(force=false) {
+    if(requesting)return;
     if((dirty() || custom.size) && !force) {
       el('discardNotes').hidden = false; el('docFooter').hidden = true; return;
     }
     editor.close();
     evidence.clear();
-    if(selected()) el('sourceHint').replaceChildren();
+    el('sourceHint').replaceChildren();
+    queue.replaceChildren();
+    review=MinutesReview.normalize();
+    savedReview='';
     draftError();
     text.value = el('previousText').value = el('instruction').value = summary.value = body.value = '';
     session = draft = original = ''; previous = wiki = null; custom.clear();
@@ -195,8 +238,8 @@ const Publishing = (() => {
     if(!selected()) return;
     draftError();
     draft = text.value;
-    el('discardNotes').hidden = true; el('docFooter').hidden = false;
-    refresh();
+    resumeEditing();
+    refresh({typing:true});
   };
   function prepared() {
     const kind = source.value, content = docs.render({...doc, minutes:draft,minutesStale},kind,'jira');
@@ -254,7 +297,7 @@ const Publishing = (() => {
   summary.oninput = body.oninput = previewControls;
   function wikiPreview() {
     const next = prepared();
-    if(!next) return;
+    if(!next || (selected() && !hasMinutes())) return;
     published = false;
     wiki = next;
     const changedWiki = custom.get(wiki.kind);
@@ -288,17 +331,30 @@ const Publishing = (() => {
     if(!allowed() && !['leaveMinutes','discardMinutes','keepEditing','backEditor'].includes(action)) return false;
     switch(action) {
       case 'leaveMinutes':closeEditor();break;
-      case 'keepEditing':el('discardNotes').hidden=true;el('docFooter').hidden=false;break;
+      case 'keepEditing':resumeEditing();break;
       case 'discardMinutes':closeEditor(true);break;
-      case 'saveMinutes':if(!outdated()&&selected()&&hasMinutes()) post(action,{id:session,value:draft,sourceVersion:opened});break;
+      case 'saveMinutes':
+        if(!outdated() && selected() && canSave() && !requesting) {
+          post(action,{id:session,value:draft,sourceVersion:opened,...(pendingCount()?{minutesReview:review}:{})});
+        }
+        break;
       case 'minutesDraft':case 'minutesRevise':
-        if(selected() && !outdated()) {
+        if(selected() && !outdated() && !requesting) {
           draftError();
-          post(action,{id:session,instruction:el('instruction').value,...(action==='minutesRevise'?{value:draft}:{})});
+          requesting=true;
+          refresh();
+          post(action,{id:session,instruction:el('instruction').value,...(opened?{sourceVersion:opened}:{}),
+            ...(action==='minutesRevise'?{value:draft}:{})});
         }
         break;
       case 'previousDraft':
-        if(previous!==null){[draft,previous]=[previous,draft];draftError();showSource()}
+        if(previous!==null && !requesting && !outdated()){
+          const current={draft,review,minutesStale};
+          ({draft,review,minutesStale}=previous);
+          previous=current;
+          draftStatus('편집 내용과 검토 목록을 복원했습니다.');
+          showSource();
+        }
         break;
       case 'previewWiki':wikiPreview();break;
       case 'backEditor':leavePreview();break;
@@ -312,9 +368,13 @@ const Publishing = (() => {
   function event(e) {
     if(e.type==='state' || e.type==='saved' || (e.type==='minutesSaved' && doc.id===e.id)){
       revision=e.sourceVersion || '';
-      minutesStale=e.minutesStale ?? (e.type!=='minutesSaved' && !!doc.minutes);
+      savedStale=e.minutesStale ?? (e.type!=='minutesSaved' && !!doc.minutes);
+      if(!editor.open || e.type==='minutesSaved') minutesStale=savedStale;
+      if(e.type==='state') markdownError='';
       if(e.type==='minutesSaved') {
+        markdownError=e.markdownError || '';
         doc.minutes=e.minutes;
+        doc.minutesReview=e.minutesReview;
         if(session===e.id) opened=revision;
       }
       if(editor.open && outdated()) {
@@ -325,6 +385,7 @@ const Publishing = (() => {
         }
       }
     }
+    if(e.type==='state' && !allowed())requesting=false;
     if(e.type==='state'||e.type==='jiraConfigured'){
       receipt=e.posted||'';
       if(e.type==='jiraConfigured')resetForm();
@@ -336,14 +397,36 @@ const Publishing = (() => {
       if(editor.open)refresh();
       toast(e.key+' 이슈를 등록했습니다.');
     }
-    if(!editor.open || !allowed() || session!==e.id) return;
-    if(e.type==='minutesError') draftError(e.message);
-    if(e.type==='draft') {
-      previous=draft; draft=e.minutes; draftError(); showSource();
-      toast('AI 초안을 확인하세요. 저장하거나 게시하지 않았습니다.');
+    if(!editor.open || session!==e.id) return;
+    if(!allowed()) return;
+    if(['minutesError','minutesCancelled','draft'].includes(e.type)) {
+      requesting=false;
+      editor.querySelector('.modalBody').scrollTop=0;
+      if(e.type==='minutesError') draftError(e.message);
+      else if(e.type==='minutesCancelled') draftStatus('전송을 취소했습니다. 편집 내용은 그대로 유지됩니다.');
+      else if(outdated() || (e.sourceVersion && e.sourceVersion!==opened)) {
+        draftError('전사문이 변경되어 새 초안을 적용하지 않았습니다. 편집기를 다시 열어 주세요.');
+      } else if(!e.minutes?.trim()) {
+        draftError('빈 응답입니다. 기존 내용을 유지했습니다. 다시 작성해 주세요.');
+      } else {
+        previous=(!pendingCount() && draft===docs.template(doc)) ? null : {draft,review,minutesStale};
+        draft=e.minutes;
+        review=MinutesReview.normalize(e.minutesReview);
+        minutesStale=false;
+        queue.replaceChildren();
+        draftStatus((pendingCount()?'초안 준비 · 검토할 항목 '+pendingCount()+'건':'초안 작성 완료')+' · 저장 전입니다.');
+        source.value='minutes';
+        return showSource();
+      }
+      refresh();
+      if(e.type==='minutesError') el('saveState').textContent='다시 시도하거나 기존 내용을 직접 편집하세요.';
     }
     if(e.type==='minutesSaved'){
-      original=e.minutes;refresh();toast('회의록.md를 이 Mac에 저장했습니다.');
+      original=e.minutes;
+      savedReview=JSON.stringify(MinutesReview.normalize(e.minutesReview));
+      if(markdownError) draftError(markdownError);
+      else draftStatus(dirty()?'저장 후 추가 편집한 내용이 있습니다.':'회의록.md를 이 Mac에 저장했습니다.');
+      refresh();
     }
   }
   return {event,prefs,onClick};

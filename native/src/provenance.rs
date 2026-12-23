@@ -9,17 +9,20 @@ fn unresolved(notes: &str, rows: &[Value]) -> bool {
     if !notes.contains("〔근거 ") {
         return false;
     }
-    let times: std::collections::HashSet<_> = rows
+    let mut times = std::collections::HashMap::new();
+    for stamp in rows
         .iter()
         .filter_map(|row| {
             let start = row["start"].as_f64()?;
             (start >= 0.0 && row["end"].as_f64()? > start)
                 .then(|| clock(&Value::from(start.floor()), false))
         })
-        .collect();
+    {
+        *times.entry(stamp).or_insert(0) += 1;
+    }
     notes.split("〔근거 ").skip(1).any(|part| {
         part.split_once('〕')
-            .is_none_or(|(stamp, _)| !times.contains(stamp))
+            .is_none_or(|(stamp, _)| times.get(stamp) != Some(&1))
     })
 }
 
@@ -62,6 +65,9 @@ pub(crate) fn check_publish(doc: &Value, m: &Value) -> Res<String> {
     }
     if kind == "minutes" && unresolved(s(doc, "minutes"), rows) {
         warnings.push("원문 대조 필요");
+    }
+    if kind == "minutes" && doc.get("minutesReview").is_some() {
+        warnings.push("회의록에 검토하지 않은 항목이 있습니다.");
     }
     if m["quick"] == true {
         if !warnings.is_empty() || rows.is_empty() || doc["state"] != "done" {

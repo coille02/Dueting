@@ -33,7 +33,7 @@ const stamp=sec=>new Date(sec*1000).toLocaleDateString('ko-KR',{year:'numeric',m
 let scrubbing=false;
 let doc={},historyList=[],opts={quality:qualities.koasr?'koasr':'high',language:'ko',model:$('model').value,glossary:''};
 let ready={},hasKey='',rec=false,job='',filter='all',query='',playing=false,position=0,editing=null,toastTimer;
-const meter=Array(112).fill(.01);
+const meter=Array(112).fill(0);
 function toast(t){
   const el=$('toast');
   clearTimeout(toastTimer);el.textContent=t;el.hidden=false;
@@ -68,6 +68,7 @@ function illustration(){
  $('illustration').innerHTML=`<svg viewBox="0 0 520 126">${bars}<circle cx="260" cy="63" r="57" fill="#f2f9f7"/><circle cx="260" cy="63" r="47" fill="#dff3ef"/><circle cx="260" cy="63" r="36" fill="#08776c"/><g transform="translate(242 45) scale(1.5)" stroke="white" fill="none" stroke-width="1.7" stroke-linecap="round"><path d="${paths.mic}"/></g><circle cx="287" cy="39" r="6.5" fill="#ff917b" stroke="#e2f4ef" stroke-width="3"/></svg>`;
 }
 function renderHistory(){
+ if(typeof RecentRecords!=='undefined')return RecentRecords.render();
  $('history').innerHTML=historyList.map(x=>`<button class="${doc.id===x.id?'active':''}" data-go="load" data-value="${esc(x.id)}">${icon('sound')}<div class="entry">${esc(x.title)}<small>${stamp(x.created)} · ${time(x.duration)}${x.recordingInterrupted||x.state==='raw'?' · 녹음 확인':''}</small></div></button>`).join('')||'<div class="placeholder">녹음하거나 가져온 파일이<br>여기에 표시됩니다.</div>';
 }
 function originalMode(){
@@ -144,8 +145,12 @@ function playback(){
  paint($('wave'),doc.peaks||[],position/(doc.duration||1));
 }
 function view(name){
+ if(name==='home'&&recordButton){
+   captureReady(!job);
+   if($('home').hidden)resetCapture();
+ }
  for(const s of ['home','document','rec'])$(s).hidden=s!==name;
- $('crumb').textContent=({home:'새 기록',document:doc.demo?'대조 예시':'회의 기록',rec:'마이크 녹음'})[name];
+ $('crumb').textContent=({home:'새 기록',document:doc.demo?'대조 예시':'회의 기록',rec:'녹음'})[name];
  if(!native)$('crumb').textContent+=' · 미리보기';
  $('docTools').hidden=name!=='document'||doc.demo;
  for(const b of document.querySelectorAll('aside button'))b.disabled=name==='rec';
@@ -281,12 +286,13 @@ function demo(){
 function settings(){if(!rec&&!job&&!$('prefs').open)$('prefs').showModal()}
 function busy(next){
  job=next;
+ captureReady(!job);
  const write=['jiraCreate','n8nCreate','n8nSetup'].includes(job);
  document.querySelector('#busyDialog [data-go=cancel]').hidden=write;
  if(!job||job==='status'){
    if($('busyDialog').open)$('busyDialog').close();
  }else{
-   $('stage').textContent=({compareStyles:'KoASR 전사 방식 비교 중',suggestSpeakers:'화자 후보 분석 중',prepare:'모델 준비 중',import:'녹음 파일 가져오는 중',ping:'연결 확인 중',transcribe:'전사 준비 중',review:'사내 AI 대조 중',minutesDraft:'회의록 초안 작성 중',minutesRevise:'회의록 수정 중',modelsFetch:'서버 모델 목록 조회 중',
+   $('stage').textContent=({compareStyles:'KoASR 전사 방식 비교 중',suggestSpeakers:'화자 후보 분석 중',prepare:'모델 준비 중',import:'녹음 파일 가져오는 중',ping:'연결 확인 중',transcribe:'전사 준비 중',review:'사내 AI 대조 중',minutesDraft:'초안 작성 · 전송 확인 중',minutesRevise:'회의록 수정 · 전송 확인 중',modelsFetch:'서버 모델 목록 조회 중',
     jiraCheck:'Jira 연결 확인 중',n8nCheck:'n8n 경유 연결 확인 중',n8nSetup:'워크플로우 생성 중',jiraCreate:'Jira 등록 중',n8nCreate:'n8n으로 Jira 등록 중'})[job]||'준비 중';
    $('progress').removeAttribute('value');$('detail').textContent=write?'중복 등록 방지를 위해 응답을 기다리고 있습니다.':'';
    if(!$('busyDialog').open)$('busyDialog').showModal();
@@ -297,12 +303,55 @@ function busy(next){
 }
 let maskRequest=null, maskNonce=0;
 const systemToggle=$('systemAudio');
-if(systemToggle)systemToggle.onchange=()=>{
- $('captureNotice').hidden=!systemToggle.checked;
- if($('trackOption')){$('trackOption').hidden=!systemToggle.checked;$('separateTracks').checked=false}
-};
+const recordButton=systemToggle&&document.querySelector('#home [data-go=record]');
+function captureReady(ready){
+ if(!recordButton)return;
+ recordButton.disabled=!ready;
+ $('recordLabel').textContent=ready?'녹음 시작':'준비 중';
+ document.querySelector('#home [data-go=inputDevice]').disabled=!ready;
+}
+function resetCapture(){
+ $('roomAudio').checked=true;
+ captureMode();
+}
+function captureMode(){
+ const system=systemToggle.checked;
+ $('roomHint').hidden=system;
+ $('meetHint').hidden=!system;
+ $('captureNotice').hidden=!system;
+ $('trackOption').hidden=!system;
+ $('separateTracks').checked=system;
+ captureFiles();
+}
+function captureFiles(){
+ $('captureFiles').textContent=!systemToggle.checked?'마이크 녹음 1개 · WAV':
+   $('separateTracks').checked?'혼합본, 마이크, Mac 소리 · WAV 3개 · 시간당 약 346 MB':
+   '마이크와 Mac 소리 혼합본 1개 · WAV';
+}
+if(systemToggle){
+ $('roomAudio').onchange=systemToggle.onchange=captureMode;
+ $('separateTracks').onchange=captureFiles;
+ resetCapture();
+}
+const micModes=new Map([['standard','표준'],['voiceIsolation','음성 분리'],['wideSpectrum','와이드 스펙트럼']]);
+function showInputLevels(e){
+ if(!$('captureInputs'))return;
+ $('recordMic').textContent=e.inputDevice||'확인 불가';
+ $('micMode').textContent=e.type==='pending'?'확인 중':micModes.get(e.micMode)||'확인 불가';
+ $('isolationNotice').hidden=e.systemAudio===true||e.micMode!=='voiceIsolation';
+ $('systemInput').hidden=!e.systemAudio;
+ for(const id of ['micLevel','systemLevel']){
+   const bar=$(id),label=bar.nextElementSibling,level=e[id];
+   const available=!e.paused&&Number.isFinite(level)&&level>=0&&level<=1;
+   bar.hidden=!available;
+   label.hidden=available;
+   if(available)bar.value=level;
+   else label.textContent=e.paused?'일시정지':e.type==='pending'?'입력 대기':'확인 불가';
+ }
+}
 window.receive=function receive(e){
  if(typeof Governance!=='undefined')Governance.receive(e);
+ if(typeof RecentRecords!=='undefined')RecentRecords.receive(e);
  Speakers.event(e);
  if(typeof StyleComparison!=='undefined')StyleComparison.event(e);
  if(e.type==='state'&&typeof AsrPanel!=='undefined')AsrPanel.state(e);
@@ -316,20 +365,35 @@ window.receive=function receive(e){
  switch(e.type){
    case 'prefs':opts=e.opts;ready=e.ready;hasKey=e.keySource;renderPrefs();Publishing.prefs(e.jira);break;
    case 'modelList':ModelList.fetched(e.ids);break;
-   case 'draft':case 'minutesError':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
+   case 'draft':case 'minutesCancelled':case 'minutesError':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
    case 'state':{
      const same=doc.id===e.session.id&&doc.quality===e.session.quality;historyList=e.history;doc=e.session;rec=false;
      renderDoc(!same);Publishing.event(e);break;
    }
    case 'busy':busy(e.job);break;
    case 'progress':$('stage').textContent=e.stage;
+     if(job==='minutesDraft' || job==='minutesRevise') {
+       $('stage').textContent=e.stage.startsWith('사내 모델')?'사내 모델 응답 대기 중':e.stage;
+       $('progress').removeAttribute('value');
+       const part=e.stage.match(/(\d+)\/(\d+)$/);
+       $('detail').textContent=part && +part[2]>1 ? '구간 '+part[0] : '결과는 편집기에 표시됩니다.';
+       break;
+     }
      if(job!=='prepare'||e.progress>0)$('progress').value=e.progress;
      $('detail').textContent=job==='prepare'?'첫 다운로드에는 몇 분 이상 걸릴 수 있습니다.':`${Math.round(e.progress*100)}%`;
      break;
    case 'count':$('detail').textContent=`${e.total}개 구간 중간 저장`;break;
-   case 'pending':if($('captureHealth'))$('captureHealth').textContent=e.systemAudio?'마이크와 Mac 소리 접근 권한을 확인합니다.':'';rec=true;view('rec');$('recTitle').textContent='마이크 권한 확인 중';$('recTime').textContent='00:00:00';meter.fill(.01);paint($('meter'),meter);$('pauseBtn').disabled=true;break;
+   case 'inputDevice':if($('defaultMic'))$('defaultMic').textContent=e.name||'확인 불가';break;
+   case 'pending':
+     showInputLevels(e);
+     if($('captureHealth'))$('captureHealth').textContent=e.systemAudio?'마이크와 Mac 소리 접근 권한을 확인합니다.':'';
+     rec=true;view('rec');
+     $('recTitle').textContent='마이크 권한 확인 중';
+     $('recTime').textContent='00:00:00';
+     meter.fill(0);paint($('meter'),meter);$('pauseBtn').disabled=true;break;
    case 'recording':
      if(!rec){rec=true;view('rec')}
+     showInputLevels(e);
      $('recTitle').textContent=e.paused?'일시정지':e.separateTracks?'마이크와 Mac 소리 분리 녹음 중':e.systemAudio?'마이크와 Mac 소리 녹음 중':'마이크 녹음 중';
      if($('captureHealth'))$('captureHealth').textContent=[e.silenceSeconds>=30?'무음 '+e.silenceSeconds+'초 · 입력을 확인하세요.':'',Number.isFinite(e.diskSeconds)?'남은 저장 공간 약 '+Math.floor(e.diskSeconds/60)+'분':''].filter(Boolean).join(' · ');$('recTime').textContent=time(e.seconds,true);
      $('pauseBtn').disabled=false;$('pauseBtn').textContent=e.paused?'녹음 재개':'일시정지';
@@ -349,20 +413,36 @@ window.receive=function receive(e){
    case 'notice':toast(e.message);break;
    case 'recordError':rec=false;view('home');warning(e.message);break;
    case 'playError':playing=false;playback();warning(e.message);break;
-   case 'warning':case 'error':warning(e.message);break;
+   case 'warning':case 'error':
+     if(!rec)captureReady(!job);
+     warning(e.message);break;
  }
 };
+let singleAction=false;
+document.addEventListener('click',e=>{
+ if(e.detail===1){
+   singleAction=e.target.id==='historyMenu'||!!e.target.closest(
+     '[data-review], [data-go=record], [data-go=historyMenu], #historyMenu button, #historyRename button'
+   );
+ }else if(e.detail>1&&singleAction){
+   e.preventDefault();
+   e.stopPropagation();
+ }
+},true);
 document.addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b)return;
  const action=b.dataset.go;
  if(action==='close'){b.closest('dialog').close();return}
+ if(typeof RecentRecords!=='undefined'&&RecentRecords.handle(b))return;
  if(job&&action!=='cancel'){return}
  if(editing!==null && (b.dataset.filter||['speakers','compareStyles','new','demo','load','transcribe','review','applyGlossary','undoGlossary','export','copy','rename','trash','minutes','issue','openMarkdown'].includes(action))){toast('수정 중인 문장을 먼저 확정하거나 취소하세요.');return}
  if(action==='speakers'){Speakers.open();return}
  if(action==='compareStyles'&&typeof StyleComparison!=='undefined'){StyleComparison.open();return}
+ if(action==='new'&&systemToggle)resetCapture();
+ if(action==='record'&&recordButton)recordButton.disabled=true;
  if(action==='record'&&systemToggle?.checked){
-   const separate=$('separateTracks')?.checked;
-   systemToggle.checked=false;systemToggle.onchange();
+   const separate=$('separateTracks').checked;
+   resetCapture();
    post('record',separate?{systemAudio:true,separateTracks:true}:{systemAudio:true});return
  }
  if(action==='maskText'){
@@ -421,4 +501,4 @@ document.addEventListener('keydown',e=>{
 });
 window.addEventListener('resize',()=>{if(rec)paint($('meter'),meter);else if(doc.id)playback()});
 illustration();renderPrefs();renderDoc();
-if(native)post('boot');else demo();
+if(native){captureReady(false);post('boot')}else demo();
