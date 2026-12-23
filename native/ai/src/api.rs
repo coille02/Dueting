@@ -1,8 +1,8 @@
-use crate::{strict, Safe, Transport};
+use crate::{retry::Failure, strict, Safe, Transport};
 use regex::Regex;
-use reqwest::{blocking::Client, redirect::Policy, Certificate, Url};
+use reqwest::{redirect::Policy, Certificate, Client, Url};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, io::Read, sync::LazyLock, time::Duration};
+use std::{collections::HashSet, fs, sync::LazyLock, time::Duration};
 
 pub const DEEPSEEK_1214: &str = "DeepSeek-V4.1-Flash-1214";
 pub const DEFAULT_MODELS: [&str; 4] = [
@@ -117,6 +117,7 @@ fn selected_model(opts: &Value) -> Safe<&str> {
 
 pub(super) struct Session<'a> {
     client: Client,
+    pub minutes: bool,
     pub url: Url,
     pub key: &'a str,
     pub model: &'a str,
@@ -141,11 +142,18 @@ impl<'a> Session<'a> {
             "/chat/completions"
         };
         let url = endpoint(opts["baseURL"].as_str().ok_or(BAD_URL)?, suffix)?;
+        let minutes = matches!(
+            request["job"].as_str(),
+            Some("minutesDraft" | "minutesRevise")
+        );
         let mut builder = Client::builder()
             .https_only(true)
             .no_proxy()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(60));
+            .timeout(Duration::from_secs(if minutes { 180 } else { 60 }));
+        if minutes {
+            builder = builder.retry(reqwest::retry::never());
+        }
         if !opts["caFile"].is_null() && opts["caFile"] != "" {
             let path = opts["caFile"].as_str().ok_or(BAD_CA)?;
             let pem = fs::read(path).map_err(|_| BAD_CA)?;
@@ -160,6 +168,7 @@ impl<'a> Session<'a> {
         let client = builder.build().map_err(|_| BAD_CA)?;
         Ok(Self {
             client,
+            minutes,
             url,
             key,
             model,
@@ -200,29 +209,61 @@ impl<'a> Session<'a> {
     }
 }
 
-pub(super) fn https(session: &Session, payload: Option<Value>) -> Safe<Vec<u8>> {
+fn request_error(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::timeout()
+    } else if error.is_connect() {
+        Failure::Stop("사내 API에 연결하지 못했습니다. 사내망과 서버 인증서, CA 설정을 확인하세요.")
+    } else {
+        Failure::Stop(NETWORK)
+    }
+}
+
+pub(super) async fn https(
+    session: &Session<'_>,
+    payload: Option<&Value>,
+) -> Result<Vec<u8>, Failure> {
     let listing = payload.is_none();
     let request = match payload {
-        Some(data) => session.client.post(session.url.clone()).json(&data),
+        Some(data) => session.client.post(session.url.clone()).json(data),
         None => session.client.get(session.url.clone()),
     };
-    let response = request
+    let mut response = request
         .bearer_auth(session.key)
         .header("Accept", "application/json")
         .send()
-        .map_err(|e| {
-            if e.is_timeout() {
-                "사내 모델 응답 시간이 초과되었습니다."
-            } else if e.is_connect() {
-                "사내 API에 연결하지 못했습니다. 사내망과 서버 인증서, CA 설정을 확인하세요."
+        .await
+        .map_err(request_error)?;
+    let status = response.status().as_u16();
+    if session.minutes {
+        if let Some(error) = Failure::transient(status, response.headers()) {
+            return Err(error);
+        }
+    }
+    let mut bytes = Vec::new();
+    if matches!(status, 200 | 400) {
+        let limit = if status == 200 {
+            MAX_RESPONSE
+        } else {
+            MAX_ERROR
+        };
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            if status == 400 {
+                Failure::Stop(REJECTED)
             } else {
-                NETWORK
+                request_error(err)
             }
-        })?;
-    response_body(response.status().as_u16(), listing, response)
+        })? {
+            bytes.extend_from_slice(&chunk[..chunk.len().min(limit + 1 - bytes.len())]);
+            if bytes.len() > limit {
+                break;
+            }
+        }
+    }
+    response_body(status, listing, bytes).map_err(Failure::Stop)
 }
 
-pub(super) fn response_body(status: u16, listing: bool, body: impl Read) -> Safe<Vec<u8>> {
+pub(super) fn response_body(status: u16, listing: bool, body: impl Into<Vec<u8>>) -> Safe<Vec<u8>> {
     let limit = match status {
         200 => MAX_RESPONSE,
         400 => MAX_ERROR,
@@ -233,10 +274,7 @@ pub(super) fn response_body(status: u16, listing: bool, body: impl Read) -> Safe
         429 => return Err("사내 API 호출 한도에 도달했습니다. 잠시 후 다시 시도하세요."),
         _ => return Err(REJECTED),
     };
-    let mut bytes = Vec::new();
-    body.take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| NETWORK)?;
+    let bytes = body.into();
     if bytes.len() > limit {
         return Err(if status == 400 {
             REJECTED
@@ -246,9 +284,15 @@ pub(super) fn response_body(status: u16, listing: bool, body: impl Read) -> Safe
     }
     if status == 400 {
         let error = strict::parse(&bytes).ok_or(REJECTED)?;
-        let code = ["/code", "/errorCode", "/error_code", "/error/code", "/error"]
-            .into_iter()
-            .find_map(|path| error.pointer(path).and_then(Value::as_str));
+        let code = [
+            "/code",
+            "/errorCode",
+            "/error_code",
+            "/error/code",
+            "/error",
+        ]
+        .into_iter()
+        .find_map(|path| error.pointer(path).and_then(Value::as_str));
         return Err(match code {
             Some("API_UNAUTHORIZED") => UNAUTHORIZED,
             _ => REJECTED,

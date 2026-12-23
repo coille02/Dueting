@@ -189,7 +189,8 @@ fn task(line: &str) -> String {
 fn notes(title: &str, raw: &str) -> String {
     let mut sections = vec!["회의 개요", "안건", "논의 내용", "결정 사항", "후속 작업"];
     let mut values = vec![Vec::<String>::new(); 5];
-    let mut fields = [vec![], vec![]];
+    let labels = ["일시", "참석자", "불참자"];
+    let mut fields = [vec![], vec![], vec![]];
     let mut index = 2;
     let mut preamble = true;
     let cleaned = clean(raw);
@@ -213,7 +214,7 @@ fn notes(title: &str, raw: &str) -> String {
         if preamble || index == 0 {
             let field = bullet(trimmed).unwrap_or(trimmed);
             if let Some((key, value)) = field.split_once([':', '：']) {
-                if let Some(i) = ["일시", "참석자"].iter().position(|k| *k == key.trim_end()) {
+                if let Some(i) = labels.iter().position(|k| *k == key.trim_end()) {
                     if !value.trim().is_empty() {
                         fields[i].push(value.trim().to_owned())
                     }
@@ -242,7 +243,10 @@ fn notes(title: &str, raw: &str) -> String {
         "h1. 회의록 · {}\n\nh2. 회의 개요\n||항목||내용||",
         wiki_line(title)
     );
-    for (key, items) in ["일시", "참석자"].iter().zip(fields) {
+    for (key, items) in labels.into_iter().zip(fields) {
+        if key == "불참자" && items.is_empty() {
+            continue;
+        }
         let value = if items.is_empty() {
             "미기재".to_owned()
         } else {

@@ -155,3 +155,10 @@ test('exports identify incomplete sources and include confirmed speaker labels o
     }
   }
 });
+
+test('a named absentee has a separate optional row in the Jira overview', () => {
+  const minutes = '## 회의 개요\n- 참석자: 수진, 지호\n- 불참자: 민준\n\n## 안건\n- 인프라';
+  const wiki = render({...session, minutes}, 'minutes', 'jira');
+  assert.match(wiki, /\|참석자\|수진, 지호\|\n\|불참자\|민준\|/);
+  assert.doesNotMatch(render(session, 'minutes', 'jira'), /불참자/);
+});

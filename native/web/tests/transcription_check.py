@@ -52,6 +52,24 @@ def check(page):
     prefs("qwen")
     assert review.count() == style.count() == 0
     prefs("koasr_balanced")
+    page.evaluate("commands.splice(0)")
+    page.click("#home [data-go=pick]")
+    send("busy", job="import")
+    imported = dict(id="copy", title="회의 사본", state="ready", created=1700000000,
+                    duration=5, peaks=[.2], rows=[])
+    send("state", session=imported, history=[imported])
+    send("busy", job="")
+    assert page.evaluate("commands.splice(0)") == [dict(action="pick", value="")]
+    picker = page.locator("#docConfig").get_by_role("combobox", name="기본 전사 모드")
+    assert picker.input_value() == "koasr_balanced"
+    assert page.is_checked("#docConfig [value=koasr_balanced][type=radio]")
+    fit()
+    picker.select_option("koasr")
+    assert page.evaluate("commands.splice(0)") == [dict(action="opt", key="quality", value="koasr")]
+    prefs("koasr")
+    send("state", session={}, history=[imported])
+    assert page.is_checked("#homeConfig input[value=koasr]")
+    prefs("koasr_balanced")
     room = page.get_by_role("radio", name="회의실·대면")
     meet = page.get_by_role("radio", name="이 Mac에서 Meet 재생")
     split = page.locator("#separateTracks")
@@ -114,7 +132,7 @@ def check(page):
              selected=2, actual=1, missing=1, skipped=0),
         dict(label="Qwen3-ASR 1.7B", status="skipped", elapsedMs=None, peakRssBytes=None,
              selected=0, actual=0, missing=0, skipped=2)]
-    stats = dict(elapsedMs=2345, models=models, reviewGlossary=True, glossaryMatches=1)
+    stats = dict(elapsedMs=2345, models=models, reviewGlossary=True, glossaryMatches=1, repeatChecks=1)
     r = dict(id=0, start=0, end=4, a="결제", text="결제", b="승인", status="check", glossaryCheck=True)
     doc = dict(id="team", title="정산 검토", quality="koasr_balanced", state="done",
                transcriptMode="verbatim", duration=8, language="ko", peaks=[.1, .3],
@@ -127,7 +145,7 @@ def check(page):
     state(doc, ["microphone", "system", "../../anything"])
     page.click(".asrReport summary")
     report = page.inner_text(".asrReport")
-    assert all(x in report for x in ("2.3초", "발화 그대로", "1.8초", "1000 MiB", "건너뜀", "—", "용어집 일치 1구간"))
+    assert all(x in report for x in ("2.3초", "발화 그대로", "1.8초", "1000 MiB", "건너뜀", "—", "용어집 일치 1구간", "이전 전사와 다름 1구간"))
     assert "용어집 일치" in page.inner_text("#rows") and "undefined" not in report
     assert page.locator("#listenTrack option").count() == 3
     fit()

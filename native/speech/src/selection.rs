@@ -30,6 +30,7 @@ pub(super) fn needs_review(text: &str, samples: usize) -> bool {
     compact.make_ascii_lowercase();
     let has = |cues: &[&str]| cues.iter().any(|s| compact.contains(s));
     if has(&[
+        "참석", "불참", "담당자", "코치", "플랫폼실", "플랫폼팀", "인프라팀",
         "승인", "거절", "반려", "보류", "취소", "철회", "불가", "금지", "허용", "차단",
         "제외합", "제외하", "미룹", "미루겠", "정정합", "롤백", "재배포",
         "미완료", "미적용", "미확정", "않았", "않습", "아닙", "아니었", "지않", "지못", "안했", "안합", "안됩", "안돼",
@@ -54,6 +55,8 @@ pub(super) fn needs_review(text: &str, samples: usize) -> bool {
         let next = words.peek().copied().unwrap_or_default();
         repeats = if word == previous { repeats + 1 } else { 1 };
         if repeats >= 3
+            || (word.len() >= 2 && word.chars().all(|c| c.is_ascii_alphabetic())
+                && next.starts_with(['팀', '실', '님']))
             || word.chars().filter(char::is_ascii_uppercase).count() >= 2
             || technical_pronunciation(word)
             || matches!(word, "ms" | "kg" | "km" | "kW")
@@ -236,6 +239,16 @@ mod tests {
         assert!(needs_review(&"가".repeat(64), 20 * RATE));
         assert!(!needs_review(&"가".repeat(20), 12 * RATE - 1));
         assert!(needs_review(&"가".repeat(20), 12 * RATE));
+    }
+
+    #[test]
+    fn balanced_rechecks_rosters_roles_and_platform_teams() {
+        for text in ["수진과 민준은 참석했습니다", "지호는 불참입니다", "인프라플랫폼실에서 진행", "ax 코치와 논의", "담당자는 예진입니다", "ops 팀에서 맡았어요"] {
+            assert!(needs_review(text, 2 * RATE), "{text}");
+        }
+        for text in ["같이 점심 먹어요", "바로 검토할게요", "플랫폼을 둘러보았습니다"] {
+            assert!(!needs_review(text, 2 * RATE), "{text}");
+        }
     }
 
     #[test]

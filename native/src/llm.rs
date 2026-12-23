@@ -274,7 +274,7 @@ impl Controller {
                     request["minutes"] = s(m, "value").into();
                     ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
                 };
-                (title, format!("{source}와 수정 요청을 보냅니다. 원문 대조 후 편집기와 검토 목록을 교체합니다. 직전 내용은 편집기에서 복원할 수 있습니다. 저장과 Jira 등록은 별도입니다.\n\n{url}\n{model}"))
+                (title, format!("{source}와 수정 요청을 보냅니다. 응답 시간이 초과되거나 서버가 혼잡하면 해당 구간만 자동으로 한 번 더 보낼 수 있습니다. 원문 대조 후 편집기와 검토 목록을 교체합니다. 직전 내용은 편집기에서 복원할 수 있습니다. 저장과 Jira 등록은 별도입니다.\n\n{url}\n{model}"))
             }
             _ => return Err("요청한 작업을 찾을 수 없습니다.".into()),
         };
@@ -297,7 +297,10 @@ impl Controller {
             }
         }
         request["key"] = key.into();
-        let result = dueting_ai::run(&request, &|event| self.send(event))?;
+        let result = dueting_ai::run(&request, &|event| self.send(event), &self.cancel)?;
+        if matches!(job, "minutesDraft" | "minutesRevise") && self.cancel.load(Ordering::Acquire) {
+            return Err("요청을 중단했습니다. 기존 내용을 유지합니다.".into());
+        }
         match job {
             "modelsFetch" => self.send(json!({"type":"modelList","ids":result["models"]})),
             "ping" => self.notice("선택한 사내 모델의 연결과 응답 형식을 확인했습니다."),

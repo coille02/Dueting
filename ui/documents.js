@@ -48,7 +48,7 @@
     const raw = typeof session.minutes === 'string' ? session.minutes : '';
     const notes = clean(raw);
     const sections = new Map(['회의 개요', '안건', '논의 내용', '결정 사항', '후속 작업'].map(k => [k, []]));
-    const info = {일시: [], 참석자: []};
+    const info = {일시: [], 참석자: [], 불참자: []};
     const extras = [];
     // Before the first heading, unstructured text belongs to the discussion.
     let current = sections.get('논의 내용');
@@ -65,18 +65,18 @@
         }
         continue;
       }
-      const field = /^(?:- +)?(일시|참석자) *[:：] *(.*)$/.exec(line.trim());
+      const field = /^(?:- +)?(일시|참석자|불참자) *[:：] *(.*)$/.exec(line.trim());
       if (field && (inPreamble || current === sections.get('회의 개요'))) {
         if (field[2]) info[field[1]].push(field[2]);
       } else current.push(line);
     }
-    const hasContent = extras.length || info.일시.length || info.참석자.length ||
+    const hasContent = extras.length || Object.values(info).some(values=>values.length) ||
       Array.from(sections.values()).some(lines => lines.some(line => line.trim()));
     if (!hasContent) return '';
     if (!jira) return '# 회의록 · ' + markdownLine(title) + '\n\n' + raw + (raw.endsWith('\n') ? '' : '\n');
 
     const parts = ['h1. 회의록 · ' + wikiLine(title)];
-    const fields = Object.entries(info).map(([label, values]) =>
+    const fields = Object.entries(info).filter(([label,values])=>label!=='불참자'||values.length).map(([label, values]) =>
       '|' + label + '|' + (wikiLine(values.join(', ')) || '미기재') + '|');
     parts.push('h2. 회의 개요\n||항목||내용||\n' + fields.join('\n'));
     const more = wikiBody(sections.get('회의 개요'));

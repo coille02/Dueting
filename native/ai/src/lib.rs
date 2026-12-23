@@ -5,11 +5,13 @@ mod api;
 mod grounding;
 mod minutes;
 mod quantities;
+mod retry;
 mod review;
 mod strict;
 
 use api::Session;
 use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
 
 pub use api::{DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
 pub use minutes::revision_text;
@@ -23,8 +25,16 @@ type Transport<'a> = dyn Fn(&Session, Option<Value>) -> Safe<Vec<u8>> + 'a;
 
 /// Run on a blocking worker. Only "review" may transmit ASR disagreements.
 /// "minutesDraft" and "minutesRevise" transmit the explicitly selected text.
-pub fn run(request: &Value, emit: &dyn Fn(Value)) -> Result<Value, String> {
-    dispatch(request, emit, &api::https)
+pub fn run(request: &Value, emit: &Emit, cancel: &AtomicBool) -> Result<Value, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "사내 모델 요청을 준비하지 못했습니다.")?;
+    dispatch(request, emit, &|session, payload| {
+        runtime.block_on(retry::request(session.minutes, emit, cancel, || {
+            api::https(session, payload.as_ref())
+        }))
+    })
 }
 
 fn dispatch(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, String> {

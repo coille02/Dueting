@@ -209,7 +209,7 @@ function Settings() {
       <Updates />
      </div>
      <div className="footer">
-       <span>Dueting 2.0.0 · 빌드 12</span>
+       <span>Dueting 2.0.0 · 빌드 13</span>
        <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
        <button className="primary" data-go="prefsDone">완료</button>
      </div>

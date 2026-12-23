@@ -46,7 +46,30 @@ const MinutesReview = (() => {
     }
   }
   const stamps = line => Array.from(line.matchAll(/〔근거 (\d{2,}:\d\d:\d\d)〕/g),m=>m[1]);
-  function lineSources(item, line, index, rows, play) {
+  const wordIndexes=new WeakMap();
+  function words(text) {
+    const tokens=(text||'').toLowerCase().match(/[\p{L}\p{N}]+/gu)||[];
+    return new Set(tokens.map(t=>t.replace(/(.{2})(?:에서|으로|에게|까지|은|는|이|가|을|를|에|의|와|과)$/u,'$1'))
+      .filter(t=>t.length>=2 && !['관련','대한','위한','논의','검토','내용','사항','필요','여부'].includes(t)));
+  }
+  function nearby(rows,quote) {
+    if(!wordIndexes.has(rows)) {
+      const index=new Map();
+      for(const row of rows) {
+        for(const word of words(row.text)) {
+          if(!index.has(word))index.set(word,[]);
+          index.get(word).push(row);
+        }
+      }
+      wordIndexes.set(rows,index);
+    }
+    const scores=new Map(), index=wordIndexes.get(rows);
+    for(const word of words(quote)) {
+      for(const row of index.get(word)||[])scores.set(row,(scores.get(row)||0)+1);
+    }
+    return [...scores].filter(([,n])=>n>=2).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([row])=>row);
+  }
+  function lineSources(item, line, index, rows, play, summary=false) {
     const times=stamps(line);
     if(times.length) {
       sources(item,times.flatMap(stamp=>index.get(stamp)||[]),play);
@@ -60,11 +83,18 @@ const MinutesReview = (() => {
         if(matches.length===3) break;
       }
     }
-    sources(item,matches,play,true);
+    sources(item,summary&&!matches.length?nearby(rows,quote):matches,play,true);
   }
   function showEvidence(host, markdown, index, rows, play) {
-    const lines=markdown.split('\n').filter(line=>line.includes('〔근거 ')||line.includes('〔원문 대조 필요〕'))
-      .map(line=>line.replace(/^\s*- /,''));
+    const lines=[];
+    let summary=false;
+    for(const raw of markdown.split('\n')) {
+      const line=raw.trim();
+      if(/^#{1,3} +/.test(line))summary=/^#{1,3} +(안건|논의 내용|미결 사항)$/.test(line);
+      if((summary && /^- +\S/.test(line)) || line.includes('〔근거 ') || line.includes('〔원문 대조 필요〕')) {
+        lines.push(line.replace(/^- +/,''));
+      }
+    }
     const previous=host.querySelector('.reviewList');
     if(previous && previous.childElementCount===lines.length &&
       lines.every((line,i)=>line===previous.children[i].firstChild.textContent))return;
@@ -80,7 +110,7 @@ const MinutesReview = (() => {
     for(const line of lines) {
       const item=put(list,'div','','reviewRow');
       put(item,'b',line);
-      lineSources(item,line,index,rows,play);
+      lineSources(item,line,index,rows,play,!line.includes('〔'));
     }
     list.scrollTop=top;
   }
@@ -106,12 +136,11 @@ const MinutesReview = (() => {
     }
     tasks.forEach((task,i)=>{
       const item=put(list,'div','','reviewRow');
-      put(item,'b',task);
-      if(!stale) {
-        lineSources(item,task,index,rows,play);
-        control(item,'accept','본문에 추가',i);
-      }
-      control(item,'dismiss','제외',i);
+      const heading=put(item,'div','','taskHeading');
+      put(heading,'b',task);
+      if(!stale)control(heading,'accept','본문에 추가',i);
+      control(heading,'dismiss','제외',i);
+      if(!stale)lineSources(item,task,index,rows,play);
     });
     items.forEach((entry,i)=>{
       const item=put(list,'div','','reviewRow');
