@@ -425,7 +425,7 @@ window.receive=function receive(e){
    case 'saved':{
      if(e.sessionId!==doc.id)return;
      const i=doc.rows.findIndex(r=>r.id===e.row.id);if(i<0)return;
-     doc.rows[i]=e.row;Publishing.event(e);
+     doc.rows=doc.rows.map((r,n)=>n===i?e.row:r);Publishing.event(e);
      if(editing===e.row.id){
        if($('rows').querySelector('textarea')?.value.trim()!==e.row.text)return;
        editing=null;

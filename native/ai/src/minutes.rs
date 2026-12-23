@@ -393,7 +393,7 @@ impl Notes {
 
     fn flag_omissions(&mut self, rows: &[Value]) {
         static DECISION: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:승인|철회|보류|확정|의결|합의|반려|결정)(?:하기로\s*)?(?:했습니다|합니다|되었습니다|됐습니다|하였습니다|입니다)$").unwrap()
+            Regex::new(r"(?:승인|철회|보류|확정|의결|합의|반려|결정|부결|가결|거절|취소|기각|유보)(?:하기로\s*)?(?:했습니다|합니다|되었습니다|됐습니다|하였습니다|입니다)$").unwrap()
         });
         static PROMISE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
@@ -408,8 +408,12 @@ impl Notes {
             let Some(text) = row["text"].as_str() else {
                 continue;
             };
+            let stamp = row["start"]
+                .as_f64()
+                .map(|t| Citation::At(t as u64).annotate(""));
             for clause in grounding::clauses(text) {
-                let (field, reason) = if DECISION.is_match(clause) {
+                let (field, reason) = if DECISION.is_match(clause) && !grounding::tentative(clause)
+                {
                     (4, "결정 사항에 빠진 내용이 있는지 원음을 확인하세요.")
                 } else if PROMISE.is_match(clause) {
                     (
@@ -419,22 +423,42 @@ impl Notes {
                 } else {
                     continue;
                 };
-                let matches = |value: &str| {
-                    let quote = value
+                let whole = |value: &str| {
+                    value
                         .split('〔')
                         .next()
                         .unwrap_or("")
                         .trim()
-                        .trim_end_matches(['.', '。']);
-                    !quote.is_empty() && clause.contains(quote)
+                        .trim_end_matches(['.', '。'])
+                        == clause
                 };
-                if self.fields[field]
-                    .iter()
-                    .chain(&self.fields[OPEN])
-                    .chain(&self.fields[3])
-                    .any(|v| matches(v))
+                let covered = self.fields[field].iter().any(|v| {
+                    let Some((item, details)) =
+                        stamp.as_ref().and_then(|stamp| v.split_once(stamp))
+                    else {
+                        return false;
+                    };
+                    let quote = item.trim_end_matches(['.', '。']);
+                    if quote.is_empty() || !clause.contains(quote) {
+                        return false;
+                    }
+                    if field == 4 {
+                        return true;
+                    }
+                    let Some((owner, due)) = details.trim_start_matches(" | ").split_once(" | ")
+                    else {
+                        return false;
+                    };
+                    (owner == UNKNOWN || grounding::identifies_owner(clause, owner, quote))
+                        && (due == UNKNOWN || Quantities::new(clause).contains_deadline(due))
+                });
+                if covered
+                    || self.fields[OPEN]
+                        .iter()
+                        .chain(&self.fields[3])
+                        .any(|v| whole(v))
                     || self.review.iter().any(|entry| {
-                        entry["text"].as_str().is_some_and(matches)
+                        entry["text"].as_str().is_some_and(whole)
                             && entry["rows"]
                                 .as_array()
                                 .is_some_and(|ids| ids.iter().any(|n| n == i))

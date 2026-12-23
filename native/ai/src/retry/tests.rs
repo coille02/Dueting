@@ -11,7 +11,12 @@ fn run<T>(task: impl Future<Output = T>) -> T {
 
 #[test]
 fn honors_both_retry_after_formats_without_replaying_early() {
-    for (header, seconds) in [("37", 37), ("Thu, 24 Dec 2026 02:00:59 GMT", 59)] {
+    for (header, seconds) in [
+        ("37", 37),
+        ("Thu, 24 Dec 2026 02:00:59 GMT", 59),
+        ("Thursday, 24-Dec-26 02:00:20 GMT", 20),
+        ("Thu Dec 24 02:00:20 2026", 20),
+    ] {
         let mut headers = HeaderMap::new();
         headers.insert(DATE, "Thu, 24 Dec 2026 02:00:00 GMT".parse().unwrap());
         headers.insert(RETRY_AFTER, header.parse().unwrap());
@@ -29,7 +34,7 @@ fn honors_both_retry_after_formats_without_replaying_early() {
 
 #[test]
 fn never_shorten_an_excessive_or_ambiguous_retry_after() {
-    for hint in ["121", "9999999999999999999999999", "invalid"] {
+    for hint in ["121", "9999999999999999999999999", "+30", "invalid"] {
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, hint.parse().unwrap());
         assert!(matches!(

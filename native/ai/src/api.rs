@@ -247,7 +247,13 @@ pub(super) async fn https(
         } else {
             MAX_ERROR
         };
-        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            if status == 400 {
+                Failure::Stop(REJECTED)
+            } else {
+                request_error(err)
+            }
+        })? {
             bytes.extend_from_slice(&chunk[..chunk.len().min(limit + 1 - bytes.len())]);
             if bytes.len() > limit {
                 break;
@@ -278,9 +284,15 @@ pub(super) fn response_body(status: u16, listing: bool, body: impl Into<Vec<u8>>
     }
     if status == 400 {
         let error = strict::parse(&bytes).ok_or(REJECTED)?;
-        let code = ["/code", "/errorCode", "/error_code", "/error/code", "/error"]
-            .into_iter()
-            .find_map(|path| error.pointer(path).and_then(Value::as_str));
+        let code = [
+            "/code",
+            "/errorCode",
+            "/error_code",
+            "/error/code",
+            "/error",
+        ]
+        .into_iter()
+        .find_map(|path| error.pointer(path).and_then(Value::as_str));
         return Err(match code {
             Some("API_UNAUTHORIZED") => UNAUTHORIZED,
             _ => REJECTED,

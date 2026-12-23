@@ -25,4 +25,16 @@ def check_summary_links(page):
     assert not cards.nth(3).locator("button").count()
     assert "후보" not in cards.nth(4).inner_text()
     assert page.locator("#documentText").first.input_value() == notes
+    page.click("[data-go=leaveMinutes]")
+    page.locator("#rows [data-go=edit]").nth(1).click()
+    revised = "결제 승인 절차를 논의했습니다."
+    page.locator("#rows textarea").fill(revised)
+    page.click("#rows [data-go=save]")
+    page.evaluate("e => window.emit(e)", dict(type="saved", sessionId=doc["id"], sourceVersion="b",
+                  row=dict(rows[1], text=revised, status="manual"), minutesStale=False))
+    page.click("[data-go=minutes]")
+    page.fill("#documentText", "## 논의 내용\n- 로그 보관 기간 협의\n- 결제 승인 절차 협의")
+    hint.locator("summary").click()
+    assert rows[1]["text"] not in hint.inner_text()
+    assert revised in cards.nth(1).inner_text()
     assert not errors, errors

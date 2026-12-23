@@ -1,7 +1,7 @@
 use crate::{Emit, Safe};
-use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, DATE, RETRY_AFTER};
 use serde_json::json;
+use std::time::SystemTime;
 use std::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
@@ -48,15 +48,15 @@ fn retry_after(headers: &HeaderMap) -> Option<u64> {
         return None;
     }
     let value = header.to_str().ok()?.trim();
-    if let Ok(delay) = value.parse::<u64>() {
-        return Some(delay);
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().ok();
     }
-    let deadline = DateTime::parse_from_rfc2822(value).ok()?;
+    let deadline = httpdate::parse_http_date(value).ok()?;
     let now = headers
         .get(DATE)
-        .and_then(|h| DateTime::parse_from_rfc2822(h.to_str().ok()?).ok())
-        .map_or_else(|| Utc::now().timestamp(), |date| date.timestamp());
-    Some((deadline.timestamp() - now).max(0) as u64)
+        .and_then(|h| httpdate::parse_http_date(h.to_str().ok()?).ok())
+        .unwrap_or_else(SystemTime::now);
+    Some(deadline.duration_since(now).unwrap_or_default().as_secs())
 }
 
 async fn interruptible<T>(cancel: &AtomicBool, task: impl Future<Output = T>) -> Safe<T> {

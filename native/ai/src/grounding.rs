@@ -30,7 +30,7 @@ static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:^|[.。!！,，\n])\s*(?:단|다만)(?:\s|[,，])|",
         r"(?:(?:하|되|으|다|라|나|오|보|가|주|지|리|이|려)면|경우|때(?:에만|만|에는)?|[아어여해돼]야|야만|",
-        r"조건부(?:로)?|조건으로|전제로|한해(?:서)?|(?:통과|완료|성공|충족|확인)\s*시)",
+        r"조건부(?:로)?|조건으로|전제로|한해(?:서)?|예를\s*들(?:어|면)|가령|예시로|만약|(?:통과|완료|성공|실패|충족|확인)\s*시)",
         r"(?:요|에만|에는|에)?(?:\s|[,，.。]|$)"
     ))
     .unwrap()
@@ -135,6 +135,17 @@ pub(super) struct Attendance<'a> {
     pub absent: Vec<&'a str>,
 }
 
+static UNCONFIRMED_ROSTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"미확정|미확인|미정|예정|여부|인가요|입니까|일까요|맞나요|[?？]").unwrap()
+});
+
+fn attendance_name(name: &str) -> bool {
+    !matches!(
+        name,
+        "없음" | "미기재" | "없습니다" | "모두" | "전원" | "아무도"
+    )
+}
+
 pub(super) fn attendance(source: &str) -> Attendance<'_> {
     static SEPARATOR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\s*[,，·]\s*|[과와]\s+|\s+및\s+").unwrap());
@@ -144,41 +155,45 @@ pub(super) fn attendance(source: &str) -> Attendance<'_> {
             SEPARATOR.as_str()
         );
         let listed = format!(
-            r"(?:참석자|참여자)(?:는|은)?\s*[:：]?\s*(?<listed>{names})(?:이고|이며|입니다|입니다만)"
+            r"(?:참석자|참여자)(?:는|은)?\s*(?:[:：]?\s*(?<listed>{names})(?:이고|이며|입니다|입니다만)|[:：]\s*(?<present>{names}))"
         );
         let joined = format!(
             r"(?<joined>{names})(?:은|는|이|가)\s*참석(?:했고|했으며|하셨고|했습니다|하셨습니다)"
         );
         let absent = format!(
-            r"(?<absent>{names})(?:은|는|이|가|께서)\s*불참(?:했습니다|하셨습니다|하였습니다|입니다)"
+            r"(?<absent>{names})(?:은|는|이|가|께서)\s*(?:불참(?:했습니다|하셨습니다|하였습니다|입니다)|참석하지\s*(?:못했습니다|않았습니다))"
+        );
+        let away = format!(
+            r"불참자(?:는|은)?\s*(?:[:：]?\s*(?<missing>{names})입니다|[:：]\s*(?<away>{names}))"
         );
         Regex::new(&format!(
-            r"^(?:(?:오늘|이번|금일)\s*)?(?:회의\s*)?(?:(?:{listed}|{joined})\s*[,，]?\s*)?(?:{absent}|불참자\s*[:：]\s*(?<away>{names}))?$"
+            r"^(?:(?:오늘|이번|금일)\s*)?(?:회의\s*)?(?:(?:{listed}|{joined})\s*[,，]?\s*)?(?:{absent}|{away})?$"
         )).unwrap()
     });
     let mut roster = Attendance::default();
     for sentence in source.split(['\n', '.', '。', '!', '！', ';']) {
-        if !sentence.contains("참석") && !sentence.contains("불참") && !sentence.contains("참여자")
+        if (!sentence.contains("참석")
+            && !sentence.contains("불참")
+            && !sentence.contains("참여자"))
+            || UNCONFIRMED_ROSTER.is_match(sentence)
         {
             continue;
         }
         let Some(m) = ROSTER.captures(sentence.trim()) else {
             continue;
         };
-        let names = |label, alternative| {
-            m.name(label)
-                .or_else(|| m.name(alternative))
+        let names = |labels: [&str; 3]| {
+            labels
+                .into_iter()
+                .find_map(|label| m.name(label))
                 .into_iter()
                 .flat_map(|list| SEPARATOR.split(list.as_str()))
-                .filter(|&name| {
-                    !matches!(
-                        name,
-                        "없음" | "미정" | "미기재" | "없습니다" | "모두" | "전원" | "아무도"
-                    )
-                })
+                .filter(|name| attendance_name(name))
         };
-        roster.present.extend(names("listed", "joined"));
-        roster.absent.extend(names("absent", "away"));
+        roster
+            .present
+            .extend(names(["listed", "joined", "present"]));
+        roster.absent.extend(names(["absent", "missing", "away"]));
     }
     roster
 }
@@ -241,7 +256,10 @@ impl<'a> Evidence<'a> {
 
     pub fn meeting_detail(&self, text: &str, detail: MeetingDetail) -> bool {
         if let MeetingDetail::Attendee = detail {
-            if self.attendance.absent.contains(&text) {
+            if !attendance_name(text)
+                || UNCONFIRMED_ROSTER.is_match(text)
+                || self.attendance.absent.contains(&text)
+            {
                 return false;
             }
             if self.attendance.present.contains(&text) {
@@ -277,8 +295,11 @@ impl<'a> Evidence<'a> {
                         || after.trim_start().starts_with("시작")
                 }
                 MeetingDetail::Attendee => {
-                    (ROSTER.is_match(before) && NAME_END.is_match(after))
-                        || (!before.ends_with(char::is_alphanumeric) && PRESENT.is_match(after))
+                    !UNCONFIRMED_ROSTER.is_match(before)
+                        && !UNCONFIRMED_ROSTER.is_match(after)
+                        && ((ROSTER.is_match(before) && NAME_END.is_match(after))
+                            || (!before.ends_with(char::is_alphanumeric)
+                                && PRESENT.is_match(after)))
                 }
             }
         })
@@ -408,7 +429,7 @@ static TENTATIVE: LazyLock<Regex> = LazyLock::new(|| {
 pub(super) fn hold_subject(text: &str) -> Option<&str> {
     static REVERSED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(?:(?:방금|앞선|앞서|이전|아까)\s+)?([가-힣A-Za-z0-9][가-힣A-Za-z0-9 ]*?)\s+",
+            r"^(?:(?:방금|앞선|앞서|이전|아까|최종적으로|최종|결국)\s+)*([가-힣A-Za-z0-9][가-힣A-Za-z0-9 ]*?)\s+",
             r"승인(?:은|을|을\s*일단|\s*건은)?\s*(?:철회|취소)(?:하고|하여|했으며|해서)\s*",
             r"(?:(?:최종적으로|일단)\s*)?보류(?:합니다|했습니다|하였습니다|하기로\s*(?:결정|합의)했습니다)$",
         )).unwrap()
@@ -420,7 +441,16 @@ pub(super) fn hold_subject(text: &str) -> Option<&str> {
         && !TENTATIVE.is_match(subject)
         && !matches!(
             subject,
-            "방금" | "앞선" | "앞서" | "이전" | "아까" | "그" | "해당"
+            "방금"
+                | "앞선"
+                | "앞서"
+                | "이전"
+                | "아까"
+                | "그"
+                | "해당"
+                | "최종적으로"
+                | "최종"
+                | "결국"
         )
         && !["지난", "다음", "예를", "가령", "만약"]
             .iter()
@@ -492,6 +522,15 @@ fn changed_clause(topic: &str, later: &str) -> bool {
     }
     if !ACTION.is_match(later) && !MODIFIER.is_match(later) && !later.contains("미루") {
         return false;
+    }
+    if let Some(subject) = hold_subject(topic) {
+        if !same_subject(later, subject)
+            && !["그건", "그 결정", "그 안건"]
+                .iter()
+                .any(|p| later.starts_with(p))
+        {
+            return false;
+        }
     }
     // 배포 and 입금 are also subjects. Removing every action would leave
     // no topic at all in short phrases such as "배포 승인".
@@ -573,7 +612,7 @@ pub(super) fn excerpt(rows: &[Value], item: &str) -> Citation {
     }
 }
 
-fn identifies_owner(clause: &str, owner: &str, work: &str) -> bool {
+pub(super) fn identifies_owner(clause: &str, owner: &str, work: &str) -> bool {
     static ACTOR: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^\s*(?:(?:님|씨|(?:사원|주임|대리|과장|차장|부장|팀장|실장|매니저)님?)\s*)?",

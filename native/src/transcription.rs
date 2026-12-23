@@ -151,7 +151,7 @@ impl Controller {
             compare(&self.current, rows);
             return;
         }
-        if self.current["state"] != "ready" {
+        if !matches!(s(&self.current, "state"), "ready" | "partial") {
             return;
         }
         let Ok(active) = self.dir() else { return };
@@ -254,6 +254,9 @@ mod tests {
             changed[key] = value.into();
             assert_eq!(compare(&ctl, &changed)[0]["status"], "solo");
         }
+        ctl.current["state"] = "partial".into();
+        ctl.current["rows"] = next.clone();
+        assert_eq!(compare(&ctl, &opts)[0]["status"], "check");
         let mut shifted = next.as_array().unwrap().clone();
         shifted[0]["start"] = json!(0.2);
         ctl.mark_repeated_audio(&opts, &mut shifted);
