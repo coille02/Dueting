@@ -1,0 +1,157 @@
+name: Publish Dueting preview 13
+on:
+  push:
+    branches: ['ci/release-v2.0.0-preview.13']
+    paths: ['.github/workflows/publish-preview-13.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency: dueting-release-preview-13
+jobs:
+  publish:
+    if: github.repository == 'coille02/Dueting' && github.ref == 'refs/heads/ci/release-v2.0.0-preview.13'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      COMMIT: 'e6c1955c0bc0d5244f3e690525bd009eeb52c825'
+      TAG: 'v2.0.0-preview.13'
+      DMG: Dueting-2.0.0-arm64.dmg
+      LEGACY: Dueting-Rust-2.0.0-arm64.dmg
+      API: repos/coille02/Dueting
+    steps:
+      - name: Verify merged build 13 and both release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "$API/git/ref/heads/rust-mac" --jq '.object.sha')" = "$COMMIT"
+          gh api "$API/actions/runs/51376158704" | jq -e --arg sha "$COMMIT" '
+            .head_sha==$sha and .head_branch=="rust-mac" and .event=="push" and .path==".github/workflows/rust-mac.yml" and .conclusion=="success"'
+          gh api "$API/actions/artifacts/17681084223" | jq -e --arg sha "$COMMIT" '
+            .workflow_run.head_sha==$sha and .workflow_run.id==51376158704 and .expired==false and .name=="Dueting-Mac-arm64" and .digest=="sha256:93b825c6b80ddcacdf2629749f6f587d0009b89e52f58d534b7597d145b8f076"'
+          gh api "$API/actions/artifacts/17681084223/zip" > build.zip
+          echo '93b825c6b80ddcacdf2629749f6f587d0009b89e52f58d534b7597d145b8f076  build.zip' | sha256sum -c -
+          unzip -q build.zip "$DMG" SHA256SUMS.txt
+          echo 'ed7e21bb7a9a32a285b2463f1fbbab976e31c46ebec6d509f249bb4ead5ff250  SHA256SUMS.txt' | sha256sum -c -
+          echo '860b501564e011a116dd253481bcde400a11ce55c5c44d1c9e5eccebc0042a8c  Dueting-2.0.0-arm64.dmg' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          cp -- "$DMG" "$LEGACY"
+          sha256sum "$DMG" "$LEGACY" > SHA256SUMS.txt
+          cmp "$DMG" "$LEGACY"
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish verified assets on the merged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          **Dueting 2.0.0 빌드 13 · Apple Silicon · macOS 15 이상**
+
+          [Dueting-2.0.0-arm64.dmg 다운로드](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.13/Dueting-2.0.0-arm64.dmg) · [SHA256SUMS.txt](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.13/SHA256SUMS.txt) · [설치 안내](https://github.com/coille02/Dueting/blob/e6c1955c0bc0d5244f3e690525bd009eeb52c825/README.md)
+
+          ## 이번 빌드에서 달라진 점
+
+          - **응답 대기와 재시도** · 회의록 초안 작성과 수정은 구간당 최대 180초 기다립니다. 시간이 초과되거나 서버가 혼잡하면 서버의 대기 안내에 따라 실패한 구간만 같은 모델에 한 번 더 요청합니다. 진행 상태에서 경과 시간과 재시도 대기를 확인할 수 있습니다.
+          - **모델 선택** · 최종 실패하면 설정의 **사내 LLM 대조 → 대조 · 회의록 모델**에서 다른 등록 모델을 선택할 수 있습니다. 같은 전사문으로 초안 작성을 다시 시작하면 첫 구간부터 처리합니다.
+          - **결정과 참석자** · 참석자와 불참자를 구분하고, 승인을 철회한 뒤 보류로 확정한 경우 최종 상태를 반영합니다. 누락이 의심되는 결정과 약속은 원음을 들어 확인할 수 있습니다.
+          - **원문 검토** · 안건과 논의 내용에서 관련 발언 후보를 찾아 재생할 수 있습니다. 긴 원문에서도 후속 작업의 **본문에 추가** 버튼을 누르기 쉽게 배치했습니다.
+          - **전사 비교** · 같은 녹음을 같은 조건으로 다시 전사할 때 동일 구간의 인식 결과가 달라지면 확인 표시를 남깁니다. 균형 모드의 대조 대상을 넓히고 기본 전사 모드가 적용되는 범위를 표시합니다.
+
+          ## 설치와 확인
+
+          1. 위의 **Dueting-2.0.0-arm64.dmg** 한 개와 체크섬 파일을 같은 폴더에 받으세요. `Dueting-Rust-2.0.0-arm64.dmg`는 빌드 8·9의 업데이트 호환을 위한 동일한 파일입니다.
+          2. 아래 명령으로 파일을 확인하고 기존 앱을 종료한 뒤 새 Dueting.app을 응용 프로그램 폴더에 복사하세요. 실행 후 설정에서 빌드 번호가 13인지 확인하세요. 설치된 로컬 모델은 그대로 사용할 수 있습니다. 새 설치에는 [전사 모델](https://github.com/coille02/Dueting/releases/tag/models-koasr-nano-v1)이 별도로 필요합니다.
+
+          ```bash
+          grep '  Dueting-2\.0\.0-arm64\.dmg$' SHA256SUMS.txt | shasum -a 256 -c -
+          ```
+
+          이 미리보기는 임시 서명된 앱이며 Apple Developer ID 서명과 공증을 받지 않았습니다. 실제 마이크와 원격 참가자 음성, 회의록 생성 결과는 사용 환경에서 확인하세요.
+
+          [소스 코드](https://github.com/coille02/Dueting/commit/e6c1955c0bc0d5244f3e690525bd009eeb52c825) · [빌드 및 macOS 호환성 검사](https://github.com/coille02/Dueting/actions/runs/51376158704)
+          NOTES
+          gh api "$API/git/matching-refs/tags/$TAG" | jq -e --arg tag "refs/tags/$TAG" 'all(.[]; .ref != $tag)'
+          id=$(gh api "$API/releases?per_page=100" | jq -r --arg tag "$TAG" --arg sha "$COMMIT" '
+            .[] | select(.tag_name==$tag) |
+            if .draft and .target_commitish==$sha and .author.login=="github-actions[bot]"
+            then .id else error("Release exists") end')
+          if [[ -z "$id" ]]; then
+            id=$(gh api "$API/releases" -X POST -f tag_name="$TAG" -f target_commitish="$COMMIT" \
+              -f name='Dueting 2.0.0 · 빌드 13 · Apple Silicon 테스트판' -F body=@notes.md -F draft=true -F prerelease=true -f make_latest=false --jq '.id')
+          fi
+          [[ "$id" =~ ^[0-9]+$ ]]
+          for file in "$DMG" "$LEGACY" SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if gh api "$API/releases/$id/assets" | jq -e --arg file "$file" --arg digest "$digest" \
+              'any(.[]; .name==$file and .state=="uploaded" and .digest==$digest)' >/dev/null; then
+              continue
+            fi
+            curl -q -fsS --connect-timeout 20 -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Content-Type: application/octet-stream' -X POST --upload-file "$file" -o /dev/null \
+              "https://uploads.github.com/$API/releases/$id/assets?name=$file"
+          done
+          gh api "$API/releases/$id/assets" > assets.json
+          jq -e 'length==3 and all(.[]; .state=="uploaded")' assets.json
+          diff -u <(sha256sum "$DMG" "$LEGACY" SHA256SUMS.txt | sort) \
+            <(jq -r '.[] | (.digest | ltrimstr("sha256:"))+"  "+.name' assets.json | sort)
+          test "$(gh api "$API/git/ref/heads/rust-mac" --jq '.object.sha')" = "$COMMIT"
+          gh api "$API/releases/$id" -X PATCH -F draft=false -F prerelease=true -f make_latest=false \
+            -f target_commitish="$COMMIT" -F body=@notes.md --jq '.html_url'
+          test "$(gh api "$API/git/ref/tags/$TAG" --jq '.object.sha')" = "$COMMIT"
+      - name: Verify all public downloads without authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir public
+          for file in "$DMG" "$LEGACY" SHA256SUMS.txt; do
+            curl -q --retry 5 --retry-all-errors -fsSL --proto '=https' --max-time 70 \
+              "https://github.com/coille02/Dueting/releases/download/$TAG/$file" -o "public/$file"
+            cmp "$file" "public/$file"
+          done
+          cd public
+          sha256sum -c SHA256SUMS.txt
+          sha256sum "$DMG" "$LEGACY" SHA256SUMS.txt
+
+  download:
+    name: Check updater from build ${{ matrix.build }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: 12
+            revision: '5125864a066c61edd2d5d743746db31bd310b747'
+          - build: 13
+            revision: 'e6c1955c0bc0d5244f3e690525bd009eeb52c825'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Download and checksum the public preview with the native updater
+        shell: bash
+        env:
+          DUETING_TEST_RELEASE: 'v2.0.0-preview.13'
+          EXPECTED_REVISION: ${{ matrix.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          if ! pkg-config --exists alsa; then
+            sudo apt-get update
+            sudo apt-get install -y libasound2-dev
+          fi
+          for retry in 1 2 3; do
+            if cargo test --manifest-path native/Cargo.toml --locked --bin Dueting \
+              update::tests::download_published_release -- --ignored --exact --nocapture \
+              | tee "$RUNNER_TEMP/updater.log" && grep -F "Verified $DUETING_TEST_RELEASE (" "$RUNNER_TEMP/updater.log"; then
+              exit 0
+            fi
+            if [ "$retry" -lt 3 ]; then sleep 15; fi
+          done
+          exit 1
