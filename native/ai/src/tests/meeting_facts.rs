@@ -60,15 +60,14 @@ fn approvals_preserve_prerequisites_and_withdrawals() {
             field,
             "배포 승인합니다.",
         );
-        deferred(
-            &[
-                "운영 회의",
+        for withdrawal in ["승인 건은 철회합니다.", "승인을 철회하고 보류합니다."]
+        {
+            deferred(
+                &["운영 회의", "신규 배포를 승인했습니다.", withdrawal],
+                field,
                 "신규 배포를 승인했습니다.",
-                "승인 건은 철회합니다.",
-            ],
-            field,
-            "신규 배포를 승인했습니다.",
-        );
+            );
+        }
     }
 }
 
@@ -177,4 +176,115 @@ fn actor_in_a_relative_clause_is_not_the_sender() {
         out["taskCandidates"],
         json!([format!("{work} 〔근거 00:00:00〕 | 민준 | 미기재")])
     );
+}
+
+#[test]
+fn mixed_attendance_and_reversed_approval_survive_omissions() {
+    let roster = "참석자는 수진과 지호이고 민준은 불참했습니다.";
+    let approval = "서버 증설비 300만 원을 승인했습니다.";
+    let hold = "방금 서버 증설 승인은 철회하고 보류합니다.";
+    let other = "모니터링 비용 20만 원은 승인하기로 최종 합의했습니다.";
+    let one = format!("오늘 회의는 2026년 12월 23일입니다. {roster} 다음 회의는 2027년 1월 4일입니다. {approval} {hold} {other} 기술 코치 체계를 유지하면 어떨까요? 수진이 민준에게 검토 자료를 전달하기로 했습니다.");
+    for lines in [vec![one.as_str()], vec![roster, approval, hold, other]] {
+        for fields in [
+            json!({"decisions":[other]}),
+            json!({"attendees":["수진","지호"],"decisions":[hold,other]}),
+            json!({"attendees":["수진","민준"],"decisions":[approval,other]}),
+            json!({"discussion":[hold],"decisions":["서버 증설 승인은 철회하고 보류합니다.",other]}),
+        ] {
+            let out = generate(&lines, fields);
+            let text = out["minutes"].as_str().unwrap();
+            assert!(
+                text.contains("- 참석자: 수진, 지호\n- 불참자: 민준\n"),
+                "{out}"
+            );
+            let decisions = text.split("## 결정 사항\n").nth(1).unwrap();
+            assert!(
+                decisions.contains("서버 증설 승인은 철회하고 보류합니다"),
+                "{out}"
+            );
+            assert!(decisions.contains(other), "{out}");
+            assert_eq!(text.matches("철회하고 보류합니다").count(), 1, "{out}");
+            assert!(!text.contains(approval), "{out}");
+        }
+    }
+}
+
+#[test]
+fn neither_uncertain_attendance_nor_a_proposed_hold_is_a_fact() {
+    for line in [
+        "다음 회의 참석자는 수진과 지호이고 민준은 불참했습니다.",
+        "참석자는 수진과 지호이고 민준은 불참하지 않았습니다.",
+        "참석자는 수진과 지호이고 민준은 불참했나요?",
+        "서버 증설 승인은 철회하고 보류할까요?",
+        "검증이 끝나면 서버 증설 승인은 철회하고 보류합니다.",
+        "서버 증설 승인은 철회하고 보류합니다. 단, 검증 통과 시에만 가능합니다.",
+        "서버 증설 승인은 철회하고 보류하지 않습니다.",
+    ] {
+        let out = generate(&[line], json!({}));
+        let text = out["minutes"].as_str().unwrap();
+        assert!(text.contains("- 참석자: 미기재\n\n"), "{line} {out}");
+        assert!(text.contains("## 결정 사항\n\n"), "{line} {out}");
+    }
+}
+
+#[test]
+fn a_newer_decision_only_changes_its_own_subject() {
+    let budget = "교육비를 승인했습니다.";
+    let hold = "방금 서버 증설 승인은 철회하고 보류합니다.";
+    let resumed = "서버 증설을 재승인했습니다.";
+    for lines in [vec![budget, hold], vec![budget, hold, resumed]] {
+        let out = generate(&lines, json!({"decisions":lines}));
+        let decisions = out["minutes"]
+            .as_str()
+            .unwrap()
+            .split("## 결정 사항\n")
+            .nth(1)
+            .unwrap();
+        assert!(decisions.contains(budget), "{out}");
+        assert_eq!(
+            decisions.contains("보류합니다"),
+            !lines.contains(&resumed),
+            "{out}"
+        );
+        assert_eq!(
+            decisions.contains(resumed),
+            lines.contains(&resumed),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn pending_or_removed_facts_are_not_restored_from_audio() {
+    let line =
+        "참석자는 수진과 지호이고 민준은 불참했습니다. 방금 서버 증설 승인은 철회하고 보류합니다.";
+    let mut req = request("minutesDraft");
+    let unrelated = "수진에게 회의록을 전달하세요.";
+    req["lines"] = json!([line, unrelated]);
+    req["sourceRows"] = json!([{"text":line,"start":7,"pending":true},{"text":unrelated,"start":10,"pending":false}]);
+    let run = |req: &Value, names: &[&str]| {
+        let data = json!({"when":"","attendees":names,"agenda":["운영 회의"],
+            "discussion":[],"decisions":[],"tasks":[]});
+        dispatch(req, &|_| {}, &|_, _| Ok(response(&data.to_string()))).unwrap()["minutes"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let pending = run(&req, &["수진"]);
+    assert!(
+        pending.contains("- 참석자: 미기재\n\n") && !pending.contains("보류"),
+        "{pending}"
+    );
+    req["sourceRows"][0]["pending"] = false.into();
+    req["job"] = "minutesRevise".into();
+    req["minutes"] = "## 안건\n- 운영 회의".into();
+    let revised = run(&req, &[]);
+    assert!(
+        revised.contains("- 참석자: 미기재\n\n") && !revised.contains("보류"),
+        "{revised}"
+    );
+    req["minutes"] = "## 회의 개요\n- 불참자: 민준\n## 안건\n- 운영 회의".into();
+    let kept = run(&req, &[]);
+    assert!(kept.contains("- 불참자: 민준\n"), "{kept}");
 }

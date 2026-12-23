@@ -15,7 +15,7 @@ ORIGIN = "https://dueting.test/"
 MOCK = """
 window.commands = [];
 window.updateCalls = [];
-window.latest = "v2.0.0-preview.13";
+window.latest = "v2.0.0-preview.14";
 window.__TAURI_INTERNALS__ = {
     transformCallback(fn) {
         window.emit = payload => fn({event: "dueting", id: 1, payload});
@@ -97,7 +97,7 @@ def check_updates(page):
     page.get_by_role("button", name="릴리스 페이지 열기").click()
     assert page.evaluate("updateCalls") == [dict(cmd="check_update"), dict(cmd="check_update"),
                                              dict(cmd="open_releases")]
-    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.13'")
+    page.evaluate("window.failUpdate = null; window.latest = 'v2.0.0-preview.14'")
     check.click()
     offer = page.get_by_role("button", name="DMG 받기 및 열기")
     offer.wait_for()
@@ -113,7 +113,7 @@ def check_updates(page):
     assert page.evaluate("updateCalls") == [dict(cmd="check_update")]
     page.click("aside [data-go=settings]")
     assert automatic.is_checked()
-    assert "v2.0.0-preview.13" in status.inner_text()
+    assert "v2.0.0-preview.14" in status.inner_text()
     page.evaluate("window.failUpdate = 'download_update'")
     page.get_by_role("button", name="DMG 받기 및 열기").click()
     status.get_by_text("준비하지 못했습니다").wait_for()
@@ -121,7 +121,7 @@ def check_updates(page):
     page.evaluate("window.failUpdate = null")
     page.get_by_role("button", name="다시 시도", exact=True).click()
     assert check.is_disabled() and status.locator("button").is_disabled()
-    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.13")] * 2
+    assert page.evaluate("updateCalls.slice(1)") == [dict(cmd="download_update", tag="v2.0.0-preview.14")] * 2
     page.evaluate("finishDownload()")
     status.get_by_text("응용 프로그램 폴더", exact=False).wait_for()
     automatic.uncheck()
@@ -238,7 +238,7 @@ def run():
         send("state", session={}, history=[])
         go("settings", "aside")
         assert page.title() == "Dueting"
-        assert "Dueting 2.0.0 · 빌드 12" in page.inner_text("#prefs .footer")
+        assert "Dueting 2.0.0 · 빌드 13" in page.inner_text("#prefs .footer")
         assert "앱 데이터 폴더의 Models" in page.inner_text("#models")
         assert "Dueting Rust" not in page.inner_text("body")
         opts["quality"] = "koasr_high"

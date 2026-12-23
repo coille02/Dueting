@@ -31,7 +31,7 @@ export default defineConfig({
       const adaptations: [string | RegExp, string][] = [
         [bindings, ''],
         ['Dueting/Models', '앱 데이터 폴더의 Models'],
-        ['hidden=write;', "hidden=!['prepare','transcribe','suggestSpeakers','compareStyles'].includes(job);"],
+        ['hidden=write;', "hidden=!['prepare','transcribe','suggestSpeakers','compareStyles','minutesDraft','minutesRevise'].includes(job);"],
         // React owns the model selector even when a background job finishes.
         ['#language, #model, #glossary', '#language, #glossary'],
         ["['language','model','glossary','baseURL']", "['language','glossary','baseURL']"],

@@ -143,6 +143,12 @@ fn evaluate(row: &Value) -> (Value, bool) {
             "구간 길이에 비해 인식한 글자가 적습니다. 누락된 발언이 있는지 원음을 확인하세요.",
             false,
         )
+    } else if row["repeatCheck"] == true {
+        (
+            "check",
+            "같은 음원의 이전 전사와 다릅니다. 이름·소속·용어를 원음으로 확인하세요.",
+            false,
+        )
     } else if suspect_measurement(&x) || (x != y && suspect_measurement(&y)) {
         (
             "check",

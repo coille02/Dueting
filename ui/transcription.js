@@ -56,6 +56,7 @@ const AsrPanel = (() => {
       stats.models[0]?.actual === 0 ? (stats.models[1]?.actual > 0 ? ' · Qwen 단독' : '') :
       ' · ' + (doc.transcriptMode === 'verbatim' ? styles.verbatim : styles.clean);
     const checks = [stats.reviewGlossary && `용어집 일치 ${number(stats.glossaryMatches)}구간`,
+      stats.repeatChecks > 0 && `이전 전사와 다름 ${number(stats.repeatChecks)}구간`,
       stats.coverageChecks > 0 && `누락 의심 ${number(stats.coverageChecks)}구간`,
       stats.quietChecks > 0 && `작은 소리 확인 ${number(stats.quietChecks)}구간`].filter(Boolean);
     return `<details class="asrReport"><summary>전사 ${duration(stats.elapsedMs)}${mode} · 모델별 통계</summary>

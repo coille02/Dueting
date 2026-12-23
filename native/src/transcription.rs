@@ -33,7 +33,7 @@ pub(super) fn stats(result: &Value, elapsed: Duration, review_glossary: bool) ->
     };
     json!({"elapsedMs":elapsed.as_millis(),"models":result["modelStats"],
         "reviewGlossary":review_glossary,"glossaryMatches":count("glossaryCheck"),
-        "coverageChecks":count("coverageCheck"),"quietChecks":count("quietCheck")})
+        "coverageChecks":count("coverageCheck"),"quietChecks":count("quietCheck"),"repeatChecks":count("repeatCheck")})
 }
 
 // The helper checkpoints every second. After a crash there can be complete PCM
@@ -81,7 +81,97 @@ pub(super) fn track_size(path: &Path, recover: bool) -> std::io::Result<u32> {
 
 const SOURCES: [&str; 2] = ["microphone", "system"];
 
+fn same_audio(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let open = |path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    };
+    let mut left = open(left)?;
+    let mut right = open(right)?;
+    let (a, b) = (left.metadata()?, right.metadata()?);
+    if !a.is_file()
+        || !b.is_file()
+        || a.nlink() != 1
+        || b.nlink() != 1
+        || a.len() == 0
+        || a.len() != b.len()
+    {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 65536], vec![0; 65536]);
+    loop {
+        let n = left.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        right.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 impl Controller {
+    pub(super) fn mark_repeated_audio(&self, opts: &Value, rows: &mut [Value]) {
+        let compatible = |doc: &Value| {
+            doc["state"] == "done"
+                && doc["quality"] == opts["quality"]
+                && doc["language"] == opts["language"]
+                && (opts["quality"] == "qwen"
+                    || (doc["transcriptMode"] == "verbatim")
+                        == (opts["transcriptMode"] == "verbatim"))
+        };
+        let compare = |doc: &Value, rows: &mut [Value]| {
+            let Some(old) = doc["rows"].as_array() else {
+                return;
+            };
+            let sample = |x: &Value| {
+                x.as_f64()
+                    .filter(|v| *v >= 0.0)
+                    .map(|v| (v * 16000.).round() as u64)
+            };
+            for (a, b) in old.iter().zip(rows) {
+                let same_span = ["start", "end"]
+                    .iter()
+                    .all(|&k| sample(&a[k]).is_some_and(|x| Some(x) == sample(&b[k])));
+                if same_span
+                    && ["a", "b"].iter().any(|&k| {
+                        !(k == "b" && (a["bSkipped"] == true || b["bSkipped"] == true))
+                            && s(a, k).split_whitespace().ne(s(b, k).split_whitespace())
+                    })
+                {
+                    b["repeatCheck"] = true.into();
+                }
+            }
+        };
+        if compatible(&self.current) {
+            compare(&self.current, rows);
+            return;
+        }
+        if self.current["state"] != "ready" {
+            return;
+        }
+        let Ok(active) = self.dir() else { return };
+        for info in self.history() {
+            if info["duration"] != self.current["duration"] || info["state"] != "done" {
+                continue;
+            }
+            let id = s(&info, "id");
+            let Ok(prior) = self.load(id) else { continue };
+            if !compatible(&prior) {
+                continue;
+            }
+            let Ok(dir) = self.folder(id) else { continue };
+            if same_audio(&active.join("audio.wav"), &dir.join("audio.wav")).unwrap_or(false) {
+                compare(&prior, rows);
+                break;
+            }
+        }
+    }
+
     fn source_file(&self, track: &str) -> Option<PathBuf> {
         if self.current["separateTracks"] != true || !SOURCES.contains(&track) {
             return None;
@@ -113,6 +203,62 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_review_uses_only_matched_audio_modes_and_raw_segments() {
+        let home = tempfile::tempdir().unwrap();
+        let mut ctl = Controller::new(
+            home.path().into(),
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(false.into()),
+        )
+        .unwrap();
+        let opts = json!({"quality":"koasr","language":"ko","transcriptMode":"clean"});
+        let original = ctl.begin("회의").unwrap();
+        fs::write(&original, b"same audio").unwrap();
+        stamp(&mut ctl.current, &opts);
+        ctl.current["state"] = "done".into();
+        ctl.current["duration"] = json!(40.0);
+        ctl.current["rows"] = json!([
+            {"start":0,"end":20,"a":"민준이 먼저 확인","text":"직접 수정한 비공개 문장","status":"manual"},
+            {"start":20,"end":40,"a":"기존 원문","text":"교정 후","status":"manual"}
+        ]);
+        ctl.save().unwrap();
+        let next = json!([
+            {"start":0.0,"end":20.0,"a":"민주가 먼저 확인","b":"","bSkipped":true},
+            {"start":20.0,"end":40.0,"a":"기존 원문","b":"","bSkipped":true}
+        ]);
+        let compare = |ctl: &Controller, opts: &Value| {
+            let mut rows = next.as_array().unwrap().clone();
+            ctl.mark_repeated_audio(opts, &mut rows);
+            dueting_ai::compare(&rows)
+        };
+        assert_eq!(compare(&ctl, &opts)[0]["status"], "check");
+        let duplicate = ctl.begin("새 파일").unwrap();
+        ctl.current["state"] = "ready".into();
+        ctl.current["duration"] = json!(40.0);
+        fs::write(&duplicate, b"more audio").unwrap();
+        assert_eq!(compare(&ctl, &opts)[0]["status"], "solo");
+        fs::copy(&original, &duplicate).unwrap();
+        let rows = compare(&ctl, &opts);
+        assert_eq!(rows[0]["status"], "check");
+        assert_eq!(rows[1]["status"], "solo");
+        assert!(!json!(rows).to_string().contains("비공개"));
+        assert_eq!(rows[0]["text"], "민주가 먼저 확인");
+        for (key, value) in [
+            ("quality", "qwen"),
+            ("language", "en"),
+            ("transcriptMode", "verbatim"),
+        ] {
+            let mut changed = opts.clone();
+            changed[key] = value.into();
+            assert_eq!(compare(&ctl, &changed)[0]["status"], "solo");
+        }
+        let mut shifted = next.as_array().unwrap().clone();
+        shifted[0]["start"] = json!(0.2);
+        ctl.mark_repeated_audio(&opts, &mut shifted);
+        assert!(shifted[0].get("repeatCheck").is_none());
+    }
 
     #[test]
     fn style_and_statistics_preserve_original_run() {

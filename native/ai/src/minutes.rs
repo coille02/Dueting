@@ -1,7 +1,9 @@
 use crate::{
     api::{sensitive, Session},
     grounding::{self, Citation, Decision, MeetingDetail},
-    progress, quantities::Quantities, Emit, Safe, Transport,
+    progress,
+    quantities::Quantities,
+    Emit, Safe, Transport,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -46,8 +48,10 @@ mode가 draft면 전사 자료를 간결하게 요약하고, revise면 기존 �
 한글로 쓴 수량은 한글로 유지하세요. 예를 들어 ‘여덟 시간’은 그대로 쓰세요.
 숫자와 단위를 함께 복사하고, 서로 다른 발언의 숫자와 단위를 조합하지 마세요.
 언급된 사람을 참석자로 추정하지 마세요. 질문, 제안, 예정, 미정은 discussion에 원문 그대로 남기세요.
+참석자와 불참자가 한 문장에 있어도 참석한 사람만 한 명씩 attendees에 넣으세요.
 보류로 확정한 경우에만 보류 결정을 기록하세요. 승인이나 실행으로 바꾸지 마세요.
 조건부 승인은 조건을 포함한 원문 전체를 discussion에 남기세요. 철회한 승인은 제외하세요.
+승인을 철회하고 보류한 경우 최종 보류 발언 전체를 원문 그대로 decisions에 넣으세요.
 확정된 결정만 decisions에, 실제로 요청하거나 약속한 후속 작업만 tasks에 넣으세요.
 작업을 맡은 사람이 명시된 경우에만 owner를 채우세요. 전달받는 사람을 담당자로 추정하지 마세요.
 결정과 후속 작업은 발언 중 핵심 구절을 그대로 인용하되 시각이나 근거 표시는 넣지 마세요.
@@ -105,6 +109,7 @@ struct Notes {
     fields: [Vec<String>; OPEN + 1],
     seen: [HashSet<String>; OPEN + 1],
     review: Vec<Value>,
+    absent: Vec<String>,
     empty_parts: usize,
 }
 
@@ -227,6 +232,20 @@ impl Notes {
                     _ => Summary,
                 };
                 let checked = check(text, label, evidence).and_then(|item| {
+                    if field == "attendees"
+                        && rows.is_some_and(|rows| {
+                            !rows.iter().any(|row| {
+                                row["pending"] == false
+                                    && row["text"].as_str().is_some_and(|s| {
+                                        s.contains(text)
+                                            && grounding::Evidence::new(s)
+                                                .meeting_detail(text, MeetingDetail::Attendee)
+                                    })
+                            })
+                        })
+                    {
+                        return Err(Invalid(label, "참석자 발언을 먼저 확인하세요."));
+                    }
                     if !owner.is_empty() {
                         check(owner, "담당자", Literal)?;
                     }
@@ -311,6 +330,128 @@ impl Notes {
         Ok(())
     }
 
+    fn recover_facts(&mut self, rows: &[Value], key: &str, draft: bool, source: &str) {
+        if draft
+            && !rows
+                .iter()
+                .filter_map(|r| r["text"].as_str())
+                .eq(source.split('\n'))
+        {
+            return;
+        }
+        let mut roster = grounding::Attendance::default();
+        for row in rows.iter().filter(|r| r["pending"] == false) {
+            let Some(text) = row["text"].as_str() else {
+                continue;
+            };
+            let names = grounding::attendance(text);
+            roster.present.extend(names.present);
+            roster.absent.extend(names.absent);
+        }
+        let mixed = !roster.absent.is_empty();
+        let disputed = self.review.iter().any(|entry| entry["section"] == "참석자");
+        if draft && (mixed || !disputed) {
+            for name in &roster.present {
+                if !roster.absent.contains(name) && !sensitive(name, key) {
+                    self.insert(1, name);
+                }
+            }
+        }
+        let prior = source
+            .lines()
+            .find_map(|line| line.strip_prefix("- 불참자: "));
+        for name in roster.absent {
+            if (draft || prior.is_some_and(|names| names.split(", ").any(|n| n == name)))
+                && !roster.present.contains(&name)
+                && !self.seen[1].contains(name)
+                && !self.absent.iter().any(|s| s == name)
+                && !sensitive(name, key)
+            {
+                self.absent.push(name.to_owned());
+            }
+        }
+        if !draft {
+            return;
+        }
+        for quote in grounding::reversed_holds(source) {
+            if plain(&json!(quote), key, "결정 사항", false).is_err() {
+                continue;
+            }
+            if let Decision::Confirmed(text) = grounding::decision(rows, quote) {
+                let subject = grounding::hold_subject(quote);
+                let same = |s: &String| {
+                    grounding::hold_subject(s.split('〔').next().unwrap_or("").trim()) == subject
+                };
+                self.fields[2].retain(|s| !same(s));
+                self.fields[3].retain(|s| !same(s));
+                if !self.fields[4].iter().any(same) {
+                    self.insert(4, &text);
+                }
+            }
+        }
+    }
+
+    fn flag_omissions(&mut self, rows: &[Value]) {
+        static DECISION: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:승인|철회|보류|확정|의결|합의|반려|결정)(?:하기로\s*)?(?:했습니다|합니다|되었습니다|됐습니다|하였습니다|입니다)$").unwrap()
+        });
+        static PROMISE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?:하기로\s*(?:했습니다|하였습니다)|하겠습니다|할게요|해\s*주세요|부탁드립니다)$",
+            )
+            .unwrap()
+        });
+        for (i, row) in rows.iter().enumerate() {
+            if self.review.len() + usize::from(self.empty_parts > 0) >= MAX_REVIEW {
+                break;
+            }
+            let Some(text) = row["text"].as_str() else {
+                continue;
+            };
+            for clause in grounding::clauses(text) {
+                let (field, reason) = if DECISION.is_match(clause) {
+                    (4, "결정 사항에 빠진 내용이 있는지 원음을 확인하세요.")
+                } else if PROMISE.is_match(clause) {
+                    (
+                        5,
+                        "후속 작업에 빠진 요청이나 약속이 있는지 원음을 확인하세요.",
+                    )
+                } else {
+                    continue;
+                };
+                let matches = |value: &str| {
+                    let quote = value
+                        .split('〔')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches(['.', '。']);
+                    !quote.is_empty() && clause.contains(quote)
+                };
+                if self.fields[field]
+                    .iter()
+                    .chain(&self.fields[OPEN])
+                    .chain(&self.fields[3])
+                    .any(|v| matches(v))
+                    || self.review.iter().any(|entry| {
+                        entry["text"].as_str().is_some_and(matches)
+                            && entry["rows"]
+                                .as_array()
+                                .is_some_and(|ids| ids.iter().any(|n| n == i))
+                    })
+                {
+                    continue;
+                }
+                if field == 4 && matches!(grounding::excerpt(rows, clause), Citation::Superseded) {
+                    continue;
+                }
+                self.review
+                    .push(json!({"section":"누락 확인", "reason":reason, "rows":[i]}));
+                break;
+            }
+        }
+    }
+
     fn render(mut self, hold_tasks: bool) -> Safe<Value> {
         if self.fields[2..].iter().all(Vec::is_empty) {
             return Err(NO_CONTENT);
@@ -342,6 +483,9 @@ impl Notes {
             "## 회의 개요\n- 일시: {date}\n- 참석자: {}\n",
             or_unknown(&attendees.join(", "))
         );
+        if !self.absent.is_empty() {
+            text.push_str(&format!("- 불참자: {}\n", self.absent.join(", ")));
+        }
         for (label, section) in [
             ("안건", agenda),
             ("논의 내용", discussion),
@@ -492,6 +636,12 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
             .map_err(|Invalid(field, reason)| {
                 format!("{context} · {field} · {reason} 기존 내용을 유지합니다.")
             })?;
+    }
+    if let Some(rows) = rows {
+        notes.recover_facts(rows, session.key, mode == "draft", &source);
+        if mode == "draft" && request["holdTasks"] == true {
+            notes.flag_omissions(rows);
+        }
     }
     let result = notes.render(request["holdTasks"] == true)?;
     emit(json!({"type":"progress","stage":"회의록 초안 준비 완료","progress":1.0}));

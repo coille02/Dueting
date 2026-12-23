@@ -379,7 +379,7 @@ impl Controller {
                 self.send(e)
             }
         }, &|text| terms.as_ref().is_some_and(|dict| dict.needs_review(text)));
-        let result = match result {
+        let mut result = match result {
             Ok(v) => v,
             Err(e) => {
                 if transcribing && checkpoint {
@@ -395,13 +395,14 @@ impl Controller {
             }
         };
         if transcribing {
-            let rows = result["rows"].as_array().ok_or("전사 결과가 없습니다.")?;
+            let rows = result["rows"].as_array_mut().ok_or("전사 결과가 없습니다.")?;
             self.check_session()?;
             if self.has_rows() {
                 documents::before_retranscription(&self.current, &self.dir()?, rows)?;
             }
-            self.current["asrStats"] = transcription::stats(&result, started.elapsed(), terms.is_some());
+            self.mark_repeated_audio(&opts, rows);
             self.current["rows"] = json!(dueting_ai::compare(rows));
+            self.current["asrStats"] = transcription::stats(&result, started.elapsed(), terms.is_some());
             terminology::apply(&mut self.current, &self.opts, self.opts["localGlossary"] == true);
             self.current["state"] = json!("done");
             transcription::stamp(&mut self.current, &opts);
@@ -753,7 +754,14 @@ fn self_test() -> Res<()> {
             .map_err(|_| IO)?
     }
     w.finalize().map_err(|_| IO)?;
+    app.opts["quality"] = json!("koasr_balanced");
+    app.save_settings()?;
+    let settings = home.path().join("settings.json");
+    let before_import = fs::read(&settings).map_err(|_| IO)?;
     app.import(&wav)?;
+    if app.opts["quality"] != "koasr_balanced" || fs::read(&settings).map_err(|_| IO)? != before_import {
+        return Err("파일을 가져오는 동안 기본 전사 설정이 변경됐습니다.".into());
+    }
     if app.current["duration"].as_f64().unwrap_or(0.) < 0.99 {
         return Err("오디오 길이 오류".into());
     }

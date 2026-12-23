@@ -116,3 +116,65 @@ fn a_followup_question_or_progress_report_does_not_retract_the_meeting_topic() {
         assert!(out.get("reviewItems").is_none());
     }
 }
+
+#[test]
+fn missing_final_decisions_and_promises_link_to_their_own_rows() {
+    let lines = [
+        "운영 회의",
+        "보관 기간 연장을 승인했습니다.",
+        "수진이 지호에게 자료를 전달하기로 했습니다.",
+        "마칩니다.",
+    ];
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    let mut req = transcript(&lines);
+    req["holdTasks"] = true.into();
+    let run =
+        |doc: &Value| dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+    let missing = run(&doc);
+    let items = missing["reviewItems"].as_array().expect("누락 발언 검토");
+    assert_eq!(items.len(), 2, "{missing}");
+    assert_eq!(items[0]["rows"], json!([1]));
+    assert_eq!(items[1]["rows"], json!([2]));
+    assert!(!missing["minutes"].as_str().unwrap().contains("승인"));
+    doc["decisions"] = json!([lines[1]]);
+    doc["tasks"] = json!([{"work":"자료를 전달하기로 했습니다.","owner":"수진","due":""}]);
+    let full = run(&doc);
+    assert!(full.get("reviewItems").is_none(), "{full}");
+    assert_eq!(full["taskCandidates"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn one_cited_statement_does_not_hide_a_different_promise_in_the_same_row() {
+    let mut req = transcript(&[
+        "인프라",
+        "결제 예산을 승인했습니다. 지호가 자료를 공유하기로 했습니다.",
+    ]);
+    req["holdTasks"] = true.into();
+    let mut doc = empty();
+    doc["decisions"] = json!(["결제 예산을 승인했습니다."]);
+    let out = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+    assert_eq!(out["reviewItems"][0]["rows"], json!([1]), "{out}");
+    assert!(out["reviewItems"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("후속 작업"));
+}
+
+#[test]
+fn a_withdrawn_approval_is_not_an_omission_when_final_hold_is_visible() {
+    let mut req = transcript(&[
+        "운영 회의",
+        "서버 증설비 300만 원을 승인했습니다.",
+        "방금 서버 증설 승인은 철회하고 보류합니다.",
+    ]);
+    req["holdTasks"] = true.into();
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    let out = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+    assert!(
+        out["minutes"].as_str().unwrap().contains("보류합니다"),
+        "{out}"
+    );
+    assert!(out.get("reviewItems").is_none(), "{out}");
+}

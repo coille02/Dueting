@@ -48,6 +48,9 @@
 .reviewRow+.reviewRow{border-top:1px solid #334b461f}
 .reviewRow>b{display:block}
 .reviewRow>button{margin:6px 6px 0 0}
+.taskHeading{display:flex;align-items:flex-start;gap:8px}
+.taskHeading b{flex:1;min-width:0;padding-top:5px}
+.taskHeading button{flex:none;min-height:34px;padding-inline:13px}
 .sourceLine{display:flex;align-items:baseline;gap:10px;padding-top:4px;color:var(--ink)}
 .sourceLine button{flex-shrink:0;font-variant-numeric:tabular-nums;color:var(--dark)}
 .sourceLine span{min-width:0;white-space:pre-wrap}

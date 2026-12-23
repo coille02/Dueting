@@ -1,7 +1,9 @@
 """Exercise draft review, evidence playback and Jira preview in the offline bundle."""
 import os
+import re
 
 from smoke import mount, sync_playwright
+from evidence_check import check_summary_links
 
 
 def check_task_clicks(page):
@@ -22,6 +24,7 @@ def check_task_clicks(page):
     labels = ["접근권한 확인", "일정 조율", "배포 계획 다시 확인"]
     rows = [dict(id=i, start=i*10, end=i*10+5, a=label, b="", text=label+" 부탁드립니다.",
                  status="check" if i == 2 else "solo") for i, label in enumerate(labels)]
+    rows[0]["text"] += " 현재 권한과 신청 내역을 먼저 확인해 주세요." * 24
     doc = dict(id="multi", title="운영 회의", state="done", created=1700000000, duration=25,
                quality="koasr", language="ko", rows=rows, peaks=[0.1, 0.5])
     emit("state", session=doc, history=[doc], sourceVersion="a")
@@ -34,11 +37,18 @@ def check_task_clicks(page):
          minutesReview=dict(tasks=tasks, items=[]))
     queue = page.locator("#minutesReview")
     accept = queue.locator("[data-review=accept]")
-    accept.first.dblclick(delay=60)
+    queue.evaluate("el => el.scrollIntoView({block:'center'})")
+    x, y, hit = accept.first.evaluate("""b => {
+        const r = b.getBoundingClientRect(), x = r.left+r.width/2, y = r.top+r.height/2;
+        return [x, y, document.elementFromPoint(x,y) === b];
+    }""")
+    assert hit, "Mouse cannot reach the task action above a long source excerpt"
+    page.mouse.dblclick(x, y, delay=60)
+    assert page.input_value("#documentText").count(tasks[0]) == 1
     go("previewWiki")
     wiki = page.input_value("#issueBody")
     assert commands() == []
-    assert accept.count() == 2 and labels[0] in wiki and labels[1] not in wiki, wiki
+    assert accept.count() == 2 and wiki.count(labels[0]) == 1 and labels[1] not in wiki, wiki
     go("backEditor")
     queue.locator("[data-review=dismiss]").first.click()
 
@@ -135,12 +145,34 @@ def run():
         emit("progress", stage="사내 모델 회의록 정리 1/1", progress=0)
         assert "0%" not in page.inner_text("#busyDialog")
         assert "사내 모델 응답 대기 중" in page.inner_text("#stage")
+        emit("progress", stage="사내 모델 회의록 정리 2/3", progress=1/3)
+        emit("minutesRetry", reason="사내 API 호출 한도에 도달했습니다.", waitMs=5000)
+        assert "호출 한도" in page.inner_text("#stage")
+        assert "구간 2/3" in page.inner_text("#detail") and "초 후 자동 재시도" in page.inner_text("#detail")
+        assert page.is_visible("#busyDialog [data-go=cancel]")
+        page.locator("#detail").filter(has_text=re.compile(r"[1-9]\d*초 경과")).wait_for()
+        emit("minutesRetry", waitMs=0)
+        assert "재시도 1/1" in page.inner_text("#stage") and "구간 2/3" in page.inner_text("#detail")
+        assert commands() == []
         emit("progress", stage="원문 대조 중", progress=0.9)
         assert "원문 대조 중" in page.inner_text("#stage") and "90%" not in page.inner_text("#busyDialog")
         emit("minutesCancelled", id="sample")
         emit("busy", job="")
         assert page.is_visible("#draftHint") and "취소" in page.inner_text("#draftHint")
         assert editor.input_value() == "직접 작성한 메모"
+
+        go("minutesRevise")
+        assert commands() == [dict(request, action="minutesRevise", value="직접 작성한 메모")]
+        emit("busy", job="minutesRevise")
+        emit("progress", stage="사내 모델 회의록 정리 1/1", progress=0)
+        emit("minutesRetry", reason="사내 모델 서버가 혼잡합니다.", waitMs=60000)
+        page.click("#busyDialog [data-go=cancel]")
+        assert commands() == [dict(action="cancel")]
+        emit("minutesRetry", waitMs=0)
+        assert page.inner_text("#stage") == "중단 중" and not page.inner_text("#detail")
+        emit("minutesError", id="sample", message="요청을 중단했습니다. 기존 내용을 유지합니다.")
+        emit("busy", job="")
+        assert editor.input_value() == "직접 작성한 메모" and "중단" in page.inner_text("#draftHint")
 
         go("minutesDraft")
         assert commands() == [request]
@@ -214,7 +246,9 @@ def run():
         assert page.is_enabled("[data-go=minutesDraft]")
         assert editor.input_value() == "유지할 내용" and "not-for-display" not in page.inner_text("body")
         assert not errors, errors
-        check_task_clicks(browser.new_page(offline=True, viewport={"width": 1300, "height": 980}))
+        for width, height in [(920, 575), (1300, 980)]:
+            check_task_clicks(browser.new_page(offline=True, viewport={"width": width, "height": height}))
+        check_summary_links(browser.new_page(offline=True, viewport={"width": 1120, "height": 740}))
         check_review_position(browser.new_page(offline=True, viewport={"width": 1120, "height": 740}))
         browser.close()
         print("Minutes cancellation, evidence, review, restoration and Jira preview passed")

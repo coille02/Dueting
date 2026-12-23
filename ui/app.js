@@ -75,7 +75,7 @@ function originalMode(){
  return qualities[doc.quality] || (typeof archived!=='undefined' && archived[doc.quality]) || qualities.high || qualities.koasr;
 }
 function modeSelect(){
- return `<select class="modeSelect" aria-label="전사 모드" data-opt="quality">${Object.entries(qualities).map(([k,v])=>`<option value="${k}" ${k===opts.quality?'selected':''}>${v[0]}</option>`).join('')}</select>`;
+ return `<label class="modeLabel" title="다음 녹음과 가져온 파일에도 선택한 모드가 적용됩니다.">기본 전사 모드 <select class="modeSelect" data-opt="quality">${Object.entries(qualities).map(([k,v])=>`<option value="${k}" ${k===opts.quality?'selected':''}>${v[0]}</option>`).join('')}</select></label>`;
 }
 function modeState(){
  const q=qualities[opts.quality]||qualities.koasr||qualities.high,dual=!!q[2];
@@ -87,7 +87,7 @@ function config(place){
  const label=(k,s)=>`<div class="modelName"><span class="letter ${k}">${k.toUpperCase()}</span>${s}<span class="mini ${ready[k]?'ok':''}">${ready[k]?'준비됨':'미설치'}</span></div>`;
  const modes=['koasr','koasr_balanced','koasr_high'];
  const quick=qualities.koasr&&place!=='prefs';
- const choices=quick?`<div class="modeChoices" role="radiogroup" aria-label="KoASR 전사 모드">${modes.map(k=>
+ const choices=quick?`<div class="modeChoices" role="radiogroup" aria-label="KoASR 기본 전사 모드">${modes.map(k=>
    `<label class="${opts.quality===k?'active':''}"><input type="radio" data-opt="quality" name="mode-${place}" value="${k}" ${opts.quality===k?'checked':''}>${qualities[k][0]}<small>${qualities[k][4]}</small></label>`
  ).join('')}</div>`:'';
  const koFirst=modes.includes(opts.quality);
@@ -104,6 +104,7 @@ function config(place){
  const start=partial?'설치된 한 모델만 사용':qualities.koasr?`${q[0]} 시작`:'두 모델로 전사';
  return `<div class="config">
  <div class="configTop"><strong>로컬 전사 모델</strong><div>${modeSelect()}${place==='prefs'?'':`<button class="icon" title="전사 설정" data-go="settings">${icon('settings')}</button>`}</div></div>
+ ${place==='doc'&&quick?'<small>여기서 모드를 바꾸면 다음 녹음과 가져온 파일에도 적용됩니다.</small>':''}
  ${choices}
  ${typeof AsrPanel!=='undefined'?AsrPanel.options():''}
  <div class="modelPair">${label('a',q[1])}${dual?label('b',q[2]):''}</div>
@@ -284,7 +285,25 @@ function demo(){
  doc={id:'demo',title:'인프라 운영 회의',quality:qualities.koasr?'koasr_high':'high',demo:true,duration:24,rows};renderDoc();
 }
 function settings(){if(!rec&&!job&&!$('prefs').open)$('prefs').showModal()}
+let minutesTimer, minutesStarted, minutesPart;
+function minutesWait(stage, waitMs=0){
+ clearInterval(minutesTimer);
+ const start=performance.now();
+ minutesStarted??=start;
+ $('stage').textContent=stage;
+ const tick=()=>{
+   const now=performance.now();
+   const seconds=Math.floor((now-minutesStarted)/1000);
+   const remaining=Math.max(0, Math.ceil((waitMs-now+start)/1000));
+   $('detail').textContent=[minutesPart,seconds+'초 경과',waitMs?remaining+'초 후 자동 재시도':''].filter(Boolean).join(' · ');
+ };
+ tick();
+ minutesTimer=setInterval(tick,1000);
+}
 function busy(next){
+ clearInterval(minutesTimer);
+ minutesStarted=null;
+ minutesPart='';
  job=next;
  captureReady(!job);
  const write=['jiraCreate','n8nCreate','n8nSetup'].includes(job);
@@ -371,12 +390,15 @@ window.receive=function receive(e){
      renderDoc(!same);Publishing.event(e);break;
    }
    case 'busy':busy(e.job);break;
+   case 'minutesRetry':
+     if(minutesStarted!=null)minutesWait(e.waitMs?e.reason:'사내 모델 응답 대기 중 · 재시도 1/1',e.waitMs);
+     break;
    case 'progress':$('stage').textContent=e.stage;
      if(job==='minutesDraft' || job==='minutesRevise') {
-       $('stage').textContent=e.stage.startsWith('사내 모델')?'사내 모델 응답 대기 중':e.stage;
        $('progress').removeAttribute('value');
        const part=e.stage.match(/(\d+)\/(\d+)$/);
-       $('detail').textContent=part && +part[2]>1 ? '구간 '+part[0] : '결과는 편집기에 표시됩니다.';
+       if(part)minutesPart=+part[2]>1?'구간 '+part[0]:'';
+       minutesWait(e.stage.startsWith('사내 모델')?'사내 모델 응답 대기 중':e.stage);
        break;
      }
      if(job!=='prepare'||e.progress>0)$('progress').value=e.progress;
@@ -482,7 +504,10 @@ document.addEventListener('click',e=>{
      $('unconfirmed').textContent=n?`재확인할 구간이 ${n}개 있습니다. 화면에 표시된 문장으로 전체 기록을 내보냅니다.`:'전체 기록의 저장 형식을 선택하세요.';
      $('exportDialog').showModal();break;
    }
-   case 'cancel':$('stage').textContent='중단 중';post('cancel');break;
+   case 'cancel':
+     clearInterval(minutesTimer);
+     minutesStarted=null;
+     $('stage').textContent='중단 중';$('detail').textContent='';post('cancel');break;
    default:if(action)post(action,{value:b.dataset.value||''});
  }
 });

@@ -28,6 +28,7 @@
 .config .modeHint { font-size: 12px; margin: 0 0 10px; line-height: 1.55; color: #486763 }
 .tag.solo { background: #edf2f6; color: #466278 }
 .candidates.solo { grid-template-columns: 1fr }
+.modeLabel { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap }
 .modeSelect { max-width: 12em; font-size: 12px; min-height: 30px; padding: 4px 7px }
 #home .config .modelPair { margin: 9px 0 12px }
 @media (max-height:980px) {
