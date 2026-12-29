@@ -1,5 +1,5 @@
 export type Command = { action: string; [key: string]: unknown }
-export type Options = { baseURL?: string; caFile?: string; model: string; modelIDs?: string }
+export type Options = { baseURL?: string; caFile?: string; model: string; modelIDs?: string; minutesFallback?: boolean }
 export type JiraSettings = {
   mode?: 'off' | 'direct' | 'n8n'
   baseURL?: string
@@ -62,6 +62,7 @@ export function credentialRequest(
 type View = {
   active: string[]
   selected: string
+  minutesFallback: boolean
   candidates: string[] | null
   canQuery: boolean
   busy: boolean
@@ -78,7 +79,7 @@ export class Settings {
   private jira: JiraSettings = {}
   private listeners = new Set<() => void>()
   private view: View = {
-    active: defaults, selected: defaults[0], candidates: null,
+    active: defaults, selected: defaults[0], candidates: null, minutesFallback: false,
     canQuery: false, busy: false, request: null,
   }
 
@@ -114,7 +115,8 @@ export class Settings {
     this.endpoint = endpoint
     this.keySource = keySource
     this.caFile = caFile
-    this.update({ active, selected, candidates: sameServer ? this.view.candidates : null, canQuery })
+    this.update({ active, selected, minutesFallback: opts.minutesFallback === true,
+                  candidates: sameServer ? this.view.candidates : null, canQuery })
   }
 
   clearCandidates() {

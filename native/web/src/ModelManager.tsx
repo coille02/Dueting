@@ -51,7 +51,7 @@ function ServerModels({ ids }: { ids: string[] }) {
 }
 
 export function ModelManager() {
-  const { active, selected, busy, candidates, canQuery } =
+  const { active, selected, busy, candidates, canQuery, minutesFallback } =
     useSyncExternalStore(settings.subscribe, settings.snapshot)
   const [input, setInput] = useState('')
   const [feedback, setFeedback] = useState('')
@@ -94,6 +94,16 @@ export function ModelManager() {
       </select>
     </div>
     <div id="modelManager">
+      <label className="inline">
+        <input id="minutesFallback" type="checkbox" checked={minutesFallback}
+               aria-describedby="minutesFallbackHint" disabled={busy || (!minutesFallback && (!canQuery || active.length < 2))}
+               onChange={event => {
+                 event.stopPropagation()
+                 postMessage({ action: 'opt', key: 'minutesFallback', value: event.currentTarget.checked })
+               }} />
+        회의록 초안 작성 시 모델 자동 전환
+      </label>
+      <small id="minutesFallbackHint">재시도 후에도 시간 초과나 혼잡이 계속되면 같은 서버의 등록 모델에 실패한 구간만 보냅니다. 선택 모델 포함 최대 4개까지 시도하며 DeepSeek 사용 시 GLM을 우선합니다.</small>
       <div className="inline">
         <button className="small" id="modelsFetch" disabled={busy || !canQuery}
                 onClick={() => postMessage({ action: 'modelsFetch' })}>

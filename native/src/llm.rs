@@ -33,7 +33,7 @@ pub fn defaults() -> Value {
     json!({
         "transcriptMode":"clean", "reviewGlossary":true,
         "language":"ko", "quality":"koasr", "models":"", "caFile":"", "baseURL":"",
-        "model":MODELS[0], "modelIDs":MODELS.join("\n"), "glossary":"",
+        "model":MODELS[0], "modelIDs":MODELS.join("\n"), "minutesFallback":false, "glossary":"",
         "customGlossary":"", "trustedAliases":[], "localGlossary":false, "publicGlossary":true, "shareGlossary":false
     })
 }
@@ -62,7 +62,7 @@ fn account(url: &str) -> String {
 fn draft_event(doc: &Value, result: &Value) -> Value {
     json!({
         "type":"draft", "id":doc["id"], "sourceVersion":documents::version(doc),
-        "minutes":result["minutes"],
+        "minutes":result["minutes"], "draftModels":result["draftModels"],
         "minutesReview":{
             "tasks":result["taskCandidates"].as_array().map(Vec::as_slice).unwrap_or_default(),
             "items":result["reviewItems"].as_array().map(Vec::as_slice).unwrap_or_default()
@@ -87,6 +87,7 @@ impl Controller {
         let url = s(&self.opts, "baseURL");
         self.profiles[url] = json!({
             "list":self.opts["modelIDs"], "active":self.opts["model"],
+            "minutesFallback":self.opts["minutesFallback"],
             "caFile":self.opts["caFile"], "glossary":self.opts["glossary"]
         });
     }
@@ -108,6 +109,7 @@ impl Controller {
         };
         self.opts["model"] = active.into();
         self.opts["modelIDs"] = list.into();
+        self.opts["minutesFallback"] = json!(saved["minutesFallback"] == true);
         self.opts["caFile"] = s(saved, "caFile").into();
         self.opts["glossary"] = s(saved, "glossary").into();
     }
@@ -136,6 +138,9 @@ impl Controller {
                     return Err("등록된 사내 모델을 선택하세요.".into());
                 }
                 self.opts["model"] = value.into();
+            }
+            "opt" if s(m, "key") == "minutesFallback" && m["value"].is_boolean() => {
+                self.opts["minutesFallback"] = m["value"].clone();
             }
             "modelAdd" => {
                 if !valid_id(value) || registered || ids.len() >= MAX_MODELS {
@@ -218,7 +223,8 @@ impl Controller {
             return Err("설정에서 사내 모델을 추가하세요.".into());
         }
         let mut request = json!({"job":job,"opts":{
-            "baseURL":url,"caFile":s(&self.opts,"caFile"),"modelIDs":ids,"model":model
+            "baseURL":url,"caFile":s(&self.opts,"caFile"),"modelIDs":ids,"model":model,
+            "minutesFallback":job == "minutesDraft" && self.opts["minutesFallback"] == true
         }});
         let rows = self.current["rows"]
             .as_array()
@@ -263,18 +269,30 @@ impl Controller {
                 request["sourceRows"] = Value::Array(rows.iter().map(|r| json!({
                     "text":s(r, "text"), "start":r["start"],
                     "pending":documents::pending(r) || r["speakerOverlap"] == true,
+                    "manual": r["status"] == "manual", "meaningCheck": r["meaningCheck"] == true,
                 })).collect());
                 let (title, source) = if job == "minutesDraft" {
                     let lines: Vec<_> = rows.iter().map(|r| s(r, "text")).collect();
                     crate::privacy::check_outbound(&lines.join(" "))?;
                     request["lines"] = json!(lines);
-                    ("회의록 초안을 작성할까요?", "로컬 교정과 직접 편집이 반영된 전사문 전체")
+                    ("회의록 초안을 작성할까요?", "로컬 교정과 직접 편집을 반영한 전사문(동작·수치 충돌 등으로 전사 확인이 필요한 구간은 제외)")
                 } else {
                     crate::privacy::check_outbound(s(m, "value"))?;
                     request["minutes"] = s(m, "value").into();
                     ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
                 };
-                (title, format!("{source}와 수정 요청을 보냅니다. 응답 시간이 초과되거나 서버가 혼잡하면 해당 구간만 자동으로 한 번 더 보낼 수 있습니다. 원문 대조 후 편집기와 검토 목록을 교체합니다. 직전 내용은 편집기에서 복원할 수 있습니다. 저장과 Jira 등록은 별도입니다.\n\n{url}\n{model}"))
+                let alternates = dueting_ai::draft_alternates(&request["opts"]);
+                let fallback = if alternates.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n계속 지연되면 같은 서버에서 아래 순서로 한 번씩 시도합니다. 재시도 중 호출 한도에 도달하면 중단합니다.\n{}", alternates.join(" → "))
+                };
+                let tasks = if job == "minutesDraft" {
+                    "근거가 명확한 후속 작업은 본문에 넣고 나머지는 검토 목록에 표시합니다. "
+                } else {
+                    ""
+                };
+                (title, format!("{source} 및 수정 요청을 보냅니다.\n{url}\n선택 모델 · {model}\n\n시간 초과나 서버 혼잡 시 실패한 구간만 같은 모델로 한 번 더 요청할 수 있습니다.{fallback}\n\n{tasks}원문 대조 후 편집기와 검토 목록을 교체합니다. 직전 내용은 편집기에서 복원할 수 있습니다. 저장과 Jira 등록은 별도입니다."))
             }
             _ => return Err("요청한 작업을 찾을 수 없습니다.".into()),
         };
@@ -335,10 +353,12 @@ mod tests {
     fn draft_event_keeps_review_candidates_local_and_separate() {
         let doc = json!({"id":"m","rows":[{"text":"요청"}]});
         let result = json!({"minutes":"## 논의 내용\n- 점검\n\n## 후속 작업\n",
+            "draftModels":["primary","alternate"],
             "taskCandidates":["검토 | 미기재 | 미기재"],
             "reviewItems":[{"section":"안건","reason":"확인 필요","rows":[0]}]});
         let event = draft_event(&doc, &result);
         assert_eq!(event["minutes"], result["minutes"]);
+        assert_eq!(event["draftModels"], result["draftModels"]);
         assert_eq!(event["sourceVersion"], documents::version(&doc));
         assert_eq!(event["minutesReview"]["tasks"], result["taskCandidates"]);
         assert_eq!(event["minutesReview"]["items"], result["reviewItems"]);
@@ -380,16 +400,21 @@ mod tests {
             app.dispatch(&json!({"action":"opt", "key":key, "value":value})).unwrap();
         };
         select(&mut app, "baseURL", "https://a.invalid");
+        assert_eq!(app.opts["minutesFallback"], false);
+        assert!(app.dispatch(&json!({"action":"opt","key":"minutesFallback","value":"true"})).is_err());
+        app.dispatch(&json!({"action":"opt","key":"minutesFallback","value":true})).unwrap();
         select(&mut app, "model", "GLM-5.3-Flash-NVFP4");
         select(&mut app, "glossary", "전용 서비스명");
         app.opts["allowedHints"] = "내부 용어".into();
         select(&mut app, "baseURL", "https://b.invalid");
         assert_eq!(app.opts["allowedHints"], "");
+        assert_eq!(app.opts["minutesFallback"], false);
         assert_eq!(app.opts["glossary"], "");
         select(&mut app, "glossary", "다른 서비스명");
         assert_eq!(app.opts["model"], DEEPSEEK_1214);
         select(&mut app, "baseURL", "https://a.invalid");
         assert_eq!(app.opts["model"], "GLM-5.3-Flash-NVFP4");
+        assert_eq!(app.opts["minutesFallback"], true);
         assert_eq!(app.opts["glossary"], "전용 서비스명");
         select(&mut app, "baseURL", "https://b.invalid");
         assert_eq!(app.opts["glossary"], "다른 서비스명");
@@ -416,7 +441,12 @@ mod tests {
 
     #[test]
     fn defaults_and_user_model_ids_follow_the_api_format() {
-        let opts = defaults();
+        let mut opts = defaults();
+        assert!(dueting_ai::draft_alternates(&opts).is_empty());
+        opts["minutesFallback"] = true.into();
+        assert_eq!(dueting_ai::draft_alternates(&opts), [
+            "GLM-5.3-NVFP4", "GLM-5.3-Flash-NVFP4", "DeepSeek-V4.1-Flash-NVFP4",
+        ]);
         assert_eq!(s(&opts, "modelIDs").lines().count(), 4);
         assert_eq!(opts["model"], "DeepSeek-V4.1-Flash-1214");
         assert_eq!(s(&opts, "modelIDs").lines().next(), Some(DEEPSEEK_1214));

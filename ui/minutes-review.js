@@ -47,27 +47,48 @@ const MinutesReview = (() => {
   }
   const stamps = line => Array.from(line.matchAll(/〔근거 (\d{2,}:\d\d:\d\d)〕/g),m=>m[1]);
   const wordIndexes=new WeakMap();
+  const common=new Set(['관련','대한','위한','논의','검토','내용','사항','필요','여부','확인',
+    '진행','회의','요청','협의','예정','계획','작업','결과','대상','다음']);
+  const stem=/^(.{2,}?)(?:에서는|에게는|으로는|에서|에게|으로|까지|부터|했습니다|하였습니다|합니다|하기로|해야|하지|됩니다|됐습니다|되었습니다|입니다|은|는|이|가|을|를|에|의|와|과)$/u;
   function words(text) {
-    const tokens=(text||'').toLowerCase().match(/[\p{L}\p{N}]+/gu)||[];
-    return new Set(tokens.map(t=>t.replace(/(.{2})(?:에서|으로|에게|까지|은|는|이|가|을|를|에|의|와|과)$/u,'$1'))
-      .filter(t=>t.length>=2 && !['관련','대한','위한','논의','검토','내용','사항','필요','여부'].includes(t)));
+    return ((text||'').toLowerCase().match(/[\p{L}\p{N}]+/gu)||[]).map(t=>t.replace(stem,'$1'));
   }
-  function nearby(rows,quote) {
+  function nearby(rows,quote,summary) {
+    const phrase=words(quote);
+    const terms=[...new Set(phrase.filter(t=>(t.length>=2 || /^[a-z0-9]$/.test(t)) && !common.has(t)))];
+    if(!terms.some(t=>t.length>=2 && /\p{L}/u.test(t)))return [];
     if(!wordIndexes.has(rows)) {
       const index=new Map();
       for(const row of rows) {
-        for(const word of words(row.text)) {
-          if(!index.has(word))index.set(word,[]);
-          index.get(word).push(row);
+        const tokens=words(row.text);
+        const source={row,phrase:' '+tokens.join(' ')+' '};
+        for(const word of tokens) {
+          if(!index.has(word))index.set(word,new Set());
+          index.get(word).add(source);
         }
       }
       wordIndexes.set(rows,index);
     }
-    const scores=new Map(), index=wordIndexes.get(rows);
-    for(const word of words(quote)) {
-      for(const row of index.get(word)||[])scores.set(row,(scores.get(row)||0)+1);
+    const index=wordIndexes.get(rows);
+    const groups=terms.map(t=>index.get(t));
+    if(groups.some(group=>!group))return [];
+    groups.sort((a,b)=>a.size-b.size);
+    const matches=[],needle=' '+phrase.join(' ')+' ';
+    let strongest=0;
+    for(const source of groups[0]) {
+      if(!groups.every(group=>group.has(source)))continue;
+      let rank;
+      if(source.phrase.includes(needle))rank=source.row.text.toLowerCase().includes(quote.toLowerCase())?3:2;
+      else if(summary && terms.length>=2)rank=1;
+      else continue;
+      if(rank>strongest) {
+        strongest=rank;
+        matches.length=0;
+      }
+      if(rank===strongest && matches.length<3)matches.push(source.row);
+      if(strongest===3 && matches.length===3)break;
     }
-    return [...scores].filter(([,n])=>n>=2).sort((a,b)=>b[1]-a[1]).slice(0,3).map(([row])=>row);
+    return matches;
   }
   function lineSources(item, line, index, rows, play, summary=false) {
     const times=stamps(line);
@@ -76,14 +97,7 @@ const MinutesReview = (() => {
       return;
     }
     const quote=line.split('〔',1)[0].trim();
-    const matches=[];
-    if(quote) {
-      for(const row of rows) {
-        if(row.text?.includes(quote)) matches.push(row);
-        if(matches.length===3) break;
-      }
-    }
-    sources(item,summary&&!matches.length?nearby(rows,quote):matches,play,true);
+    sources(item,nearby(rows,quote,summary),play,true);
   }
   function showEvidence(host, markdown, index, rows, play) {
     const lines=[];

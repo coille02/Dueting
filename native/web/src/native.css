@@ -14,6 +14,7 @@
 #modelResults small { overflow-wrap: anywhere; margin: 0 }
 #modelPick { margin-left: auto }
 #modelStatus { margin: 0 }
+#stage, #draftHint, #usedModel { overflow-wrap: anywhere }
 #modelFeedback, #credentialDialog [role="alert"], #credentialDialog .sensitive { color: #a13c1d }
 #credentialDialog { width: min(470px, 90vw) }
 #credentialDestination {

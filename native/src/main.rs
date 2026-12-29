@@ -561,7 +561,7 @@ impl Controller {
             "status" | "prepare" | "transcribe" => self.speech(action)?,
             "saveGlossary" => self.save_glossary(m)?,
             "applyGlossary" | "undoGlossary" => self.update_glossary(m)?,
-            "opt" if !matches!(s(m, "key"), "model" | "baseURL") => {
+            "opt" if !matches!(s(m, "key"), "model" | "baseURL" | "minutesFallback") => {
                 let key = s(m, "key");
                 match key {
                     "quality" if dueting_speech::is_quality(value) => (),

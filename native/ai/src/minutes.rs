@@ -1,3 +1,4 @@
+mod facts;
 use crate::{
     api::{sensitive, Session},
     grounding::{self, Citation, Decision, MeetingDetail},
@@ -53,7 +54,9 @@ mode가 draft면 전사 자료를 간결하게 요약하고, revise면 기존 �
 조건부 승인은 조건을 포함한 원문 전체를 discussion에 남기세요. 철회한 승인은 제외하세요.
 승인을 철회하고 보류한 경우 최종 보류 발언 전체를 원문 그대로 decisions에 넣으세요.
 확정된 결정만 decisions에, 실제로 요청하거나 약속한 후속 작업만 tasks에 넣으세요.
-작업을 맡은 사람이 명시된 경우에만 owner를 채우세요. 전달받는 사람을 담당자로 추정하지 마세요.
+모든 구간에서 확정된 내용, 제안, 직접 요청과 실제 약속을 빠뜨리지 않았는지 마지막 문장까지 대조하세요.
+같은 약속은 한 번만 작성하고, 작업별 담당자와 기한을 별도로 확인하세요. "다음 주" 같은 상대 기한을 날짜로 변환하지 마세요.
+담당 팀 또는 사람이 명시된 경우에만 owner를 채우세요. 전달받는 사람을 담당자로 추정하지 마세요.
 결정과 후속 작업은 발언 중 핵심 구절을 그대로 인용하되 시각이나 근거 표시는 넣지 마세요.
 입금과 출금, 월 한도와 건별 한도를 구분하세요. 앞선 결정이 번복되면 마지막 결정만 남기세요.
 모든 값은 한 줄짜리 평문입니다. 표, 링크, 마크업, 코드, 설명 없이 아래 모양의 JSON 객체만 출력하세요.
@@ -111,6 +114,8 @@ struct Notes {
     review: Vec<Value>,
     absent: Vec<String>,
     empty_parts: usize,
+    draft_tasks: facts::Tasks,
+    verify_tasks: bool,
 }
 
 impl Notes {
@@ -130,14 +135,20 @@ impl Notes {
         let Some(rows) = rows else {
             return Err(error);
         };
+        let Invalid(section, reason) = error;
+        let excerpt = review_excerpt(item, numbers);
+        if self.review.iter().any(|entry| {
+            entry["section"] == section && entry["text"] == excerpt && entry["reason"] == reason
+        }) {
+            return Ok(());
+        }
         if self.review.len() >= MAX_REVIEW {
             return Err(Invalid("본문", "재확인할 항목이 너무 많습니다."));
         }
-        let Invalid(section, reason) = error;
         self.review.push(json!({
             "section": section, "reason": reason,
             "rows": grounding::candidates(rows, item),
-            "text": review_excerpt(item, numbers),
+            "text": excerpt,
         }));
         Ok(())
     }
@@ -246,6 +257,27 @@ impl Notes {
                     {
                         return Err(Invalid(label, "참석자 발언을 먼저 확인하세요."));
                     }
+                    if field == "tasks" && self.verify_tasks {
+                        // The stored work field includes its local citation.
+                        if text.chars().count() + Citation::At(0).annotate("").chars().count()
+                            > 1000
+                        {
+                            return Err(Invalid(
+                                label,
+                                "근거 시각을 포함해 작업 한 줄이 1,000자를 넘습니다.",
+                            ));
+                        }
+                        if !chunk
+                            .numbers
+                            .contains_literal(text.trim_end_matches(['.', '。']))
+                        {
+                            return Err(Invalid(
+                                label,
+                                "원문에서 같은 작업을 확인하지 못했습니다.",
+                            ));
+                        }
+                        return Ok(item);
+                    }
                     if !owner.is_empty() {
                         check(owner, "담당자", Literal)?;
                     }
@@ -262,6 +294,16 @@ impl Notes {
                     Ok(item) => item,
                 };
                 match (field, rows) {
+                    ("tasks", Some(rows)) if self.verify_tasks => {
+                        if !self.draft_tasks.record(rows, &item, owner, due, key) {
+                            self.defer(
+                                review_rows,
+                                &item,
+                                Invalid(label, "이후 발언에서 내용이 바뀌었습니다."),
+                                &chunk.numbers,
+                            )?;
+                        }
+                    }
                     ("tasks", _) => {
                         let citation = rows.map(|r| grounding::cite(r, &item, owner, due));
                         let (work, owner, due) = match citation {
@@ -344,6 +386,9 @@ impl Notes {
             let Some(text) = row["text"].as_str() else {
                 continue;
             };
+            if self.verify_tasks && facts::meaning_risk(row) {
+                continue;
+            }
             let names = grounding::attendance(text);
             roster.present.extend(names.present);
             roster.absent.extend(names.absent);
@@ -391,93 +436,9 @@ impl Notes {
         }
     }
 
-    fn flag_omissions(&mut self, rows: &[Value]) {
-        static DECISION: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:승인|철회|보류|확정|의결|합의|반려|결정|부결|가결|거절|취소|기각|유보)(?:하기로\s*)?(?:했습니다|합니다|되었습니다|됐습니다|하였습니다|입니다)$").unwrap()
-        });
-        static PROMISE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"(?:하기로\s*(?:했습니다|하였습니다)|하겠습니다|할게요|해\s*주세요|부탁드립니다)$",
-            )
-            .unwrap()
-        });
-        for (i, row) in rows.iter().enumerate() {
-            if self.review.len() + usize::from(self.empty_parts > 0) >= MAX_REVIEW {
-                break;
-            }
-            let Some(text) = row["text"].as_str() else {
-                continue;
-            };
-            let stamp = row["start"]
-                .as_f64()
-                .map(|t| Citation::At(t as u64).annotate(""));
-            for clause in grounding::clauses(text) {
-                let (field, reason) = if DECISION.is_match(clause) && !grounding::tentative(clause)
-                {
-                    (4, "결정 사항에 빠진 내용이 있는지 원음을 확인하세요.")
-                } else if PROMISE.is_match(clause) {
-                    (
-                        5,
-                        "후속 작업에 빠진 요청이나 약속이 있는지 원음을 확인하세요.",
-                    )
-                } else {
-                    continue;
-                };
-                let whole = |value: &str| {
-                    value
-                        .split('〔')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .trim_end_matches(['.', '。'])
-                        == clause
-                };
-                let covered = self.fields[field].iter().any(|v| {
-                    let Some((item, details)) =
-                        stamp.as_ref().and_then(|stamp| v.split_once(stamp))
-                    else {
-                        return false;
-                    };
-                    let quote = item.trim_end_matches(['.', '。']);
-                    if quote.is_empty() || !clause.contains(quote) {
-                        return false;
-                    }
-                    if field == 4 {
-                        return true;
-                    }
-                    let Some((owner, due)) = details.trim_start_matches(" | ").split_once(" | ")
-                    else {
-                        return false;
-                    };
-                    (owner == UNKNOWN || grounding::identifies_owner(clause, owner, quote))
-                        && (due == UNKNOWN || Quantities::new(clause).contains_deadline(due))
-                });
-                if covered
-                    || self.fields[OPEN]
-                        .iter()
-                        .chain(&self.fields[3])
-                        .any(|v| whole(v))
-                    || self.review.iter().any(|entry| {
-                        entry["text"].as_str().is_some_and(whole)
-                            && entry["rows"]
-                                .as_array()
-                                .is_some_and(|ids| ids.iter().any(|n| n == i))
-                    })
-                {
-                    continue;
-                }
-                if field == 4 && matches!(grounding::excerpt(rows, clause), Citation::Superseded) {
-                    continue;
-                }
-                self.review
-                    .push(json!({"section":"누락 확인", "reason":reason, "rows":[i]}));
-                break;
-            }
-        }
-    }
-
     fn render(mut self, hold_tasks: bool) -> Safe<Value> {
-        if self.fields[2..].iter().all(Vec::is_empty) {
+        let verified = self.take_verified_tasks();
+        if self.fields[2..].iter().all(Vec::is_empty) && verified.is_empty() {
             return Err(NO_CONTENT);
         }
         if self.empty_parts > 0 {
@@ -494,7 +455,7 @@ impl Notes {
         let mut result = json!({});
         let task_chars = if hold_tasks {
             let length: usize = tasks.iter().map(|s| s.chars().count() + 3).sum();
-            result["taskCandidates"] = std::mem::take(&mut tasks).into();
+            result["taskCandidates"] = std::mem::replace(&mut tasks, verified).into();
             length
         } else {
             0
@@ -631,8 +592,40 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
     if sensitive(&source, session.key) || sensitive(instruction, session.key) {
         return Err(SECRET.into());
     }
-    let parts = chunks(&source)?;
-    let mut notes = Notes::default();
+    let mut notes = Notes {
+        verify_tasks: mode == "draft" && request["holdTasks"] == true && rows.is_some(),
+        ..Notes::default()
+    };
+    let mut input = std::borrow::Cow::Borrowed(source.as_str());
+    let mut guarded_rows = None;
+    if let Some(rows) = rows.filter(|_| notes.verify_tasks) {
+        if local.as_deref() != Some(source.as_str()) {
+            return Err("전사문이 변경됐습니다. 다시 열어 주세요.".into());
+        }
+        let mut lines = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let text = row["text"].as_str().ok_or(BAD_INPUT)?;
+            if facts::meaning_risk(row) {
+                if notes.review.len() >= MAX_REVIEW {
+                    return Err("전사문에서 의미가 다른 구간을 먼저 확인하세요.".into());
+                }
+                notes.review.push(json!({"section":"전사 확인", "reason":"동작이나 수치가 잘못 인식됐을 수 있어 초안에서 제외했습니다. 원음을 확인하세요.", "rows":[i]}));
+                let guarded = guarded_rows.get_or_insert_with(|| rows.to_vec());
+                guarded[i]["pending"] = true.into();
+                lines.push("");
+            } else {
+                lines.push(text);
+            }
+        }
+        if !notes.review.is_empty() {
+            input = std::borrow::Cow::Owned(lines.join("\n"));
+            if input.trim().is_empty() {
+                return Err("전사문에서 의미가 다른 구간을 먼저 확인하세요.".into());
+            }
+        }
+    }
+    let rows = guarded_rows.as_deref().or(rows);
+    let parts = chunks(&input)?;
     for (i, source) in parts.iter().enumerate() {
         progress(emit, "사내 모델 회의록 정리", i, parts.len());
         let input = json!({"mode":mode,"source":source,"instruction":instruction});
@@ -661,10 +654,16 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, Stri
                 format!("{context} · {field} · {reason} 기존 내용을 유지합니다.")
             })?;
     }
+    if notes.empty_parts == parts.len() {
+        return Err(NO_CONTENT.into());
+    }
     if let Some(rows) = rows {
         notes.recover_facts(rows, session.key, mode == "draft", &source);
         if mode == "draft" && request["holdTasks"] == true {
-            notes.flag_omissions(rows);
+            emit(json!({"type":"progress","stage":"결정·담당자·기한 대조 중","progress":0.99}));
+            notes.cross_check(rows, session.key, &source);
+        } else if mode == "revise" && request["holdTasks"] == true {
+            notes.keep_revised_tasks(rows, session.key, &source);
         }
     }
     let result = notes.render(request["holdTasks"] == true)?;

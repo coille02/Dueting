@@ -127,8 +127,12 @@ def run():
         emit("prefs", opts=opts, keySource="키체인", ready=dict(a=True, b=False), jira=dict(mode="off"))
         spoken = "접근권한 확인 후 일정 조율 부탁드립니다."
         row = dict(id=0, start=0, end=5, a=spoken, b="", text=spoken, status="solo", reason="단독")
+        decision = "백업 정책을 최종 확정했습니다"
+        commitment = "인프라팀이 다음 주에 복구 훈련을 진행하기로 했습니다"
+        rows = [row, dict(row, id=1, start=540, end=545, text=decision, a=decision),
+                dict(row, id=2, start=550, end=555, text=commitment, a=commitment)]
         doc = dict(id="sample", title="운영 회의", state="done", created=1700000000,
-                   quality="koasr", language="ko", duration=5, rows=[row], peaks=[0.1, 0.5])
+                   quality="koasr", language="ko", duration=555, rows=rows, peaks=[0.1, 0.5])
         emit("state", session=doc, history=[doc], sourceVersion="a")
         go("minutes")
         editor = page.locator("#documentText")
@@ -177,7 +181,9 @@ def run():
         go("minutesDraft")
         assert commands() == [request]
         emit("busy", job="minutesDraft")
-        draft = "## 논의 내용\n- 권한 점검 〔근거 00:00:00〕\n\n## 후속 작업\n"
+        inline = "복구 훈련을 진행하기로 했습니다 〔근거 00:09:10〕 | 인프라팀 | 다음 주"
+        draft = ("## 논의 내용\n- 권한 점검 〔근거 00:00:00〕\n\n"
+                 f"## 결정 사항\n- {decision} 〔근거 00:09:00〕\n\n## 후속 작업\n- {inline}\n")
         tasks = ["접근권한 확인 〔근거 00:00:00〕 | 미기재 | 미기재", "일정 조율 〔근거 00:00:00〕 | 미기재 | 미기재"]
         items = [dict(section="논의 내용", reason="원문 불일치", rows=[0], text="위험 문구")]
         emit("draft", id="sample", sourceVersion="a", minutes=draft, minutesReview=dict(tasks=tasks, items=items))
@@ -196,7 +202,7 @@ def run():
 
         accept.first.click()
         approved = editor.input_value()
-        assert approved.split("## 후속 작업")[1].strip() == "- " + tasks[0]
+        assert approved.split("## 후속 작업")[1].strip() == f"- {inline}\n- {tasks[0]}"
         assert "위험 문구" not in approved and "일정 조율" not in approved
         go("previousDraft")
         assert editor.input_value() == "직접 작성한 메모" and not accept.count()
@@ -211,8 +217,21 @@ def run():
         go("minutes")
         assert editor.input_value() == approved and accept.count() == 1
         assert "일정 조율" in review.inner_text() and "원문 불일치" in review.inner_text()
+        evidence = page.locator("#sourceHint")
+        if not evidence.locator("[data-evidence]").first.is_visible():
+            evidence.locator("summary").click()
+        for line, start in [(decision, 540), (inline, 550), (tasks[0], 0)]:
+            link = evidence.locator(".reviewRow").filter(has_text=line).locator("[data-evidence]")
+            assert link.count() == 1 and "후보" not in link.inner_text()
+            link.click()
+            assert commands() == [dict(action="play", start=start, end=start+5)]
+        markdown = page.evaluate("doc => window.DuetingDocs.render(doc, 'minutes', 'md')",
+                                 dict(doc, minutes=approved, minutesReview=pending))
+        assert markdown == "# 회의록 · 운영 회의\n\n" + approved
         go("previewWiki")
         wiki = page.input_value("#issueBody")
+        assert f"h2. 결정 사항\n* {decision} 〔근거 00:09:00〕" in wiki
+        assert wiki.count("|복구 훈련을 진행하기로 했습니다 〔근거 00:09:10〕|인프라팀|다음 주|") == 1
         assert "|접근권한 확인" in wiki and "일정 조율" not in wiki and "위험 문구" not in wiki
         go("backEditor")
         review.locator("[data-review=dismiss]").click()

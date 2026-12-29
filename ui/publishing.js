@@ -414,7 +414,8 @@ const Publishing = (() => {
         review=MinutesReview.normalize(e.minutesReview);
         minutesStale=false;
         queue.replaceChildren();
-        draftStatus((pendingCount()?'초안 준비 · 검토할 항목 '+pendingCount()+'건':'초안 작성 완료')+' · 저장 전입니다.');
+        const models=e.draftModels?.length?' · 사용 모델 '+e.draftModels.join(' · '):'';
+        draftStatus((pendingCount()?'초안 준비 · 검토할 항목 '+pendingCount()+'건':'초안 작성 완료')+' · 저장 전입니다.'+models);
         source.value='minutes';
         return showSource();
       }

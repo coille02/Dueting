@@ -178,3 +178,369 @@ fn a_withdrawn_approval_is_not_an_omission_when_final_hold_is_visible() {
     );
     assert!(out.get("reviewItems").is_none(), "{out}");
 }
+
+fn checked_draft(lines: &[&str], fields: Value) -> Value {
+    let mut req = transcript(lines);
+    req["holdTasks"] = true.into();
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    for (field, value) in fields.as_object().unwrap() {
+        doc[field] = value.clone();
+    }
+    dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap()
+}
+
+#[test]
+fn verified_commitments_and_final_decisions_survive_silent_omission() {
+    let lines = [
+        "운영 회의",
+        "백업 정책을 최종 확정했습니다.",
+        "인프라팀이 다음 주까지 복구 훈련을 진행하기로 했습니다.",
+    ];
+    let out = checked_draft(&lines, json!({}));
+    let body = out["minutes"].as_str().unwrap();
+    assert!(
+        body.contains("## 결정 사항\n- 백업 정책을 최종 확정했습니다 〔근거 00:00:10〕"),
+        "{out}"
+    );
+    assert!(
+        body.contains("복구 훈련을 진행하기로 했습니다 〔근거 00:00:20〕 | 인프라팀 | 다음 주"),
+        "{out}"
+    );
+    assert!(
+        out["taskCandidates"].as_array().unwrap().is_empty() && out.get("reviewItems").is_none(),
+        "{out}"
+    );
+}
+
+#[test]
+fn independently_checked_details_survive_and_clipped_work_is_deduplicated() {
+    let line = "인프라팀이 다음 주에 복구 훈련을 진행하기로 했습니다.";
+    let work = "복구 훈련을 진행하기로 했습니다.";
+    let task = |owner: &str, due: &str| json!({"work":work,"owner":owner,"due":due});
+    let run = |tasks: Value| checked_draft(&["운영 회의", line], json!({"tasks":tasks}));
+    let out = run(json!([task("인프라팀",""),{"work":line,"owner":"","due":"다음 주"}]));
+    let body = out["minutes"].as_str().unwrap();
+    assert!(
+        body.contains("〔근거 00:00:10〕 | 인프라팀 | 다음 주")
+            && body.matches("복구 훈련").count() == 1,
+        "{out}"
+    );
+    assert!(
+        out["taskCandidates"].as_array().unwrap().is_empty(),
+        "{out}"
+    );
+    for (owner, due, kept) in [
+        ("인프라팀", "금요일", " | 인프라팀 | 미기재"),
+        ("지원팀", "다음 주", " | 미기재 | 다음 주"),
+    ] {
+        let out = run(json!([task(owner, due)]));
+        assert!(
+            out["taskCandidates"][0]
+                .as_str()
+                .is_some_and(|s| s.ends_with(kept)),
+            "{out}"
+        );
+        assert!(out.get("reviewItems").is_none(), "{out}");
+    }
+}
+
+#[test]
+fn warnings_target_only_uncovered_substantive_clauses() {
+    let task = "계정 목록을 공유해 주세요.";
+    let out = checked_draft(
+        &[
+            "운영 회의",
+            task,
+            "감사 인사를 부탁드립니다.",
+            "수고해 주세요.",
+            "서버 55대 도입을 재검토하자고 제안했습니다.",
+        ],
+        json!({"tasks":[{"work":task,"owner":"","due":""}]}),
+    );
+    assert_eq!(out["reviewItems"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["reviewItems"][0]["rows"], json!([4]), "{out}");
+    assert_eq!(out["taskCandidates"].as_array().unwrap().len(), 1, "{out}");
+    assert!(!out["minutes"].as_str().unwrap().contains("55대"), "{out}");
+}
+
+#[test]
+fn auto_insertion_never_promotes_uncertain_retracted_or_quoted_items() {
+    for line in [
+        "검증이 끝나면 인프라팀이 다음 주에 복구 훈련을 진행하기로 했습니다.",
+        "예를 들어, 인프라팀이 내일까지 훈련을 하기로 했습니다.",
+        "이번 예산을 확정하지 않기로 했습니다.",
+        "지난 회의에서 숙소를 최종 확정했습니다.",
+        "승인하면, 예산을 최종 확정했습니다.",
+        "담당자 결정은 미확정입니다.",
+    ] {
+        let out = checked_draft(&["운영 회의", line], json!({}));
+        assert!(
+            out["minutes"]
+                .as_str()
+                .unwrap()
+                .ends_with("## 결정 사항\n\n## 후속 작업\n"),
+            "{out}"
+        );
+    }
+    let out = checked_draft(
+        &[
+            "운영 회의",
+            "백업 정책을 최종 확정했습니다.",
+            "방금 백업 정책을 취소합니다.",
+        ],
+        json!({}),
+    );
+    assert!(
+        !out["minutes"]
+            .as_str()
+            .unwrap()
+            .contains("최종 확정했습니다"),
+        "{out}"
+    );
+}
+
+#[test]
+fn risky_utterances_remain_local_and_do_not_reappear_in_summary() {
+    let mut req = transcript(&["운영 회의", "관리 서비스 제작 후 배포를 진행합니다."]);
+    req["holdTasks"] = true.into();
+    req["sourceRows"][1]["meaningCheck"] = true.into();
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    let out = dispatch(&req, &|_| {}, &|_, payload| {
+        let submitted = submitted(payload);
+        assert!(
+            !submitted.to_string().contains("제작")
+                && !submitted.to_string().contains("meaningCheck")
+        );
+        Ok(response(&doc.to_string()))
+    })
+    .unwrap();
+    assert_eq!(out["reviewItems"][0]["rows"], json!([1]), "{out}");
+    assert!(!out["minutes"].as_str().unwrap().contains("제작"), "{out}");
+}
+
+#[test]
+fn both_local_and_model_claims_must_respect_context_and_reversals() {
+    let work = "인프라팀이 내일까지 보고서를 공유하기로 했습니다.";
+    let decision = "서버 용량을 최종 확정했습니다.";
+    let task = json!({"work":work,"owner":"인프라팀","due":"내일"});
+    for lines in [
+        vec!["운영 회의", "품질 검증을 통과하면", work],
+        vec![
+            "운영 회의",
+            work,
+            "다만 보안팀이 허가하는 경우에만 가능합니다.",
+        ],
+        vec!["운영 회의", work, "그 약속은 취소합니다."],
+        vec!["운영 회의", work, "방금 작업은 철회합니다."],
+    ] {
+        let out = checked_draft(&lines, json!({"tasks":[task]}));
+        assert!(
+            out["minutes"].as_str().unwrap().ends_with("## 후속 작업\n"),
+            "{lines:?} {out}"
+        );
+    }
+    for lines in [
+        vec!["운영 회의", decision, "결정은 취소합니다."],
+        vec!["운영 회의", decision, "앞서 결정한 내용은 취소입니다."],
+        vec!["운영 회의", "지난 주에 서버 용량을 최종 확정했습니다."],
+        vec![
+            "운영 회의",
+            "어제 사전 회의에서 서버 용량을 최종 확정했습니다.",
+        ],
+        vec!["운영 회의", "작년에 서버 용량을 최종 확정했습니다."],
+        vec!["운영 회의", "일정이 맞으면", decision],
+    ] {
+        for fields in [json!({}), json!({"decisions":[decision]})] {
+            let out = checked_draft(&lines, fields);
+            assert!(
+                out["minutes"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("## 결정 사항\n\n## 후속 작업\n"),
+                "{lines:?} {out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn facts_only_in_discussion_are_classified_once_and_review_can_be_a_real_task() {
+    let work = "인프라팀이 다음 주에 서비스 검토를 맡기로 했습니다.";
+    let decision = "서버 용량을 최종 확정했습니다.";
+    let lines = ["운영 회의", decision, work];
+    for fields in [
+        json!({"discussion":[decision,work]}),
+        json!({"discussion":[decision,work],"tasks":[{"work":work,"owner":"","due":""}]}),
+    ] {
+        let out = checked_draft(&lines, fields);
+        let body = out["minutes"].as_str().unwrap();
+        assert!(
+            body.contains("## 결정 사항\n- 서버 용량")
+                && body.contains("## 후속 작업\n- 인프라팀")
+                && body.contains(" | 인프라팀 | 다음 주"),
+            "{out}"
+        );
+        assert_eq!(body.matches("서버 용량").count(), 1);
+        assert_eq!(body.matches("서비스 검토").count(), 1);
+        assert!(out.get("reviewItems").is_none(), "{out}");
+    }
+}
+
+#[test]
+fn irrelevant_dates_cannot_become_deadlines_and_a_noun_is_not_a_task() {
+    for line in [
+        "인프라팀이 내일 열리는 설명회의 자료를 미리 공유하기로 했습니다.",
+        "인프라팀이 내일부터 다음 주까지 회의를 하기로 했습니다.",
+        "인프라팀이 내일과 모레에 자료를 공유하기로 했습니다.",
+    ] {
+        let out = checked_draft(
+            &["운영 회의", line],
+            json!({"tasks":[{"work":line,"owner":"인프라팀","due":""}]}),
+        );
+        assert!(
+            out["minutes"].as_str().unwrap().ends_with("## 후속 작업\n"),
+            "{out}"
+        );
+        assert!(
+            !out["taskCandidates"].to_string().contains(" | 내일"),
+            "{out}"
+        );
+    }
+    let out = checked_draft(
+        &["운영 회의", "서버 보안 점검을 요청드립니다."],
+        json!({"tasks":[{"work":"서버","owner":"","due":""}]}),
+    );
+    assert!(
+        out["reviewItems"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|v| v["section"] == "누락 확인")),
+        "{out}"
+    );
+}
+
+#[test]
+fn excluded_reversals_stay_local_until_the_listener_confirms() {
+    let line = "서버 증설 승인은 철회하고 보류합니다.";
+    let mut req = transcript(&["운영 회의", line]);
+    req["holdTasks"] = true.into();
+    req["sourceRows"][1]["meaningCheck"] = true.into();
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    for manual in [false, true] {
+        req["sourceRows"][1]["manual"] = manual.into();
+        let out = dispatch(&req, &|_| {}, &|_, payload| {
+            assert_eq!(submitted(payload).to_string().contains("철회"), manual);
+            Ok(response(&doc.to_string()))
+        })
+        .unwrap();
+        assert_eq!(
+            out["minutes"].as_str().unwrap().contains("철회"),
+            manual,
+            "{out}"
+        );
+        assert_eq!(out.get("reviewItems").is_none(), manual);
+    }
+}
+
+#[test]
+fn a_revised_commitment_stays_inline_but_a_removed_task_is_not_recovered() {
+    let work = "인프라팀이 내일까지 자료를 전달하기로 했습니다";
+    let lines = ["운영 회의", work];
+    let task = json!({"work":work,"owner":"인프라팀","due":"내일"});
+    let prior = checked_draft(&lines, json!({"tasks":[task]}));
+    let mut req = transcript(&lines);
+    req["holdTasks"] = true.into();
+    req["job"] = "minutesRevise".into();
+    req["minutes"] = prior["minutes"].clone();
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    for keep in [true, false] {
+        doc["tasks"] = if keep { json!([task]) } else { json!([]) };
+        let out = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+        assert_eq!(
+            out["minutes"].as_str().unwrap().contains(work),
+            keep,
+            "{out}"
+        );
+        assert_eq!(out["taskCandidates"], json!([]), "{out}");
+    }
+}
+
+#[test]
+fn dates_preserve_year_and_relative_scope_without_promoting_pronouns_or_prohibitions() {
+    for (actor, due, action, expected) in [
+        (
+            "인프라팀이",
+            "다음 주에",
+            "전달하기로 했습니다",
+            " | 인프라팀 | 다음 주",
+        ),
+        (
+            "인프라팀이",
+            "2027년 1월 2일까지",
+            "전달하기로 했습니다",
+            " | 인프라팀 | 2027년 1월 2일까지",
+        ),
+        ("저는", "내일까지", "전달하기로 했습니다", ""),
+        ("인프라팀이", "내일까지", "전달하지 말기로 했습니다", ""),
+    ] {
+        let work = format!("{actor} {due} 자료를 {action}.");
+        let task = json!({"work":work,"owner":actor.trim_end_matches(['이','는']),"due":due});
+        let out = checked_draft(&["운영 회의", &work], json!({"tasks":[task]}));
+        let body = out["minutes"].as_str().unwrap();
+        if expected.is_empty() {
+            assert!(body.ends_with("## 후속 작업\n"), "{out}");
+        } else {
+            assert!(body.contains(expected), "{out}");
+        }
+    }
+}
+
+#[test]
+fn two_sections_are_checked_locally_without_another_model_call() {
+    let filler = "운영 회의에서 확인한 공통 지침을 다시 안내드립니다. ".repeat(3);
+    let mut lines = vec![filler; 230];
+    lines[3] = "창고 확장을 최종 승인했습니다.".into();
+    lines[200] = "창고 확장 승인은 철회하고 보류합니다.".into();
+    lines[210] = "장비 88대 교체를 재검토하자고 제안했습니다.".into();
+    lines[229] = "운영팀이 다음 주까지 교육 자료를 공유하기로 했습니다.".into();
+    let extra = 23000 - lines.join("\n").chars().count();
+    for i in 0..extra {
+        lines[4 + i % 185].push('가');
+    }
+    let mut req = transcript(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    req["holdTasks"] = true.into();
+    let calls = Cell::new(0);
+    let total = Cell::new(0);
+    let out=dispatch(&req,&|_|{},&|_,payload|{
+        let input=submitted(payload);
+        let part=input["source"].as_str().unwrap();
+        calls.set(calls.get()+1);
+        total.set(total.get()+part.chars().count());
+        let mut doc=empty();
+        doc["agenda"]=json!(["운영 회의"]);
+        if part.contains("최종 승인") {doc["decisions"]=json!([lines[3]]);}
+        if part.contains("교육 자료") {
+            doc["tasks"]=json!([{"work":lines[229],"owner":"","due":""},{"work":"교육 자료를 공유하기로 했습니다.","owner":"운영팀","due":"다음 주"}]);
+        }
+        Ok(response(&doc.to_string()))
+    }).unwrap();
+    assert_eq!((calls.get(), total.get()), (2, 23000));
+    let body = out["minutes"].as_str().unwrap();
+    assert!(
+        body.contains("철회하고 보류합니다") && !body.contains("최종 승인했습니다"),
+        "{out}"
+    );
+    assert_eq!(body.matches("교육 자료").count(), 1, "{out}");
+    assert!(body.contains(" | 운영팀 | 다음 주"), "{out}");
+    assert!(
+        out["reviewItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rows"] == json!([210])),
+        "{out}"
+    );
+}

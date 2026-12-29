@@ -11,9 +11,9 @@ mod strict;
 
 use api::Session;
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
+use std::{cell::RefCell, sync::atomic::AtomicBool};
 
-pub use api::{DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
+pub use api::{draft_alternates, DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
 pub use minutes::revision_text;
 pub use review::{compare, review_context};
 
@@ -30,11 +30,29 @@ pub fn run(request: &Value, emit: &Emit, cancel: &AtomicBool) -> Result<Value, S
         .enable_all()
         .build()
         .map_err(|_| "사내 모델 요청을 준비하지 못했습니다.")?;
-    dispatch(request, emit, &|session, payload| {
-        runtime.block_on(retry::request(session.minutes, emit, cancel, || {
-            api::https(session, payload.as_ref())
-        }))
-    })
+    let used = RefCell::new(Vec::<String>::new());
+    let mut result = dispatch(request, emit, &|session, payload| {
+        let (bytes, model) = runtime.block_on(retry::request(
+            session,
+            payload,
+            emit,
+            cancel,
+            |data| api::https(session, data),
+            tokio::time::sleep,
+        ))?;
+        if !session.alternates.is_empty() {
+            let mut models = used.borrow_mut();
+            if !models.iter().any(|id| id == model) {
+                models.push(model.to_owned());
+            }
+        }
+        Ok(bytes)
+    })?;
+    let models = used.into_inner();
+    if !models.is_empty() {
+        result["draftModels"] = json!(models);
+    }
+    Ok(result)
 }
 
 fn dispatch(request: &Value, emit: &Emit, send: &Transport) -> Result<Value, String> {
