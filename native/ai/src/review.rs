@@ -51,7 +51,7 @@ static POLARITY: LazyLock<Regex> = LazyLock::new(|| {
 
 // The decoder sometimes drops a digit inside a thousands group or splits
 // a rate across Hangul and Latin tokens. Flag for listening, never guess a fix.
-fn suspect_measurement(text: &str) -> bool {
+pub(crate) fn suspect_measurement(text: &str) -> bool {
     static GROUPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+(?:,[0-9]+)+").unwrap());
     static SUSPICIOUS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
@@ -65,6 +65,64 @@ fn suspect_measurement(text: &str) -> bool {
             let mut parts = m.as_str().split(',');
             parts.next().is_some_and(|group| group.len() > 3) || parts.any(|group| group.len() != 3)
         })
+}
+
+// An implausible operation is a reason to listen, never a replacement rule.
+// "제작" alone is common in meetings about content or product development.
+pub(crate) fn suspect_operations(text: &str) -> bool {
+    static UNLIKELY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:서비스|서버|데몬|인스턴스|프로세스|파드)(?:를|을|가|는|은|이)?\s*(?:제작|재작)\s*(?:후|하고|한\s*뒤|부터|을\s*해|합니다|$)|",
+            r"(?:업그레이드|패치|점검|배포)[^.!?\n]{0,24}(?:월|달|일|주|분기)\s*(?:이후|부터|에|로)?\s*제작(?:입니다|으로|된|$)"
+        )).unwrap()
+    });
+    (text.contains("제작") || text.contains("재작")) && UNLIKELY.is_match(text.trim_end_matches(['.', '。']))
+}
+
+fn conflicting_actions_or_costs(a: &str, b: &str) -> bool {
+    static ACTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:미|불)?(?:재시작|재기동|재배포|시작|배포|취소|철회|보류|승인|반려|부결|가결|확정)",
+            r"(?:(?:하|되)지(?:않|못)|안(?:했|합|해|된|됩))?",
+        )).unwrap()
+    });
+    static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"단가|[대건개인회]당|합계|총액|총비용|총금액").unwrap()
+    });
+    static COST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:[0-9십백천만억조]|[영공일이삼사오육칠팔구]{2,})(?:원|달러)|[₩$]\d").unwrap()
+    });
+    let left: String = a.split_whitespace().collect();
+    let right: String = b.split_whitespace().collect();
+    let differs = |pattern: &Regex| {
+        pattern.find_iter(&left).map(|m| m.as_str())
+            .ne(pattern.find_iter(&right).map(|m| m.as_str()))
+    };
+    let substituted = |x: &str, y: &str| {
+        x.contains("제작") && !y.contains("제작")
+            && ["재시작", "예정"].iter().any(|op| y.contains(op) && !x.contains(op))
+    };
+    substituted(&left, &right) || substituted(&right, &left)
+        || (ACTION.is_match(&left) && ACTION.is_match(&right) && differs(&ACTION))
+        || ((COST.is_match(&left) || COST.is_match(&right)) && differs(&SCOPE))
+}
+
+// Keep ordinary wording, page numbers, filler counts and formatting changes
+// in transcript review. Only withhold a whole utterance for an actual dispute
+// involving amounts, measurements, quantities or dates on both sides.
+fn disputed_quantity(left: &str, right: &str) -> bool {
+    static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"[₩$]\s*[0-9][0-9.,]*|(?:오전\s*|오후\s*|[+−-])?",
+            r"(?:[0-9][0-9.,]*\s*[십백천만억조]*|[일이삼사오육칠팔구십백천만억조]*[십백천만억조]|",
+            r"\b(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열))\s*",
+            r"(?:%[pP]?|[‰℃°]|원|달러|개|건|명|대|월|일|시간|시|분|초|주|년|퍼센트|[KMGT]?[bB](?:ps|/s)?)",
+        )).unwrap()
+    });
+    // Bad digit grouping already has its own mandatory review path.
+    let compact = |m: regex::Match<'_>| m.as_str().replace([',', ' '], "");
+    QUANTITY.is_match(left) && QUANTITY.is_match(right)
+        && QUANTITY.find_iter(left).map(compact).ne(QUANTITY.find_iter(right).map(compact))
 }
 
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
@@ -118,6 +176,7 @@ fn evaluate(row: &Value) -> (Value, bool) {
         let mut saved = row.clone();
         if let Some(fields) = saved.as_object_mut() {
             fields.remove("glossarySuggestion");
+            fields.remove("meaningCheck");
         }
         return (saved, false);
     }
@@ -131,6 +190,17 @@ fn evaluate(row: &Value) -> (Value, bool) {
     } else {
         ""
     };
+    let bad_number = suspect_measurement(&x) || (x != y && suspect_measurement(&y));
+    let bad_action = suspect_operations(&x) || (x != y && suspect_operations(&y));
+    let disputed = !x.is_empty() && !y.is_empty() && x != y;
+    let conflict = disputed && conflicting_actions_or_costs(&x, &y);
+    let measurement = if disputed && size(row) <= BATCH_CHARS {
+        compare_measurements(&x, &y)
+    } else {
+        Measurements::Other
+    };
+    let meaning_check = bad_number || bad_action || conflict
+        || (matches!(measurement, Measurements::Different) && disputed_quantity(&x, &y));
     let (status, reason, candidate) = if row["quietCheck"] == true {
         (
             "check",
@@ -149,12 +219,14 @@ fn evaluate(row: &Value) -> (Value, bool) {
             "같은 음원의 이전 전사와 다릅니다. 이름·소속·용어를 원음으로 확인하세요.",
             false,
         )
-    } else if suspect_measurement(&x) || (x != y && suspect_measurement(&y)) {
+    } else if bad_number {
         (
             "check",
             "숫자 자릿수나 단위 표기를 원음과 대조하세요.",
             false,
         )
+    } else if bad_action || conflict {
+        ("check", "작업 내용이나 비용 기준이 맞는지 원음을 확인하세요.", false)
     } else if row["bSkipped"] == true && y.is_empty() {
         if x.is_empty() {
             ("empty", "인식한 내용이 없습니다. 원음을 확인하세요.", false)
@@ -188,7 +260,7 @@ fn evaluate(row: &Value) -> (Value, bool) {
             false,
         )
     } else {
-        match compare_measurements(&x, &y) {
+        match measurement {
             Measurements::FormatOnly => (
                 "check",
                 "같은 수치를 다르게 표기했습니다. 두 원문을 확인하세요.",
@@ -208,6 +280,11 @@ fn evaluate(row: &Value) -> (Value, bool) {
     // A new A/B selection must not restore a stale pre-correction candidate.
     out.remove("beforeGlossary");
     out.remove("glossarySuggestion");
+    if meaning_check {
+        out.insert("meaningCheck".into(), true.into());
+    } else {
+        out.remove("meaningCheck");
+    }
     out.insert("text".into(), text.into());
     out.insert("status".into(), status.into());
     out.insert("reason".into(), reason.into());
@@ -387,5 +464,72 @@ pub fn run(request: &Value, emit: &Emit, send: &Transport) -> Safe<Value> {
         Ok(json!({"rows":original,"keptPrevious":true}))
     } else {
         Ok(json!({"rows":rows}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_and_quantity_conflicts_stay_local_until_confirmed() {
+        for (a, b) in [
+            ("검색 서비스 제작 후 배포", "검색 서비스 재시작 후 배포"),
+            ("서버를 재시작하겠습니다", "서버를 시작하겠습니다"),
+            ("업그레이드는 다음 달 이후 제작입니다", "업그레이드는 다음 달 이후 예정입니다"),
+            ("다음 분기 진행 예정", "다음 분기 진행 제작"),
+            ("일단 제작부터 하죠", "일단 재시작부터 하죠"),
+            ("서버 한 대당 비용은 백만 원", "서버 세 대당 비용은 백만 원"),
+            ("장비 단가 30만원", "장비 합계 30만원"),
+            ("다음 월요일 배포", "다음 월요일 배포 취소"),
+            ("승인했습니다", "승인하지 않았습니다"),
+            ("수수료 3%", "수수료 5%"),
+        ] {
+            let row = json!({"a":a, "b":b});
+            let checked = compare(&[row]);
+            assert_eq!(checked[0]["status"], "check", "{a}");
+            assert_eq!(checked[0]["meaningCheck"], true, "{a}");
+            assert_eq!(checked[0]["a"], a);
+            assert_eq!(checked[0]["b"], b);
+            assert!(review_context(&checked, "").is_empty());
+            assert_eq!(compare(&checked), checked);
+        }
+    }
+
+    #[test]
+    fn wording_and_page_references_do_not_hide_a_whole_utterance() {
+        for (a, b) in [
+            ("그림 3에서 봅시다", "그림 4에서 봅시다"),
+            ("한 번 봅시다", "살펴봅시다"),
+            ("한 번 승인", "일단 승인"),
+            ("예산 1,000원", "예산 1000원"),
+            ("직원 합계", "직원 규모"),
+        ] {
+            let row = evaluate(&json!({"a":a, "b":b})).0;
+            assert!(row.get("meaningCheck").is_none(), "{a}");
+        }
+    }
+
+    #[test]
+    fn implausible_service_actions_require_listening_even_without_disagreement() {
+        for text in ["사전 조치로 검색 서비스 제작 후 배포", "업그레이드는 6월 이후 제작입니다"] {
+            for b in [text, ""] {
+                let row = json!({"a":text, "b":b, "bSkipped":b.is_empty()});
+                let mut checked = compare(&[row]).pop().unwrap();
+                assert_eq!(checked["meaningCheck"], true, "{text}");
+                assert_eq!(checked["status"], "check");
+                assert_eq!(checked["text"], text);
+                checked["status"] = "manual".into();
+                checked["text"] = "직접 확인".into();
+                let (kept, vote) = evaluate(&checked);
+                assert!(!vote);
+                assert_eq!(kept["text"], "직접 확인");
+                assert!(kept.get("meaningCheck").is_none());
+            }
+        }
+        for text in ["홍보 영상 제작", "서비스 소개 자료 제작 예정", "다음 달 이후 제작합니다", "서버 재시작 후 요청 배포"] {
+            let row = json!({"a":text,"b":text});
+            assert_eq!(evaluate(&row).0["status"], "match", "{text}");
+        }
     }
 }

@@ -286,7 +286,7 @@ function demo(){
 }
 function settings(){if(!rec&&!job&&!$('prefs').open)$('prefs').showModal()}
 let minutesTimer, minutesStarted, minutesPart;
-function minutesWait(stage, waitMs=0){
+function minutesWait(stage, waitMs=0, switching=false){
  clearInterval(minutesTimer);
  const start=performance.now();
  minutesStarted??=start;
@@ -295,7 +295,8 @@ function minutesWait(stage, waitMs=0){
    const now=performance.now();
    const seconds=Math.floor((now-minutesStarted)/1000);
    const remaining=Math.max(0, Math.ceil((waitMs-now+start)/1000));
-   $('detail').textContent=[minutesPart,seconds+'초 경과',waitMs?remaining+'초 후 자동 재시도':''].filter(Boolean).join(' · ');
+   const next=waitMs?remaining+(switching?'초 후 모델 전환':'초 후 자동 재시도'):'';
+   $('detail').textContent=[minutesPart,seconds+'초 경과',next].filter(Boolean).join(' · ');
  };
  tick();
  minutesTimer=setInterval(tick,1000);
@@ -390,15 +391,18 @@ window.receive=function receive(e){
      renderDoc(!same);Publishing.event(e);break;
    }
    case 'busy':busy(e.job);break;
-   case 'minutesRetry':
-     if(minutesStarted!=null)minutesWait(e.waitMs?e.reason:'사내 모델 응답 대기 중 · 재시도 1/1',e.waitMs);
+   case 'minutesRetry':{
+     const label=e.waitMs?e.reason:e.switching?'모델 전환 · 응답 대기 중':'사내 모델 응답 대기 중 · 재시도 1/1';
+     const model=e.waitMs&&e.switching?'다음 모델 · '+e.model:e.model;
+     if(minutesStarted!=null)minutesWait([label,model].filter(Boolean).join(' · '),e.waitMs,e.switching);
      break;
+   }
    case 'progress':$('stage').textContent=e.stage;
      if(job==='minutesDraft' || job==='minutesRevise') {
        $('progress').removeAttribute('value');
        const part=e.stage.match(/(\d+)\/(\d+)$/);
        if(part)minutesPart=+part[2]>1?'구간 '+part[0]:'';
-       minutesWait(e.stage.startsWith('사내 모델')?'사내 모델 응답 대기 중':e.stage);
+       minutesWait(e.stage.startsWith('사내 모델')?'사내 모델 응답 대기 중 · '+opts.model:e.stage);
        break;
      }
      if(job!=='prepare'||e.progress>0)$('progress').value=e.progress;

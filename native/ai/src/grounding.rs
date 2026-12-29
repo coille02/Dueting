@@ -37,9 +37,9 @@ static CONDITION: LazyLock<Regex> = LazyLock::new(|| {
 });
 static WITHDRAWAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"^(?:(?:방금|앞서|앞선|이전|그|해당|아까)\s*)*(?:(?:승인|결정)(?:\s*건)?)?(?:은|는|을|를|이|가)?\s*",
+        r"^(?:(?:방금|앞서|앞선|이전|이|그|해당|아까)\s*)*(?:(?:승인|결정|약속|작업|요청|합의|결정한\s*내용)(?:\s*건)?)?(?:은|는|을|를|이|가)?\s*",
         r"(?:철회|취소|번복)(?:하고\s*보류)?(?:하기로\s*(?:(?:결정|합의)\s*)?)?",
-        r"(?:(?:하였|되었|했|됐)(?:습니다|다|음|어요)|합니다|됩니다|하겠습니다|한다|함|할게요)?$"
+        r"(?:(?:하였|되었|했|됐)(?:습니다|다|음|어요)|합니다|됩니다|입니다|하겠습니다|한다|함|할게요)?$"
     ))
     .unwrap()
 });
@@ -373,27 +373,137 @@ impl<'a> Evidence<'a> {
     }
 }
 
-pub(super) fn candidates(rows: &[Value], item: &str) -> Vec<usize> {
-    let terms: Vec<_> = item
-        .split(|c: char| !c.is_alphanumeric())
-        .map(|w| w.trim_end_matches(['을', '를', '의', '이', '가', '은', '는']))
-        .filter(|w| w.chars().count() >= 2)
-        .collect();
-    let mut matches: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, row)| {
-            let source = row["text"].as_str()?;
-            let score = if source.contains(item) {
-                usize::MAX
-            } else {
-                terms.iter().filter(|term| source.contains(**term)).count()
-            };
-            (score > 0).then_some((std::cmp::Reverse(score), i))
+fn evidence_words(text: &str) -> Vec<&str> {
+    static STEM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(.{2,}?)(?:에서는|에게는|으로는|에서|에게|으로|까지|부터|했습니다|하였습니다|",
+            r"합니다|하기로|해야|하지|됩니다|됐습니다|되었습니다|입니다|은|는|이|가|을|를|에|의|와|과)$"
+        ))
+        .unwrap()
+    });
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            STEM.captures(word)
+                .map_or(word, |m| m.get(1).unwrap().as_str())
         })
+        .collect()
+}
+
+pub(super) fn candidates(rows: &[Value], item: &str) -> Vec<usize> {
+    const COMMON: &[&str] = &[
+        "관련", "대한", "위한", "논의", "검토", "내용", "사항", "필요", "여부", "확인", "진행",
+        "회의", "요청", "협의", "예정", "계획", "작업", "결과", "대상", "다음",
+    ];
+    let query = item.to_ascii_lowercase();
+    let phrase = evidence_words(&query);
+    let terms: std::collections::HashSet<_> = phrase
+        .iter()
+        .copied()
+        .filter(|term| (term.is_ascii() || term.chars().nth(1).is_some()) && !COMMON.contains(term))
         .collect();
-    matches.sort_unstable();
-    matches.into_iter().take(3).map(|(_, i)| i).collect()
+    if !terms
+        .iter()
+        .any(|t| t.chars().nth(1).is_some() && t.chars().any(char::is_alphabetic))
+    {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let mut strongest = 0;
+    for (i, row) in rows.iter().enumerate() {
+        let Some(text) = row["text"].as_str() else {
+            continue;
+        };
+        let source = text.to_ascii_lowercase();
+        if !terms.iter().all(|term| source.contains(term)) {
+            continue;
+        }
+        let words = evidence_words(&source);
+        let rank = if words.windows(phrase.len()).any(|span| span == phrase) {
+            if source.contains(&query) {
+                3
+            } else {
+                2
+            }
+        } else if terms.len() >= 2 && terms.iter().all(|term| words.contains(term)) {
+            1
+        } else {
+            continue;
+        };
+        if rank > strongest {
+            strongest = rank;
+            matches.clear();
+        }
+        if rank == strongest && matches.len() < 3 {
+            matches.push(i);
+        }
+        if strongest == 3 && matches.len() == 3 {
+            break;
+        }
+    }
+    matches
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::candidates;
+    use serde_json::{json, Value};
+
+    fn find(lines: &[&str], item: &str) -> Vec<usize> {
+        let rows: Vec<Value> = lines.iter().map(|line| json!({"text": line})).collect();
+        candidates(&rows, item)
+    }
+
+    #[test]
+    fn a_weak_word_substring_or_repeated_term_is_not_a_source() {
+        let lines = [
+            "결제 시스템도 검토했습니다.",
+            "비용 검토 필요",
+            "블로그 보관",
+            "공지 사항 확인",
+            "로그 보관 비용",
+        ];
+        for item in [
+            "검토",
+            "검토 필요",
+            "결제 검증",
+            "비용 비용 협의",
+            "로그 보관 기간",
+            "백업 비용 검토",
+            "로그 보관 기간 협의",
+        ] {
+            assert_eq!(find(&lines, item), Vec::<usize>::new(), "{item}");
+        }
+        assert_eq!(find(&lines, "로그 보관"), vec![4]);
+    }
+
+    #[test]
+    fn keep_identifiers_and_prefer_the_literal_utterance() {
+        let lines = [
+            "A 지점의 서버를 2 대 증설합니다.",
+            "B 지점의 서버를 3 대 증설합니다.",
+        ];
+        assert!(find(&lines, "A 지점 서버 증설 3 대").is_empty());
+        assert_eq!(find(&lines, "B 지점 서버 증설 3 대"), vec![1]);
+        let replies = ["계약은 철회하지 않습니다.", "계약은 철회했습니다."];
+        assert_eq!(find(&replies, "계약은 철회했습니다."), vec![1]);
+    }
+
+    #[test]
+    fn strongest_matching_phrase_displaces_weaker_candidates() {
+        let lines = [
+            "클러스터 작업",
+            "증설이 필요합니다.",
+            "증설 대상은 클러스터입니다.",
+            "클러스터의 증설을 검토했습니다.",
+        ];
+        assert_eq!(find(&lines, "클러스터 증설"), vec![3]);
+        assert_eq!(find(&lines[..3], "클러스터 증설 검토"), vec![2]);
+        assert_eq!(find(&["QA팀에서 진행"], "qa팀"), vec![0]);
+        assert_eq!(find(&["민준이 참석했습니다."], "민준"), vec![0]);
+        assert!(find(&["김민준이 참석했습니다."], "민준").is_empty());
+        assert_eq!(find(&["일정 확인"; 4], "일정 확인"), vec![0, 1, 2]);
+    }
 }
 
 pub(super) enum Citation {
@@ -483,6 +593,27 @@ fn confirmed(text: &str) -> bool {
     !MODIFIER.is_match(text) && !tentative(text) && DECISION.is_match(text)
 }
 
+// A quote may start after a dependent clause, or end just before a
+// qualification in another ASR segment. Check both boundaries before
+// promoting it, even when the model supplied an exact excerpt.
+pub(super) fn standalone(rows: &[Value], index: usize, clause: &str) -> bool {
+    static HISTORICAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"지난\s*(?:회의|번|[주달해월]|분기|[0-9]+[년월일])|이전\s*회의|작년|재작년|어제|그제|과거|당시|예시|예를\s*들|가령|가정하|라고\s*했|다고\s*했|[“”‘’「」]").unwrap()
+    });
+    if HISTORICAL.is_match(clause) {
+        return false;
+    }
+    let start = index.saturating_sub(1);
+    let end = (index + 2).min(rows.len());
+    let context = rows[start..end]
+        .iter()
+        .filter_map(|r| r["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut matches = clauses(&context).filter(|c| c.contains(clause));
+    matches.next() == Some(clause) && matches.next().is_none()
+}
+
 pub(super) enum Decision {
     Confirmed(String),
     Open(String),
@@ -503,7 +634,16 @@ pub(super) fn decision(rows: &[Value], item: &str) -> Decision {
         .filter_map(|r| r["text"].as_str())
         .flat_map(clauses)
         .filter(|c| c.contains(quote));
-    if matches!(citation, Citation::At(_)) && confirmed(quote) && sources.all(confirmed) {
+    if matches!(citation, Citation::At(_))
+        && confirmed(quote)
+        && rows.iter().enumerate().all(|(i, row)| {
+            let text = row["text"].as_str().unwrap_or("");
+            !text.contains(quote)
+                || clauses(text)
+                    .filter(|c| c.contains(quote))
+                    .all(|c| confirmed(c) && standalone(rows, i, c))
+        })
+    {
         return Decision::Confirmed(citation.annotate(item));
     }
     if (tentative(quote) || MODIFIER.is_match(status(quote))) && sources.any(|c| c == quote) {
@@ -517,6 +657,14 @@ fn topic_changed(topic: &str, later: &str) -> bool {
 }
 
 fn changed_clause(topic: &str, later: &str) -> bool {
+    if WITHDRAWAL.is_match(later)
+        && (confirmed(topic)
+            || topic.contains("승인")
+            || topic.ends_with("하겠습니다")
+            || topic.ends_with("할게요"))
+    {
+        return true;
+    }
     if let Some(subject) = hold_subject(later) {
         return same_subject(topic, subject) && actions(topic) != actions(later);
     }

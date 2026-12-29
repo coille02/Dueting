@@ -115,12 +115,43 @@ fn selected_model(opts: &Value) -> Safe<&str> {
         .ok_or(UNREGISTERED)
 }
 
+pub fn draft_alternates(opts: &Value) -> Vec<&str> {
+    let Some(ids) = opts["modelIDs"].as_str() else {
+        return vec![];
+    };
+    let Ok(primary) = selected_model(opts) else {
+        return vec![];
+    };
+    if opts["minutesFallback"] != true {
+        return vec![];
+    }
+    let mut seen = HashSet::from([primary.to_ascii_lowercase()]);
+    let mut alternates: Vec<_> = ids
+        .lines()
+        .filter(|id| {
+            let lower = id.to_ascii_lowercase();
+            !lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| {
+                matches!(
+                    t,
+                    "embedding" | "embeddings" | "ocr" | "reranker" | "rerank"
+                )
+            }) && seen.insert(lower)
+        })
+        .collect();
+    if primary.to_ascii_lowercase().contains("deepseek") {
+        alternates.sort_by_key(|id| !id.to_ascii_lowercase().contains("glm"));
+    }
+    alternates.truncate(3);
+    alternates
+}
+
 pub(super) struct Session<'a> {
     client: Client,
     pub minutes: bool,
     pub url: Url,
     pub key: &'a str,
     pub model: &'a str,
+    pub alternates: Vec<&'a str>,
     send: &'a Transport<'a>,
 }
 
@@ -133,7 +164,15 @@ impl<'a> Session<'a> {
         if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("사내 API 키를 확인하세요.");
         }
-        if model == key || sensitive(model, key) {
+        let alternates = if request["job"] == "minutesDraft" {
+            draft_alternates(opts)
+        } else {
+            vec![]
+        };
+        if std::iter::once(model)
+            .chain(alternates.iter().copied())
+            .any(|id| id == key || sensitive(id, key))
+        {
             return Err("모델 ID에서 인증 정보로 보이는 문자열을 제거하세요.");
         }
         let suffix = if listing {
@@ -172,6 +211,7 @@ impl<'a> Session<'a> {
             url,
             key,
             model,
+            alternates,
             send,
         })
     }
@@ -221,10 +261,10 @@ fn request_error(error: reqwest::Error) -> Failure {
 
 pub(super) async fn https(
     session: &Session<'_>,
-    payload: Option<&Value>,
+    payload: Option<Value>,
 ) -> Result<Vec<u8>, Failure> {
     let listing = payload.is_none();
-    let request = match payload {
+    let request = match payload.as_ref() {
         Some(data) => session.client.post(session.url.clone()).json(data),
         None => session.client.get(session.url.clone()),
     };

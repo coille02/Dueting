@@ -238,7 +238,7 @@ def run():
         send("state", session={}, history=[])
         go("settings", "aside")
         assert page.title() == "Dueting"
-        assert "Dueting 2.0.0 · 빌드 13" in page.inner_text("#prefs .footer")
+        assert "Dueting 2.0.0 · 빌드 14" in page.inner_text("#prefs .footer")
         assert "앱 데이터 폴더의 Models" in page.inner_text("#models")
         assert "Dueting Rust" not in page.inner_text("body")
         opts["quality"] = "koasr_high"
@@ -308,6 +308,13 @@ def run():
         opts["model"] = new_model
         prefs()
         assert page.input_value("#model") == new_model
+        assert not page.is_checked("#minutesFallback")
+        page.click("#minutesFallback")
+        expect("opt", key="minutesFallback", value=True)
+        opts["minutesFallback"] = True
+        prefs()
+        expect_ui(page.locator("#minutesFallback")).to_be_checked()
+        assert page.input_value("#model") == new_model
         page.click("#modelManager summary")
         page.fill("#modelInput", "invalid id")
         page.click("#modelAdd")
@@ -319,6 +326,7 @@ def run():
         page.click("#modelsFetch")
         expect("modelsFetch")
         send("busy", job="modelsFetch")
+        assert page.is_disabled("#minutesFallback")
         send("modelList", ids=["team/fast", "extra", "extra", "<script>", new_model])
         send("busy", job="")
         assert page.locator("#modelPicker option").all_text_contents() == [
@@ -542,6 +550,23 @@ def run():
         send("minutesError", id="sample", message=message)
         send("busy", job="")
         assert diagnostic.is_visible() and diagnostic.inner_text() == message
+        assert page.input_value("#documentText") == notes
+        expect()
+        go("minutesDraft")
+        expect("minutesDraft", id="sample", instruction="")
+        send("busy", job="minutesDraft")
+        send("progress", stage="사내 모델 회의록 정리 2/2", progress=0.5)
+        assert opts["model"] in page.inner_text("#stage")
+        send("minutesRetry", reason="서버 혼잡", waitMs=10000, model=new_model, switching=True)
+        assert "서버 혼잡" in page.inner_text("#stage") and new_model in page.inner_text("#stage")
+        assert "구간 2/2" in page.inner_text("#detail") and "초 후 모델 전환" in page.inner_text("#detail")
+        send("minutesRetry", waitMs=0, model=new_model, switching=True)
+        assert "모델 전환" in page.inner_text("#stage") and new_model in page.inner_text("#stage")
+        send("draft", id="sample", minutes="모델 전환 후 초안", draftModels=[opts["model"], new_model])
+        send("busy", job="")
+        assert new_model in page.inner_text("#draftHint") and opts["model"] in page.inner_text("#draftHint")
+        assert page.input_value("#model") == opts["model"]
+        go("previousDraft")
         assert page.input_value("#documentText") == notes
         expect()
         go("minutesRevise")

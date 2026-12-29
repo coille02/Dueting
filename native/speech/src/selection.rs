@@ -1,6 +1,8 @@
 //! A deterministic second-pass policy. The decoder returns text, not confidence scores.
 use super::segments::RATE;
 
+const LONG_SPAN: usize = 12 * RATE;
+
 // A language change can leave fluent but incomplete text from both models.
 // Below 13 letters per 4 s in a long span, request playback, never a score.
 pub(super) fn sparse(text: &str, samples: usize) -> bool {
@@ -8,7 +10,7 @@ pub(super) fn sparse(text: &str, samples: usize) -> bool {
         return false;
     }
     let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
-    letters > 0 && if samples >= 12 * RATE {
+    letters > 0 && if samples >= LONG_SPAN {
         letters * RATE * 4 < samples * 13
     } else {
         letters * RATE < samples
@@ -19,26 +21,25 @@ pub(super) fn needs_review(text: &str, samples: usize) -> bool {
     if !text.chars().any(char::is_alphanumeric)
         || sparse(text, samples)
         || text.contains(['%', '℃', '°', '�'])
-        || text.chars().any(char::is_numeric)
     {
         return true;
     }
 
-    // Spoken decisions and units lack the digits/uppercase letters used
-    // above. A hit requests a second reading, never a text substitution.
+    // A hit requests a second reading, never a text substitution.
     let mut compact: String = text.split_whitespace().collect();
     compact.make_ascii_lowercase();
     let has = |cues: &[&str]| cues.iter().any(|s| compact.contains(s));
     if has(&[
         "참석", "불참", "담당자", "코치", "플랫폼실", "플랫폼팀", "인프라팀",
         "승인", "거절", "반려", "보류", "취소", "철회", "불가", "금지", "허용", "차단",
-        "제외합", "제외하", "미룹", "미루겠", "정정합", "롤백", "재배포",
+        "제외합", "제외하", "미룹", "미루겠", "정정합", "롤백", "재배포", "재시작", "재기동",
+        "서비스제작", "서비스를제작", "서버제작", "서버를제작", "대당", "건당", "개당", "단가",
         "미완료", "미적용", "미확정", "않았", "않습", "아닙", "아니었", "지않", "지못", "안했", "안합", "안됩", "안돼",
         "지마세요", "할수없", "부결", "미배포", "불일치",
         "퍼센트", "프로포인트", "베이시스포인트", "기가비트", "테라바이트", "기가바이트", "메가바이트",
         "케이와이씨", "에이엠엘", "에프디에스", "알비에이씨", "에이피아이",
         "오픈서치", "오픈써치", "오픈스택", "그라파나", "그로파너", "쿠버네티스", "프로메테우스",
-        "grafana", "kubernetes", "opensearch", "openstack", "prometheus", "오픈search", "open서치",
+        "오픈search", "open서치",
     ]) || (has(&["피지", "피쥐"]) && has(&["가맹점", "정산", "매입", "대행"]))
         || (has(&["세프", "쎄프"]) && has(&["스토리지", "클러스터", "디스크", "오브젝트", "오에스디", "osd"]))
         || (has(&["카프카", "kafka"]) && has(&[
@@ -48,6 +49,15 @@ pub(super) fn needs_review(text: &str, samples: usize) -> bool {
         return true;
     }
 
+    // A familiar, correctly spelled term or page reference alone is weak
+    // evidence in a long, fluent explanation. Never skip on a quota.
+    let overview = samples >= LONG_SPAN && !has(&[
+        "?", "？", "견적", "기한", "담당", "납부", "수수료", "계약", "까지", "변경", "요청",
+        "결정", "배포", "발급", "조치", "비용", "마감", "금액", "약속", "예정", "전달",
+    ]);
+    if !overview && has(&["grafana", "kubernetes", "opensearch", "openstack", "prometheus"]) {
+        return true;
+    }
     let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
     let mut previous = "";
     let mut repeats = 0;
@@ -57,18 +67,45 @@ pub(super) fn needs_review(text: &str, samples: usize) -> bool {
         if repeats >= 3
             || (word.len() >= 2 && word.chars().all(|c| c.is_ascii_alphabetic())
                 && next.starts_with(['팀', '실', '님']))
-            || word.chars().filter(char::is_ascii_uppercase).count() >= 2
+            || (word.chars().any(char::is_numeric) && !(overview && page_ref(previous, word)))
+            || (word.chars().filter(char::is_ascii_uppercase).count() >= 2
+                && !(overview && familiar_term(word)))
             || technical_pronunciation(word)
             || matches!(word, "ms" | "kg" | "km" | "kW")
             || word.rsplit_once("bps").is_some_and(|(_, s)| counter_ending(s))
             || (word == "수" && next.starts_with("없"))
-            || spoken_count(previous, word, next)
+            || (spoken_count(previous, word, next)
+                && !(overview && aside(word, next, words.clone().nth(1).unwrap_or_default())))
         {
             return true;
         }
         previous = word;
     }
     false
+}
+
+fn familiar_term(word: &str) -> bool {
+    ["DB", "API", "HTTP", "HTTPS", "UI", "URL", "SQL", "JSON", "PDF", "OpenSearch", "OpenStack"]
+        .iter()
+        .any(|term| word.strip_prefix(*term).is_some_and(counter_ending))
+}
+
+fn page_ref(previous: &str, word: &str) -> bool {
+    let suffix = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    if !(1..=3).contains(&(word.len() - suffix.len())) {
+        return false;
+    }
+    ["페이지", "쪽", "번째"].iter().any(|s| suffix.strip_prefix(*s)
+        .is_some_and(|tail| counter_ending(tail) || matches!(tail, "에도" | "에서부터")))
+        || (matches!(previous, "그림" | "슬라이드" | "페이지" | "도표")
+            && matches!(suffix, "에서" | "에" | "의" | "에도"))
+}
+
+fn aside(word: &str, next: &str, after: &str) -> bool {
+    let look = |s: &str| s.starts_with("보겠") || s.starts_with("살펴보");
+    (word == "한" && next == "번" && look(after))
+        || (word == "한번" && look(next))
+        || next == "번째" || word.ends_with("번째")
 }
 
 // Match the initial consonants of long, distinctive technical names.
@@ -164,6 +201,29 @@ fn spoken_count(previous: &str, word: &str, next: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fluent_overviews_need_more_than_a_slide_number_or_familiar_acronym() {
+        for text in [
+            "처음 소개드릴 내용은 기존 DB 조회 방식을 나타내는 그림입니다. 전체 흐름을 먼저 보시면 됩니다.",
+            "다음으로 넘어갈게요. 슬라이드 4에 간단하게 API 연결과 조회 과정을 그림으로 그려 두었습니다.",
+            "화면 오른쪽은 Grafana 대시보드입니다. 왼쪽 축부터 차례대로 이어서 말씀드리겠습니다.",
+            "자료 12페이지에 보이는 첫 번째 항목입니다. 오늘 오전에 작성한 내용을 다 같이 한 번 보겠습니다.",
+        ] {
+            assert!(!needs_review(text, 12 * RATE), "{text}");
+        }
+        let header = "다 같이 자료 2페이지를 참고해 주세요. 이번 회의에서 공유할 중요한 내용이 몇 가지 더 남아 있습니다.";
+        assert!(!needs_review(header, 12 * RATE));
+        for risk in [
+            "서버를 재시작", "검색 서비스 제작", "백업은 하지 않기로 결정했습니다",
+            "다음 주까지 QA 팀에 전달", "6월 이후 제작", "서버 세 대당", "월 3,000만원",
+            "수수료 한 번만 납부", "CPU 85%", "대기 4분", "수진은 불참", "그로파너",
+            "명단을 6/8에 전달", "버전 3.5", "자료 12건", "14~16개", "기존안 보류",
+        ] {
+            let text = format!("{header} {risk}");
+            assert!(needs_review(&text, 12 * RATE), "{risk}");
+        }
+    }
 
     #[test]
     fn quantities_and_units_stay_reviewable_across_word_boundaries() {
