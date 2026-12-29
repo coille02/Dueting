@@ -1,0 +1,156 @@
+name: Publish Dueting preview 14
+on:
+  push:
+    branches: ['ci/release-v2.0.0-preview.14']
+    paths: ['.github/workflows/publish-preview-14.yml']
+permissions:
+  actions: read
+  contents: write
+concurrency: dueting-release-preview-14
+jobs:
+  publish:
+    if: github.repository == 'coille02/Dueting' && github.ref == 'refs/heads/ci/release-v2.0.0-preview.14'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      COMMIT: 'cc9af23ada4321f4607932ca59694e079b1c9e33'
+      TAG: 'v2.0.0-preview.14'
+      DMG: Dueting-2.0.0-arm64.dmg
+      LEGACY: Dueting-Rust-2.0.0-arm64.dmg
+      API: repos/coille02/Dueting
+    steps:
+      - name: Verify merged build 14 and both release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "$API/git/ref/heads/rust-mac" --jq '.object.sha')" = "$COMMIT"
+          gh api "$API/actions/runs/52548654667" | jq -e --arg sha "$COMMIT" '
+            .head_sha==$sha and .head_branch=="rust-mac" and .event=="push" and .path==".github/workflows/rust-mac.yml" and .conclusion=="success"'
+          gh api "$API/actions/artifacts/18157329316" | jq -e --arg sha "$COMMIT" '
+            .workflow_run.head_sha==$sha and .workflow_run.id==52548654667 and .expired==false and .name=="Dueting-Mac-arm64" and .digest=="sha256:27bbcdd4b2315a1bbd82477c5d976a9442e82de026de8580cf8b40102eb51591"'
+          gh api "$API/actions/artifacts/18157329316/zip" > build.zip
+          echo '27bbcdd4b2315a1bbd82477c5d976a9442e82de026de8580cf8b40102eb51591  build.zip' | sha256sum -c -
+          unzip -q build.zip "$DMG" SHA256SUMS.txt
+          echo 'ed5b40fa849b21451ef771de0f5b40aae6e07b405241a311ba5d2f9d853e05c7  SHA256SUMS.txt' | sha256sum -c -
+          echo '8901d8144087de63f8a819e0171ea6900a22cf1cd4d47f77a2f4c477725a51a1  Dueting-2.0.0-arm64.dmg' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          cp -- "$DMG" "$LEGACY"
+          sha256sum "$DMG" "$LEGACY" > SHA256SUMS.txt
+          cmp "$DMG" "$LEGACY"
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish verified assets on the merged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          **Dueting 2.0.0 빌드 14 · Apple Silicon · macOS 15 이상**
+
+          [Dueting-2.0.0-arm64.dmg 다운로드](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.14/Dueting-2.0.0-arm64.dmg) · [SHA256SUMS.txt](https://github.com/coille02/Dueting/releases/download/v2.0.0-preview.14/SHA256SUMS.txt) · [설치 안내](https://github.com/coille02/Dueting/blob/cc9af23ada4321f4607932ca59694e079b1c9e33/README.md)
+
+          ## 이번 빌드에서 달라진 점
+
+          - **결정과 후속 작업** · 원문에서 확인한 결정과 담당자·기한이 분명한 약속을 본문에 넣습니다. 앞뒤 발언의 조건과 철회를 대조하고 같은 작업의 중복을 줄였습니다.
+          - **검토 목록** · 담당자와 기한을 따로 확인하고, 빠진 요청이나 수치 제안을 표시합니다. 원음 재생 후보는 핵심어와 수치가 맞는 발언을 우선합니다.
+          - **전사 확인** · 동작이나 수치가 충돌한 구간은 초안 작성 요청에서 제외합니다. 원음을 듣고 해당 문장을 직접 확정한 뒤 다시 작성할 수 있습니다. 균형 모드는 긴 설명에서 불필요한 재전사를 줄입니다.
+          - **모델 자동 전환** · 설정에서 **회의록 초안 작성 시 모델 자동 전환**을 켜면 같은 모델로 한 번 재시도한 후에도 시간 초과나 서버 혼잡이 계속될 때 실패한 구간만 같은 서버의 다른 등록 모델로 보냅니다. DeepSeek 사용 시 GLM을 우선하며 선택 모델 포함 최대 4개를 순서대로 시도합니다. 서버별 기본값은 꺼짐입니다. 호출 한도 응답이 반복되면 중단합니다.
+
+          ## 설치와 확인
+
+          1. 위의 **Dueting-2.0.0-arm64.dmg** 한 개와 체크섬 파일을 같은 폴더에 받으세요. `Dueting-Rust-2.0.0-arm64.dmg`는 빌드 8·9의 업데이트 호환을 위한 동일한 파일입니다.
+          2. 아래 명령으로 파일을 확인하고 기존 앱을 종료한 뒤 새 Dueting.app을 응용 프로그램 폴더에 복사하세요. 실행 후 설정에서 빌드 번호가 14인지 확인하세요. 설치된 로컬 모델은 그대로 사용할 수 있습니다. 새 설치에는 [전사 모델](https://github.com/coille02/Dueting/releases/tag/models-koasr-nano-v1)이 별도로 필요합니다.
+
+          ```bash
+          grep '  Dueting-2\.0\.0-arm64\.dmg$' SHA256SUMS.txt | shasum -a 256 -c -
+          ```
+
+          이 미리보기는 임시 서명된 앱이며 Apple Developer ID 서명과 공증을 받지 않았습니다. 실제 마이크와 원격 참가자 음성, 회의록 생성 결과는 사용 환경에서 확인하세요.
+
+          [소스 코드](https://github.com/coille02/Dueting/commit/cc9af23ada4321f4607932ca59694e079b1c9e33) · [빌드 및 macOS 호환성 검사](https://github.com/coille02/Dueting/actions/runs/52548654667)
+          NOTES
+          gh api "$API/git/matching-refs/tags/$TAG" | jq -e --arg tag "refs/tags/$TAG" 'all(.[]; .ref != $tag)'
+          id=$(gh api "$API/releases?per_page=100" | jq -r --arg tag "$TAG" --arg sha "$COMMIT" '
+            .[] | select(.tag_name==$tag) |
+            if .draft and .target_commitish==$sha and .author.login=="github-actions[bot]"
+            then .id else error("Release exists") end')
+          if [[ -z "$id" ]]; then
+            id=$(gh api "$API/releases" -X POST -f tag_name="$TAG" -f target_commitish="$COMMIT" \
+              -f name='Dueting 2.0.0 · 빌드 14 · Apple Silicon 테스트판' -F body=@notes.md -F draft=true -F prerelease=true -f make_latest=false --jq '.id')
+          fi
+          [[ "$id" =~ ^[0-9]+$ ]]
+          for file in "$DMG" "$LEGACY" SHA256SUMS.txt; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if gh api "$API/releases/$id/assets" | jq -e --arg file "$file" --arg digest "$digest" \
+              'any(.[]; .name==$file and .state=="uploaded" and .digest==$digest)' >/dev/null; then
+              continue
+            fi
+            curl -q -fsS --connect-timeout 20 -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Content-Type: application/octet-stream' -X POST --upload-file "$file" -o /dev/null \
+              "https://uploads.github.com/$API/releases/$id/assets?name=$file"
+          done
+          gh api "$API/releases/$id/assets" > assets.json
+          jq -e 'length==3 and all(.[]; .state=="uploaded")' assets.json
+          diff -u <(sha256sum "$DMG" "$LEGACY" SHA256SUMS.txt | sort) \
+            <(jq -r '.[] | (.digest | ltrimstr("sha256:"))+"  "+.name' assets.json | sort)
+          test "$(gh api "$API/git/ref/heads/rust-mac" --jq '.object.sha')" = "$COMMIT"
+          gh api "$API/releases/$id" -X PATCH -F draft=false -F prerelease=true -f make_latest=false \
+            -f target_commitish="$COMMIT" -F body=@notes.md --jq '.html_url'
+          test "$(gh api "$API/git/ref/tags/$TAG" --jq '.object.sha')" = "$COMMIT"
+      - name: Verify all public downloads without authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir public
+          for file in "$DMG" "$LEGACY" SHA256SUMS.txt; do
+            curl -q --retry 5 --retry-all-errors -fsSL --proto '=https' --max-time 70 \
+              "https://github.com/coille02/Dueting/releases/download/$TAG/$file" -o "public/$file"
+            cmp "$file" "public/$file"
+          done
+          cd public
+          sha256sum -c SHA256SUMS.txt
+          sha256sum "$DMG" "$LEGACY" SHA256SUMS.txt
+
+  download:
+    name: Check updater from build ${{ matrix.build }}
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: 13
+            revision: 'e6c1955c0bc0d5244f3e690525bd009eeb52c825'
+          - build: 14
+            revision: 'cc9af23ada4321f4607932ca59694e079b1c9e33'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Download and checksum the public preview with the native updater
+        shell: bash
+        env:
+          DUETING_TEST_RELEASE: 'v2.0.0-preview.14'
+          EXPECTED_REVISION: ${{ matrix.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          if ! pkg-config --exists alsa; then
+            sudo apt-get update
+            sudo apt-get install -y libasound2-dev
+          fi
+          for retry in 1 2 3; do
+            if cargo test --manifest-path native/Cargo.toml --locked --bin Dueting \
+              update::tests::download_published_release -- --ignored --exact --nocapture \
+              | tee "$RUNNER_TEMP/updater.log" && grep -F "Verified $DUETING_TEST_RELEASE (" "$RUNNER_TEMP/updater.log"; then
+              exit 0
+            fi
+            if [ "$retry" -lt 3 ]; then sleep 15; fi
+          done
+          exit 1
