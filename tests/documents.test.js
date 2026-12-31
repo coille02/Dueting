@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
-const {render, minutesTemplate, template} = require('../ui/documents.js');
+const {render, minutesTemplate, template, partitionTasks} = require('../ui/documents.js');
 
 const session = {
   title: '운영 회의',
@@ -161,4 +161,32 @@ test('a named absentee has a separate optional row in the Jira overview', () => 
   const wiki = render({...session, minutes}, 'minutes', 'jira');
   assert.match(wiki, /\|참석자\|수진, 지호\|\n\|불참자\|민준\|/);
   assert.doesNotMatch(render(session, 'minutes', 'jira'), /불참자/);
+});
+
+test('pending commitments stay in local minutes and never become Jira extras or tasks', () => {
+  const local = '## 후속 작업 (확인 필요)\n- 자료 전달 〔근거 00:11:10〕 | 미기재 | 차주\n';
+  const complete = '## 후속 작업\n- 복구 안내 〔근거 00:54:49〕 | 운영팀 | 내일\n';
+  for (const content of [local + complete, complete + local, (local + complete).replaceAll('\n', '\r\n')]) {
+    const doc = {minutes:content};
+    assert.match(render(doc, 'minutes', 'md'), /자료 전달/);
+    const wiki = render(doc, 'minutes', 'jira');
+    assert.doesNotMatch(wiki, /확인 필요|자료 전달|차주|00:11:10/);
+    assert.match(wiki, /\|복구 안내 〔근거 00:54:49〕\|운영팀\|내일\|/);
+  }
+  assert.equal(render({minutes:local}, 'minutes','jira'), '');
+});
+
+test('a local heading keeps its child headings private until a sibling or parent', () => {
+  for (const heading of [
+    '## 후속 작업 (확인 필요)\n### 담당 미정', '##\t후속 작업 (확인 필요)',
+    '  ## 후속 작업 (확인 필요) ##', '### 후속 작업 (확인 필요)'
+  ]) {
+    const local = heading + '\n- 내부 자료 | 미기재 | 차주\n';
+    const doc = {minutes:local + '## 후속 작업\n- 공개 자료 | 운영팀 | 내일\n'};
+    assert.equal(partitionTasks(doc.minutes).hidden, true);
+    assert.ok(render(doc, 'minutes', 'md').includes(local));
+    assert.doesNotMatch(render(doc, 'minutes', 'jira'), /내부 자료|차주|확인 필요/);
+    assert.match(render(doc, 'minutes', 'jira'), /\|공개 자료\|운영팀\|내일\|/);
+    assert.equal(render({minutes:local}, 'minutes', 'jira'), '');
+  }
 });

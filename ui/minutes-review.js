@@ -49,9 +49,15 @@ const MinutesReview = (() => {
   const wordIndexes=new WeakMap();
   const common=new Set(['관련','대한','위한','논의','검토','내용','사항','필요','여부','확인',
     '진행','회의','요청','협의','예정','계획','작업','결과','대상','다음']);
-  const stem=/^(.{2,}?)(?:에서는|에게는|으로는|에서|에게|으로|까지|부터|했습니다|하였습니다|합니다|하기로|해야|하지|됩니다|됐습니다|되었습니다|입니다|은|는|이|가|을|를|에|의|와|과)$/u;
+  const stem=/^(.{2,}?)(?:에서는|에게는|으로는|에서|에게|으로|했습니다|하였습니다|하겠습니다|드리겠습니다|드릴게요|할게요|하자고|하는|해보고|했고|합니다|하기로|해야|하지|됩니다|됐습니다|되었습니다|입니다|은|는|이|가|을|를|에|의|와|과)$/u;
   function words(text) {
-    return ((text||'').toLowerCase().match(/[\p{L}\p{N}]+/gu)||[]).map(t=>t.replace(stem,'$1'));
+    // Match grounding.rs: fold names, but preserve case in units such as Gb and GB.
+    const normalized=(text||'').replace(/−/g,'-')
+      .replace(/([0-9])\s+(대|개|건|명|회|원|만원|억원|[kKmMgGtT]?[bB]|%)/g,'$1$2')
+      .replace(/(^|[^\p{L}\p{N}_])다음\s*주(?:(까지|부터)|에|는|로)?(?![\p{L}\p{N}_])/gu,'$1차주$2')
+      .replace(/[0-9][A-Za-z]+|[A-Z]+/g,t=>/^\d/.test(t)?t:t.toLowerCase());
+    const tokens=normalized.match(/[+-]?[0-9]+(?:[.,][0-9]+)*[\p{L}\p{N}%]*|[\p{L}\p{N}]+/gu)||[];
+    return tokens.map(t=>t==='따로'||t==='별도로'?'별도':t.replace(stem,'$1'));
   }
   function nearby(rows,quote,summary) {
     const phrase=words(quote);
@@ -93,11 +99,11 @@ const MinutesReview = (() => {
   function lineSources(item, line, index, rows, play, summary=false) {
     const times=stamps(line);
     if(times.length) {
-      sources(item,times.flatMap(stamp=>index.get(stamp)||[]),play);
+      for(const stamp of new Set(times))sources(item,index.get(stamp)||[],play);
       return;
     }
     const quote=line.split('〔',1)[0].trim();
-    sources(item,nearby(rows,quote,summary),play,true);
+    sources(item,nearby(rows,quote,summary||line.includes('〔원문 대조 필요〕')),play,true);
   }
   function showEvidence(host, markdown, index, rows, play) {
     const lines=[];

@@ -44,16 +44,32 @@
     }).join('\n').trim();
   }
 
+  // Match dueting_ai::partition_tasks. Nested headings belong to the
+  // enclosing private section until a sibling or parent heading appears.
+  function partitionTasks(notes) {
+    let depth = 0, hidden = false;
+    const lines = clean(notes).split('\n').filter(line => {
+      const heading = /^(#{1,6})\s+(.+)$/.exec(line.trim());
+      if (heading && (!depth || heading[1].length <= depth)) {
+        const local = /^후속\s*작업\s*\(\s*확인\s*필요\s*\)(?:\s+#+)?$/.test(heading[2]);
+        depth = local ? heading[1].length : 0;
+        if (local) hidden = true;
+      }
+      return !depth;
+    });
+    return {lines, hidden};
+  }
+
   function minutesDocument(session, title, jira) {
     const raw = typeof session.minutes === 'string' ? session.minutes : '';
-    const notes = clean(raw);
+    const lines = jira ? partitionTasks(raw).lines : clean(raw).split('\n');
     const sections = new Map(['회의 개요', '안건', '논의 내용', '결정 사항', '후속 작업'].map(k => [k, []]));
     const info = {일시: [], 참석자: [], 불참자: []};
     const extras = [];
     // Before the first heading, unstructured text belongs to the discussion.
     let current = sections.get('논의 내용');
     let inPreamble = true;
-    for (const line of notes.split('\n')) {
+    for (const line of lines) {
       const heading = /^#{1,3} +(.+)$/.exec(line.trim());
       if (heading) {
         inPreamble = false;
@@ -136,7 +152,7 @@
     return blocks.length === 1 ? '' : blocks.join('\n\n') + '\n';
   }
 
-  const docs = Object.freeze({minutesTemplate, template, render, coverage});
+  const docs = Object.freeze({minutesTemplate, template, render, coverage, partitionTasks});
   if (typeof window !== 'undefined') window.DuetingDocs = docs;
   if (typeof module !== 'undefined') module.exports = docs;
 })();

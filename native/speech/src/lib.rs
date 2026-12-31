@@ -65,14 +65,6 @@ impl Plan {
             models.get(1).is_some_and(|m| m.ready(root, cancel)),
         ]
     }
-
-    fn skip_second(&self, text: &str, samples: usize) -> bool {
-        match self {
-            Self::Fast(_) => true,
-            Self::Balanced(_) => !selection::needs_review(text, samples),
-            Self::Both(_) => false,
-        }
-    }
 }
 
 pub fn is_quality(value: &str) -> bool {
@@ -185,6 +177,7 @@ fn transcribe(
         .collect();
     let models = plan.models();
     let mut model_stats = Vec::with_capacity(models.len());
+    let mut reasons = std::collections::BTreeMap::<&'static str, usize>::new();
     let mut completed = 0;
     let mut received = false;
     let mut succeeded = false;
@@ -206,6 +199,13 @@ fn transcribe(
             "selected": n, "attempted": 0, "actual": 0, "missing": n, "skipped": rows.len() - n,
             "elapsedMs": null, "peakRssBytes": null,
         }));
+        if slot == 1 && matches!(plan, Plan::Balanced(_)) {
+            let fallback = n - reasons.values().sum::<usize>();
+            if fallback > 0 {
+                reasons.insert("fallback", fallback);
+            }
+            model_stats[slot]["selectionReasons"] = json!(reasons);
+        }
         if n == 0 {
             continue;
         }
@@ -269,10 +269,21 @@ fn transcribe(
                 rows[row]["coverageCheck"] = true.into();
             }
             if slot == 0 {
-                if matches!(plan, Plan::Balanced(_)) && review_term(text) {
-                    rows[row]["glossaryCheck"] = true.into();
-                } else if plan.skip_second(text, end - start) {
-                    rows[row]["bSkipped"] = Value::Bool(true);
+                match plan {
+                    Plan::Fast(_) => rows[row]["bSkipped"] = true.into(),
+                    Plan::Both(_) => {}
+                    Plan::Balanced(_) => {
+                        let glossary = review_term(text);
+                        if glossary {
+                            rows[row]["glossaryCheck"] = true.into();
+                        }
+                        let reason = selection::reason(text, end - start).or(glossary.then_some("glossary"));
+                        if let Some(reason) = reason {
+                            *reasons.entry(reason).or_default() += 1;
+                        } else {
+                            rows[row]["bSkipped"] = true.into();
+                        }
+                    }
                 }
             }
             let done = i + 1;
@@ -604,6 +615,7 @@ esac"#);
         let row = &result["rows"][0];
         assert_eq!(row["a"], "");
         assert_eq!(row["b"], "대체 전사");
+        assert_eq!(result["modelStats"][1]["selectionReasons"], json!({"fallback":1}));
         assert!(row.get("bSkipped").is_none());
         assert!(row.get("quietCheck").is_none());
         let events = events.borrow();
@@ -690,12 +702,41 @@ esac"#,
         assert!(rows[0].get("glossaryCheck").is_none());
         assert_eq!(rows[1]["glossaryCheck"], true);
         assert_eq!(rows[1]["b"], "우리 프로젝트 확인");
+        assert_eq!(result["modelStats"][1]["selectionReasons"], json!({"glossary":1}));
         let stats = &result["modelStats"];
         assert!(stats[0]["elapsedMs"].as_u64().unwrap() >= 40);
         assert_eq!(stats[1]["selected"], 1);
         assert_eq!(stats[1]["actual"], 1);
         assert_eq!(stats[1]["skipped"], 1);
         assert_eq!(stats[1]["missing"], 0);
+    }
+
+    #[test]
+    fn glossary_does_not_duplicate_primary_selection_reasons() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = Plan::Balanced([fixture("A"), fixture("B")]);
+        for model in plan.models() {
+            install(root.path(), model);
+        }
+        let wav = segments::audio(10, |i| if i / segments::RATE % 3 == 0 { 8 } else { 0 });
+        let child = sidecar::script(r#"
+case "$line" in
+    *'"engine":"a"'*)
+        echo '{"index":0,"text":"서버 재시작을 보류합니다"}'
+        echo '{"index":1,"text":"그로파너"}'
+        echo '{"index":2,"text":"네 네 네"}'
+        echo '{"index":3,"text":"우리 프로젝트"}' ;;
+    *'"engine":"b"'*)
+        for i in 0 1 2 3; do echo '{"index":'"$i"',"text":"대조"}'; done ;;
+esac"#);
+        let result = transcribe(
+            &json!({"wav":wav.path()}), root.path(), &plan, &child,
+            &AtomicBool::new(false), &|e| assert_ne!(e["type"], "warning"), &|_| true,
+        ).unwrap();
+        let b = &result["modelStats"][1];
+        assert_eq!(b["attempted"], 4);
+        assert_eq!(b["selectionReasons"], json!({"term":1, "glossary":1, "repeat":1, "action":1}));
+        assert!(result["rows"].as_array().unwrap().iter().all(|row| row["glossaryCheck"] == true));
     }
 
     #[test]
@@ -746,6 +787,7 @@ esac"#,
         assert_eq!(b["status"], "ok");
         assert_eq!(b["selected"], 2);
         assert_eq!(b["attempted"], 2);
+        assert_eq!(b["selectionReasons"], json!({"noSpeech":1,"fallback":1}));
         assert_eq!(b["actual"], 1);
         assert_eq!(b["missing"], 1);
         assert_eq!(b["skipped"], 1);
@@ -793,6 +835,11 @@ esac"#);
             .unwrap();
             let rows = result["rows"].as_array().unwrap();
             assert_eq!(rows.len(), 4);
+            if matches!(plan, Plan::Balanced(_)) {
+                assert_eq!(result["modelStats"][1]["selectionReasons"], json!({"number":1,"noSpeech":1}));
+            } else {
+                assert!(result["modelStats"][1]["selectionReasons"].is_null());
+            }
             for (i, expected) in expected_b.iter().enumerate() {
                 assert_eq!(rows[i]["id"], i);
                 assert_eq!(rows[i]["start"], [0.0, 2.76, 5.76, 8.76][i]);
@@ -927,6 +974,7 @@ esac"#);
         assert_eq!(row["a"], "회의 내용을 정리하겠습니다");
         assert_eq!(row["a"], row["b"]);
         assert_eq!(row["coverageCheck"], true);
+        assert_eq!(result["modelStats"][1]["selectionReasons"], json!({"sparse":1}));
         assert!(row.get("bSkipped").is_none());
     }
 

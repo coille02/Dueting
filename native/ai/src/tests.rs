@@ -3,6 +3,8 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 mod meeting_facts;
+mod meeting_regression;
+mod followups;
 
 const KEY: &str = "example-only-test";
 fn request(job: &str) -> Value {

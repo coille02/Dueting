@@ -41,6 +41,26 @@ const AsrPanel = (() => {
       <button class="small" data-go="reveal">녹음 폴더</button></div>`;
   }
 
+  function selectionReport(model) {
+    const counts = model?.selectionReasons;
+    if (!counts || doc.quality !== 'koasr_balanced') return '';
+    const {selected, skipped, attempted} = model;
+    if (![selected, skipped, attempted].every(n => Number.isSafeInteger(n) && n >= 0)
+        || attempted > selected || selected + skipped === 0) return '';
+    const total = selected + skipped;
+    const reasons = {
+      action: '동작·결정·담당', number: '수치·단위', term: '용어·약어', glossary: '용어집 추가',
+      noSpeech: '빈 전사', sparse: '짧거나 깨진 전사', repeat: '반복', fallback: '주 모델 중단·미실행'
+    };
+    const labels = Object.entries(reasons)
+      .filter(([key]) => Number.isSafeInteger(counts[key]) && counts[key] > 0)
+      .map(([key, label]) => `${label} ${counts[key]}`);
+    const ratio = (100 * attempted / total).toFixed(1);
+    return `<p><b>Qwen 처리 ${attempted}/${total}구간 (${ratio}%)</b> · 대조 대상 ${selected}구간</p>
+      ${labels.length ? `<p>선정 사유 (구간당 1개) · ${labels.join(' · ')}</p>` : ''}
+      ${Number.isSafeInteger(counts.glossary) && counts.glossary > 0 ? '<small>용어집 추가는 다른 사유 없이 용어집 일치로 선정한 구간입니다.</small>' : ''}`;
+  }
+
   function header(legacy, raw) {
     const stats = doc.asrStats;
     const sources = raw ? '' : sourcePicker();
@@ -62,6 +82,7 @@ const AsrPanel = (() => {
     return `<details class="asrReport"><summary>전사 ${duration(stats.elapsedMs)}${mode} · 모델별 통계</summary>
       <div><table><thead><tr><th>모델</th><th>시간</th><th>최대 RSS</th><th>대상</th><th>인식</th><th>빈 결과</th><th>제외</th></tr></thead>
       <tbody>${models}</tbody></table></div>
+      ${selectionReport(stats.models[1])}
       ${checks.length ? `<p>${checks.join(' · ')}</p>` : ''}
       <small>모델별 시간에는 로딩이 포함됩니다. 최대 RSS는 전사 프로세스의 메모리 사용량입니다. 빈 결과에는 무음과 실행 실패도 포함될 수 있습니다.</small>
     </details>` + sources;

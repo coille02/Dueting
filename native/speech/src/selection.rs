@@ -17,77 +17,95 @@ pub(super) fn sparse(text: &str, samples: usize) -> bool {
     }
 }
 
-pub(super) fn needs_review(text: &str, samples: usize) -> bool {
-    if !text.chars().any(char::is_alphanumeric)
-        || sparse(text, samples)
-        || text.contains(['%', '℃', '°', '�'])
-    {
-        return true;
+pub(super) fn reason(text: &str, samples: usize) -> Option<&'static str> {
+    if !text.chars().any(char::is_alphanumeric) {
+        return Some("noSpeech");
     }
-
-    // A hit requests a second reading, never a text substitution.
+    if sparse(text, samples) || text.contains('�') {
+        return Some("sparse");
+    }
     let mut compact: String = text.split_whitespace().collect();
     compact.make_ascii_lowercase();
     let has = |cues: &[&str]| cues.iter().any(|s| compact.contains(s));
     if has(&[
         "참석", "불참", "담당자", "코치", "플랫폼실", "플랫폼팀", "인프라팀",
         "승인", "거절", "반려", "보류", "취소", "철회", "불가", "금지", "허용", "차단",
+        "삭제", "폐기", "중단", "중지", "복원", "종료하겠", "종료하기로",
         "제외합", "제외하", "미룹", "미루겠", "정정합", "롤백", "재배포", "재시작", "재기동",
-        "서비스제작", "서비스를제작", "서버제작", "서버를제작", "대당", "건당", "개당", "단가",
-        "미완료", "미적용", "미확정", "않았", "않습", "아닙", "아니었", "지않", "지못", "안했", "안합", "안됩", "안돼",
-        "지마세요", "할수없", "부결", "미배포", "불일치",
-        "퍼센트", "프로포인트", "베이시스포인트", "기가비트", "테라바이트", "기가바이트", "메가바이트",
+        "재시동", "재실행", "재설치", "가결", "확정", "미완료", "미적용", "않았", "않습", "아닙", "아니었",
+        "지않", "지못", "안했", "안합", "안됩", "안돼", "지마세요", "할수없", "부결", "미배포", "불일치",
+    ]) || (has(&["제작", "재작"]) && has(&[
+        "서비스", "서버", "노드", "프로세스", "데몬", "인스턴스", "파드", "클러스터",
+        "업그레이드", "업데이트", "배포", "패치", "점검",
+    ])) || (has(&["차주", "다음주", "이번주", "내주"]) && has(&["테스트", "발급", "전달", "배포", "보고"]))
+        || (has(&["서비스", "서버", "노드", "배포", "패치", "업그레이드", "인스턴스", "파드",
+                 "데몬", "프로세스", "클러스터", "db", "데이터베이스"])
+            && has(&["완료", "복구", "종료", "기동", "가동", "예정"]))
+    {
+        return Some("action");
+    }
+    if text.contains(['%', '℃', '°']) || has(&[
+        "대당", "건당", "개당", "단가", "퍼센트", "프로포인트", "베이시스포인트",
+        "기가비트", "테라바이트", "기가바이트", "메가바이트",
+    ]) {
+        return Some("number");
+    }
+    let presentation = has(&["그림", "화면", "슬라이드", "페이지", "설명", "기본구조", "대시보드", "예제"]);
+    let overview = (samples >= LONG_SPAN
+        || (presentation && samples >= 5 * RATE && compact.chars().count() >= 18))
+        && !has(&[
+            "?", "？", "견적", "기한", "담당", "납부", "수수료", "계약", "까지", "변경", "요청",
+            "결정", "배포", "발급", "조치", "비용", "마감", "금액", "약속", "예정", "전달",
+            "차주", "내주", "이번주", "다음주", "보고하", "테스트", "검토", "증설", "장애", "복구",
+        ]);
+    let mut term = has(&[
         "케이와이씨", "에이엠엘", "에프디에스", "알비에이씨", "에이피아이",
-        "오픈서치", "오픈써치", "오픈스택", "그라파나", "그로파너", "쿠버네티스", "프로메테우스",
-        "오픈search", "open서치",
+        "오픈써치", "그로파너", "오픈search", "open서치",
     ]) || (has(&["피지", "피쥐"]) && has(&["가맹점", "정산", "매입", "대행"]))
         || (has(&["세프", "쎄프"]) && has(&["스토리지", "클러스터", "디스크", "오브젝트", "오에스디", "osd"]))
         || (has(&["카프카", "kafka"]) && has(&[
             "컨슈머", "프로듀서", "브로커", "파티션", "토픽", "consumer", "producer", "broker", "partition", "topic",
         ]))
-    {
-        return true;
-    }
-
-    // A familiar, correctly spelled term or page reference alone is weak
-    // evidence in a long, fluent explanation. Never skip on a quota.
-    let overview = samples >= LONG_SPAN && !has(&[
-        "?", "？", "견적", "기한", "담당", "납부", "수수료", "계약", "까지", "변경", "요청",
-        "결정", "배포", "발급", "조치", "비용", "마감", "금액", "약속", "예정", "전달",
-    ]);
-    if !overview && has(&["grafana", "kubernetes", "opensearch", "openstack", "prometheus"]) {
-        return true;
-    }
+        || (!overview && has(&["grafana", "kubernetes", "opensearch", "openstack", "prometheus"]))
+        || ["오픈서치", "오픈스택", "그라파나", "쿠버네티스", "프로메테우스"]
+            .iter().any(|name| compact.contains(name) && !(overview && text.contains(name)));
     let mut words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
     let mut previous = "";
     let mut repeats = 0;
     while let Some(word) = words.next() {
         let next = words.peek().copied().unwrap_or_default();
         repeats = if word == previous { repeats + 1 } else { 1 };
-        if repeats >= 3
-            || (word.len() >= 2 && word.chars().all(|c| c.is_ascii_alphabetic())
-                && next.starts_with(['팀', '실', '님']))
-            || (word.chars().any(char::is_numeric) && !(overview && page_ref(previous, word)))
-            || (word.chars().filter(char::is_ascii_uppercase).count() >= 2
-                && !(overview && familiar_term(word)))
-            || technical_pronunciation(word)
+        if repeats >= 3 {
+            return Some("repeat");
+        }
+        if (word.len() >= 2 && word.chars().all(|c| c.is_ascii_alphabetic())
+            && next.starts_with(['팀', '실', '님']))
+            || (word == "수" && next.starts_with("없"))
+        {
+            return Some("action");
+        }
+        if (word.chars().any(char::is_numeric) && !(overview && page_ref(previous, word)))
             || matches!(word, "ms" | "kg" | "km" | "kW")
             || word.rsplit_once("bps").is_some_and(|(_, s)| counter_ending(s))
-            || (word == "수" && next.starts_with("없"))
             || (spoken_count(previous, word, next)
                 && !(overview && aside(word, next, words.clone().nth(1).unwrap_or_default())))
         {
-            return true;
+            return Some("number");
         }
+        term |= (word.chars().filter(char::is_ascii_uppercase).count() >= 2 || technical_pronunciation(word))
+            && !(overview && familiar_term(word));
         previous = word;
     }
-    false
+    term.then_some("term")
 }
 
 fn familiar_term(word: &str) -> bool {
-    ["DB", "API", "HTTP", "HTTPS", "UI", "URL", "SQL", "JSON", "PDF", "OpenSearch", "OpenStack"]
+    ["DB", "API", "HTTP", "HTTPS", "UI", "URL", "SQL", "JSON", "PDF", "OpenSearch", "OpenStack",
+        "CPU", "GPU", "DNS", "IDC", "OS", "IP", "TCP", "UDP", "SSD", "HDD", "OSD",
+        "오픈서치", "오픈스택", "그라파나", "쿠버네티스", "프로메테우스"]
         .iter()
-        .any(|term| word.strip_prefix(*term).is_some_and(counter_ending))
+        .any(|term| word.strip_prefix(*term)
+            .is_some_and(|s| counter_ending(s) || matches!(s, "와" | "과" | "에서의" | "에도")))
 }
 
 fn page_ref(previous: &str, word: &str) -> bool {
@@ -98,14 +116,17 @@ fn page_ref(previous: &str, word: &str) -> bool {
     ["페이지", "쪽", "번째"].iter().any(|s| suffix.strip_prefix(*s)
         .is_some_and(|tail| counter_ending(tail) || matches!(tail, "에도" | "에서부터")))
         || (matches!(previous, "그림" | "슬라이드" | "페이지" | "도표")
-            && matches!(suffix, "에서" | "에" | "의" | "에도"))
+            && matches!(suffix, "에서" | "에" | "의" | "에도" | "번" | "번의"))
 }
 
 fn aside(word: &str, next: &str, after: &str) -> bool {
-    let look = |s: &str| s.starts_with("보겠") || s.starts_with("살펴보");
+    let look = |s: &str| s.starts_with("보겠") || s.starts_with("살펴보")
+        || s.starts_with("설명드") || s.starts_with("말씀드") || s.starts_with("보도록");
     (word == "한" && next == "번" && look(after))
         || (word == "한번" && look(next))
         || next == "번째" || word.ends_with("번째")
+        || (word == "한" && ["개발", "도메인", "개념", "시스템", "명령", "주제"]
+            .iter().any(|prefix| next.starts_with(prefix)))
 }
 
 // Match the initial consonants of long, distinctive technical names.
@@ -202,6 +223,53 @@ fn spoken_count(previous: &str, word: &str, next: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn needs_review(text: &str, samples: usize) -> bool {
+        reason(text, samples).is_some()
+    }
+
+    #[test]
+    fn routine_explanations_do_not_request_extra_decoding() {
+        for text in [
+            "왼쪽은 오픈서치에서 로그를 조회하는 화면이고 오른쪽은 그라파나 대시보드입니다.",
+            "다음으로 CPU와 GPU의 기본 구조를 한 번 설명드리겠습니다.",
+            "이 그림은 쿠버네티스의 내부 구조와 DNS 조회 과정을 간단하게 표현한 것입니다.",
+            "지금 보이는 건 슬라이드 3의 API 연결 화면입니다.",
+            "다음은 한 개발자가 한 도메인에서 사용할 수 있는 도구에 대한 설명입니다.",
+            "먼저 화면에 나온 예제를 한 번 살펴보도록 하겠습니다.",
+        ] {
+            assert!(!needs_review(text, 7 * RATE), "{text}");
+        }
+    }
+
+    #[test]
+    fn operations_and_numbers_still_win_in_technical_explanations() {
+        let context = "이 화면에는 쿠버네티스의 기본 구성과 API 연결 흐름을 나타내는 그림이 있습니다.";
+        for text in [
+            "정기 점검 전까지 데몬은 제작해 둔 상태입니다.",
+            "선행 작업으로 프로세스를 재작했습니다.",
+            "노드는 재기동했고 실제 배포는 아직 하지 않았습니다.",
+            "차주에 테스트를 진행하겠습니다.",
+            "업그레이드 이후 복구 작업을 하겠습니다.",
+            "주문 시스템에 한 대씩 더 붙일 겁니다.",
+            "방금 본 화면과 달리 GPU는 열두 개가 필요합니다.",
+            "그로파너에서 봤던 내용입니다.",
+            "이건 쿠버네티즈의 기본 구성입니다.",
+            "스토리지 한 개당 가격입니다.",
+            "화면 3페이지에 적힌 운영 비용은 4천만원입니다.",
+            "서비스를 한 번 중지한 뒤 다시 가동합니다.",
+            "시스템 재시작은 일단 하지 마세요.",
+            "차주까지 발급 후 전달하겠습니다.",
+            "작업을 확정했습니다.",
+            "오픈서치 재설치를 진행합니다.",
+            "노드를 삭제하겠습니다.",
+            "한 대만 올립니다.",
+            "장비를 열두 대 확보합니다.",
+            "대당 단가를 확인했습니다.",
+        ] {
+            assert!(needs_review(&format!("{context} {text}"), 12 * RATE), "{text}");
+        }
+    }
+
     #[test]
     fn fluent_overviews_need_more_than_a_slide_number_or_familiar_acronym() {
         for text in [
@@ -269,6 +337,18 @@ mod tests {
             "이런 상태라면 다시 확인하자", "그런 하나의 사례", "일일이 설명합니다",
         ] {
             assert!(!needs_review(text, 2 * RATE), "{text}");
+        }
+    }
+
+    #[test]
+    fn operational_changes_still_need_review_during_a_presentation() {
+        for text in [
+            "이 화면에서 운영 중인 쿠버네티스 클러스터를 삭제하겠습니다.",
+            "화면을 확인한 뒤 운영 DB를 삭제하겠습니다.",
+            "이 화면의 결제 데몬과 프로세스를 모두 중지하겠습니다.",
+            "이 화면에서 운영 중인 쿠버네티스 클러스터를 중지하겠습니다.",
+        ] {
+            assert_eq!(reason(text, 7 * RATE), Some("action"), "{text}");
         }
     }
 

@@ -116,15 +116,20 @@ where
         } else {
             payload.take()
         };
-        let result = interruptible(cancel, send(body)).await?;
+        let result = interruptible(cancel, send(body)).await;
         if session.minutes {
-            eprintln!(
-                "minutes attempt={attempt} elapsed_ms={} ok={}",
-                start.elapsed().as_millis(),
-                result.is_ok()
-            );
+            let outcome = match &result {
+                Ok(Ok(_)) => "ok",
+                Ok(Err(Failure::Retry(RetryCause::Timeout, _))) => "timeout",
+                Ok(Err(Failure::Retry(RetryCause::RateLimit, _))) => "limit",
+                Ok(Err(Failure::Retry(RetryCause::Overloaded, _))) => "busy",
+                Ok(Err(Failure::Stop(_))) => "error",
+                Err(_) => "cancelled",
+            };
+            emit(json!({"type":"minutesAttempt","attempt":attempt,"model":model,
+                        "elapsedMs":start.elapsed().as_millis(),"outcome":outcome}));
         }
-        let (cause, delay) = match result {
+        let (cause, delay) = match result? {
             Err(Failure::Retry(cause, delay)) if session.minutes => (cause, delay),
             Err(Failure::Retry(cause, _)) => return Err(cause.message()),
             Err(Failure::Stop(reason)) => return Err(reason),

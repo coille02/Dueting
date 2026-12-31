@@ -72,8 +72,11 @@ pub(crate) fn suspect_measurement(text: &str) -> bool {
 pub(crate) fn suspect_operations(text: &str) -> bool {
     static UNLIKELY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?:서비스|서버|데몬|인스턴스|프로세스|파드)(?:를|을|가|는|은|이)?\s*(?:제작|재작)\s*(?:후|하고|한\s*뒤|부터|을\s*해|합니다|$)|",
-            r"(?:업그레이드|패치|점검|배포)[^.!?\n]{0,24}(?:월|달|일|주|분기)\s*(?:이후|부터|에|로)?\s*제작(?:입니다|으로|된|$)"
+            r"(?:서비스|서버|데몬|인스턴스|프로세스|파드|노드|클러스터)(?:를|을|가|는|은|이)?\s*",
+            r"(?:(?:이미|미리|먼저|일단)\s*)?[제재]작(?:은|을|이|만|도)?\s*",
+            r"(?:후|했|해|하(?:고|기로|겠|는|자|며)|할|한|부터|완료|끝|됐|합니다|[.,。]|$)|",
+            r"(?:업그레이드|업데이트|패치|점검|배포)[^.!?\n]{0,24}(?:월|달|일|주|분기)\s*",
+            r"(?:이후|부터|에|로)?\s*[제재]작(?:입니다|으로|된|이에요|이고|[.,。]|$)"
         )).unwrap()
     });
     (text.contains("제작") || text.contains("재작")) && UNLIKELY.is_match(text.trim_end_matches(['.', '。']))
@@ -82,8 +85,9 @@ pub(crate) fn suspect_operations(text: &str) -> bool {
 fn conflicting_actions_or_costs(a: &str, b: &str) -> bool {
     static ACTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?:미|불)?(?:재시작|재기동|재배포|시작|배포|취소|철회|보류|승인|반려|부결|가결|확정)",
-            r"(?:(?:하|되)지(?:않|못)|안(?:했|합|해|된|됩))?",
+            r"(?:미|불)?(?:재시작|재기동|재시동|재배포|재실행|시작|배포|중지|중단|종료|재개|롤백|복구|복원|",
+            r"취소|철회|보류|승인|반려|부결|가결|확정|완료|예정|재설치|삭제)",
+            r"(?:[을를이가은는도]?(?:(?:하|되)지(?:않|못|마)|(?:안|못)(?:했|합|해|된|돼|됐|됩)))?",
         )).unwrap()
     });
     static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
@@ -92,15 +96,16 @@ fn conflicting_actions_or_costs(a: &str, b: &str) -> bool {
     static COST: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:[0-9십백천만억조]|[영공일이삼사오육칠팔구]{2,})(?:원|달러)|[₩$]\d").unwrap()
     });
-    let left: String = a.split_whitespace().collect();
-    let right: String = b.split_whitespace().collect();
+    let compact = |text: &str| text.split_whitespace().filter(|word| *word != "이미").collect::<String>();
+    let left = compact(a);
+    let right = compact(b);
     let differs = |pattern: &Regex| {
         pattern.find_iter(&left).map(|m| m.as_str())
             .ne(pattern.find_iter(&right).map(|m| m.as_str()))
     };
     let substituted = |x: &str, y: &str| {
-        x.contains("제작") && !y.contains("제작")
-            && ["재시작", "예정"].iter().any(|op| y.contains(op) && !x.contains(op))
+        ["제작", "재작"].iter().any(|word| x.contains(word) && !y.contains(word))
+            && ["재시작", "재기동", "재시동", "예정"].iter().any(|op| y.contains(op) && !x.contains(op))
     };
     substituted(&left, &right) || substituted(&right, &left)
         || (ACTION.is_match(&left) && ACTION.is_match(&right) && differs(&ACTION))
@@ -297,6 +302,12 @@ pub fn compare(rows: &[Value]) -> Vec<Value> {
     rows.iter().map(|row| evaluate(row).0).collect()
 }
 
+/// Recheck stored A/B readings from older builds without replacing the selected transcript.
+pub fn needs_listening(row: &Value) -> bool {
+    row["status"] != "manual"
+        && (row["meaningCheck"] == true || evaluate(row).0["meaningCheck"] == true)
+}
+
 /// Relevant hints must come only from rows eligible for the next review.
 pub fn review_context(rows: &[Value], key: &str) -> String {
     let mut text = String::new();
@@ -472,6 +483,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completed_prerequisite_disputes_require_playback_before_drafting() {
+        for (a, b) in [
+            ("데몬을 제작해 두었고 점검 후에 진행합니다.", "데몬을 재기동해 두었고 점검 후에 진행합니다."),
+            ("프로세스 재작은 끝났습니다.", "프로세스 재시작은 끝났습니다."),
+            ("배포 보류 전에 서버를 재기동했습니다.", "배포 보류 전에 서버를 중지했습니다."),
+            ("패치는 이미 완료했습니다.", "패치는 다음 주 예정입니다."),
+            ("서버 복구가 완료됐습니다.", "서버 복구가 미완료됐습니다."),
+            ("인스턴스를 재시작했습니다.", "인스턴스를 재시작하지 않았습니다."),
+            ("서버 재시작을 했습니다.", "서버 재시작을 안 했습니다."),
+            ("백업 서버 복구가 됐습니다.", "백업 서버 복구가 안 됐습니다."),
+            ("패치를 완료했습니다.", "패치를 완료하지 못했습니다."),
+            ("서비스 종료까지 완료했습니다.", "서비스 재시작까지 완료했습니다."),
+        ] {
+            let row = json!({"a": a, "b": b, "start": 3246.0});
+            assert!(needs_listening(&row), "{a}");
+            let checked = compare(&[row]);
+            assert_eq!(checked[0]["meaningCheck"], true, "{a}");
+            assert_eq!(checked[0]["status"], "check");
+            assert_eq!(checked[0]["text"], a);
+            assert!(review_context(&checked, "").is_empty());
+        }
+    }
+
+    #[test]
+    fn old_sessions_recheck_disputes_without_rewriting_or_overriding_manual_choices() {
+        let mut row = json!({"a":"배포를 완료했습니다.", "b":"배포 예정입니다.",
+            "status":"check", "text":"배포를 완료했습니다."});
+        assert!(needs_listening(&row));
+        assert_eq!(row["text"], "배포를 완료했습니다.");
+        row["status"] = "manual".into();
+        assert!(!needs_listening(&row));
+        assert!(needs_listening(&json!({"text":"직전 결과", "meaningCheck":true})));
+        assert!(!needs_listening(&json!({"a":"자료입니다", "b":"자료입니다."})));
+    }
+
+    #[test]
     fn operation_and_quantity_conflicts_stay_local_until_confirmed() {
         for (a, b) in [
             ("검색 서비스 제작 후 배포", "검색 서비스 재시작 후 배포"),
@@ -504,6 +551,8 @@ mod tests {
             ("한 번 승인", "일단 승인"),
             ("예산 1,000원", "예산 1000원"),
             ("직원 합계", "직원 규모"),
+            ("서버 복구는 이미 완료했습니다.", "서버 복구는 완료했습니다."),
+            ("서비스 소개 영상을 제작했습니다.", "서비스 소개 영상을 만들었습니다."),
         ] {
             let row = evaluate(&json!({"a":a, "b":b})).0;
             assert!(row.get("meaningCheck").is_none(), "{a}");
@@ -512,7 +561,11 @@ mod tests {
 
     #[test]
     fn implausible_service_actions_require_listening_even_without_disagreement() {
-        for text in ["사전 조치로 검색 서비스 제작 후 배포", "업그레이드는 6월 이후 제작입니다"] {
+        for text in [
+            "사전 조치로 검색 서비스 제작 후 배포", "업그레이드는 6월 이후 제작입니다",
+            "선행 조치로 인스턴스를 제작해 놨고요", "업데이트는 다음 달 이후 제작이에요.",
+            "데몬은 이미 재작했습니다.", "서비스 제작은 완료했지만 다음 작업은 보류입니다.",
+        ] {
             for b in [text, ""] {
                 let row = json!({"a":text, "b":b, "bSkipped":b.is_empty()});
                 let mut checked = compare(&[row]).pop().unwrap();
@@ -527,7 +580,11 @@ mod tests {
                 assert!(kept.get("meaningCheck").is_none());
             }
         }
-        for text in ["홍보 영상 제작", "서비스 소개 자료 제작 예정", "다음 달 이후 제작합니다", "서버 재시작 후 요청 배포"] {
+        for text in [
+            "홍보 영상 제작", "서비스 소개 자료 제작 예정", "다음 달 이후 제작합니다",
+            "서버 재시작 후 요청 배포", "서버 제작사 확인", "서비스 제작 비용을 검토합니다.",
+            "배포 직후 서버 교육 영상을 제작했습니다.", "파드 제작자는 담당자입니다.",
+        ] {
             let row = json!({"a":text,"b":text});
             assert_eq!(evaluate(&row).0["status"], "match", "{text}");
         }

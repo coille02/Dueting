@@ -56,3 +56,62 @@ def check_summary_links(page):
     assert revised in cards.nth(1).inner_text()
     assert rows[2]["text"] in cards.nth(2).inner_text()
     assert not errors, errors
+
+    rows = [dict(id=i, start=start, end=start+5, a=t, b="", bSkipped=True, text=t, status="solo")
+            for i, (start, t) in enumerate([
+                (670, "전달팀에서 다음 주에 인증서 발급을 테스트하겠습니다."),
+                (2310, "북부 서버 56대 증설을 재검토하자고 제안했습니다."),
+                (2450, "북부 서버 0.55대 증설을 재검토하자고 제안했습니다."),
+                (2709, "북부 서버 55대를 증설하는 방안을 재검토하자고 제안했습니다."),
+                (3000, "남부 서버 55대를 증설하는 방안을 재검토하자고 제안했습니다."),
+                (3289, "진행 상황은 따로 보고드리겠습니다."),
+                (3300, "담당은 운영팀입니다."),
+                (3310, "파일 전송 한도 1 Gb"),
+                (3320, "서버 사용률 변화 −5%"),
+                (3330, "차주부터 인증서를 발급하겠습니다."),
+                (3340, "백업 용량 1 GB"),
+                (3350, "다음 주까지 패치 적용"),
+            ])]
+    notes = ("## 논의 내용\n- 차주 인증서 발급 테스트\n- 북부 서버 55 대 증설 재검토 제안\n"
+             "- 북부 서버 150대 증설 재검토 제안\n- 북부 서버 55건 증설 재검토 제안\n"
+             "- 진행 상황 별도 보고\n- 북부 서버 55대 철회\n"
+             "## 후속 작업 (확인 필요)\n"
+             "- 진행 상황은 따로 보고드리겠습니다 〔근거 00:54:49〕 〔근거 00:55:00〕 | 운영팀 | 미기재\n"
+             "- 테스트 인증서 발급 차주 〔원문 대조 필요〕 | 미기재 | 미기재")
+    page.click("[data-go=leaveMinutes]")
+    page.click("#discardNotes [data-go=discardMinutes]")
+    doc = dict(doc, id="sources15", minutes=notes, rows=rows, duration=3355)
+    page.evaluate("e => window.emit(e)", dict(type="state", session=doc, history=[doc], sourceVersion="c", minutesStale=False))
+    page.click("[data-go=minutes]")
+    hint.locator("summary").click()
+    assert cards.count() == 8, hint.inner_text()
+    for i, start in [(0, 670), (1, 2709), (4, 3289), (7, 670)]:
+        button = cards.nth(i).locator("button")
+        assert button.count() == 1, cards.nth(i).inner_text()
+        assert "후보" in button.inner_text()
+        button.click()
+        assert page.evaluate("commands.at(-1)") == dict(action="play", start=start, end=start+5)
+    stamps = cards.nth(6).locator("button")
+    assert stamps.count() == 2
+    for pos, start in enumerate([3289, 3300]):
+        button = stamps.nth(pos)
+        assert "후보" not in button.inner_text()
+        button.click()
+        assert page.evaluate("commands.at(-1)") == dict(action="play", start=start, end=start+5)
+    for i in [2, 3, 5]:
+        assert not cards.nth(i).locator("button").count(), cards.nth(i).inner_text()
+    assert not errors, errors
+
+    page.fill("#documentText", "## 논의 내용\n- 파일 전송 한도 1GB\n- 서버 사용률 변화 5 %"
+              "\n- 서버 사용률 변화 +5%\n- 다음주까지 인증서 발급\n- 차주부터 패치 적용"
+              "\n- 파일 전송 한도 1Gb\n- 서버 사용률 변화 -5 %\n- 다음 주부터 인증서 발급"
+              "\n- 백업 용량 1GB\n- 차주까지 패치 적용")
+    assert cards.count() == 10, hint.inner_text()
+    for i in range(5):
+        assert not cards.nth(i).locator("button").count(), cards.nth(i).inner_text()
+    for i, start in enumerate([3310, 3320, 3330, 3340, 3350], 5):
+        button = cards.nth(i).locator("button")
+        assert button.count() == 1, cards.nth(i).inner_text()
+        button.click()
+        assert page.evaluate("commands.at(-1)") == dict(action="play", start=start, end=start+5)
+    assert not errors, errors

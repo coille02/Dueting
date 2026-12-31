@@ -385,12 +385,12 @@ window.receive=function receive(e){
  switch(e.type){
    case 'prefs':opts=e.opts;ready=e.ready;hasKey=e.keySource;renderPrefs();Publishing.prefs(e.jira);break;
    case 'modelList':ModelList.fetched(e.ids);break;
-   case 'draft':case 'minutesCancelled':case 'minutesError':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
+   case 'minutesRun':case 'draft':case 'minutesCancelled':case 'minutesError':case 'minutesSaved':case 'published':case 'jiraConfigured':Publishing.event(e);break;
    case 'state':{
      const same=doc.id===e.session.id&&doc.quality===e.session.quality;historyList=e.history;doc=e.session;rec=false;
      renderDoc(!same);Publishing.event(e);break;
    }
-   case 'busy':busy(e.job);break;
+   case 'busy':busy(e.job);if(!e.job)Publishing.ready();break;
    case 'minutesRetry':{
      const label=e.waitMs?e.reason:e.switching?'모델 전환 · 응답 대기 중':'사내 모델 응답 대기 중 · 재시도 1/1';
      const model=e.waitMs&&e.switching?'다음 모델 · '+e.model:e.model;

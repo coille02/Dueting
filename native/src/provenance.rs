@@ -1,6 +1,7 @@
 //! The native boundary rebuilds quick posts from saved content. A preview
 //! may be edited, but still requires the same session revision and a native prompt.
 use super::*;
+use dueting_ai::{local_task_title, partition_tasks};
 
 fn unresolved(notes: &str, rows: &[Value]) -> bool {
     if notes.contains("〔원문 대조 필요〕") {
@@ -65,6 +66,20 @@ pub(crate) fn check_publish(doc: &Value, m: &Value) -> Res<String> {
     }
     if kind == "minutes" && unresolved(s(doc, "minutes"), rows) {
         warnings.push("원문 대조 필요");
+    }
+    if kind == "minutes" {
+        if clean(s(m, "description")).lines().any(|line| {
+            line.trim().split_once(char::is_whitespace).is_some_and(|(prefix, name)| {
+                matches!(prefix, "h1." | "h2." | "h3." | "h4." | "h5." | "h6."
+                    | "#" | "##" | "###" | "####" | "#####" | "######")
+                    && local_task_title(name)
+            })
+        }) {
+            return Err("확인 필요 후속 작업은 게시할 수 없습니다. 미리보기를 확인하세요.".into());
+        }
+        if !partition_tasks(&clean(s(doc, "minutes"))).1.is_empty() {
+            warnings.push("확인 필요 후속 작업은 자동 게시에서 제외됩니다.");
+        }
     }
     if kind == "minutes" && doc.get("minutesReview").is_some() {
         warnings.push("회의록에 검토하지 않은 항목이 있습니다.");
@@ -193,7 +208,7 @@ fn notes(title: &str, raw: &str) -> String {
     let mut fields = [vec![], vec![], vec![]];
     let mut index = 2;
     let mut preamble = true;
-    let cleaned = clean(raw);
+    let (cleaned, _) = partition_tasks(&clean(raw));
     for line in cleaned.split('\n') {
         let trimmed = line.trim();
         if let Some((hashes, name)) = trimmed.split_once(' ') {
@@ -275,4 +290,57 @@ fn notes(title: &str, raw: &str) -> String {
     }
     text.push('\n');
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_private_heading_keeps_nested_tasks_out_of_previews_and_quick_posts() {
+        let work = "## 후속 작업\n- 공개 자료 | 운영팀 | 내일\n";
+        for heading in [
+            "## 후속 작업 (확인 필요)\n### 담당 미정",
+            "##\t후속 작업 (확인 필요)",
+            "## 후속 작업 (확인 필요) ##",
+            "### 후속 작업 (확인 필요)",
+        ] {
+            let local = format!("{heading}\n- 내부 자료 | 미기재 | 차주\n");
+            let mut doc = json!({"id":"1", "title":"회의", "state":"done",
+                "rows":[{"text":"회의", "start":1, "end":2, "status":"match"}],
+                "minutes":format!("{local}{work}")});
+            doc["minutesSource"] = transcript_version(&doc).into();
+            let wiki = jira(&doc, "minutes");
+            assert_eq!(wiki, notes("회의", work));
+            let mut msg = json!({"id":"1","sourceVersion":version(&doc),"quick":true,
+                "source":"minutes","summary":"[회의록] 회의","description":wiki});
+            assert!(check_publish(&doc, &msg).is_err());
+            msg["quick"] = false.into();
+            assert!(check_publish(&doc, &msg).unwrap().contains("후속 작업"));
+            msg["description"] = local.into();
+            assert!(check_publish(&doc, &msg).is_err());
+        }
+    }
+
+    #[test]
+    fn unconfirmed_work_never_becomes_a_jira_section_or_a_quick_post() {
+        let local = "## 후속 작업 (확인 필요)\n- 자료 전달 〔근거 00:11:10〕 | 미기재 | 차주\n";
+        let work = "## 후속 작업\n- 복구 안내 〔근거 00:54:49〕 | 운영팀 | 내일\n";
+        assert!(notes("회의", local).is_empty());
+        let mut doc = json!({"id":"1","title":"회의","state":"done",
+            "rows":[{"text":"자료 전달","start":670,"end":674,"status":"match"},
+            {"text":"복구 안내","start":3289,"end":3294,"status":"match"}],
+            "minutes":format!("{local}{work}")});
+        doc["minutesSource"] = transcript_version(&doc).into();
+        let wiki = jira(&doc, "minutes");
+        assert_eq!(wiki, notes("회의", work));
+        assert!(wiki.contains("|복구 안내 〔근거 00:54:49〕|운영팀|내일|"));
+        let mut msg = json!({"id":"1","sourceVersion":version(&doc),"quick":true,
+            "source":"minutes","summary":"[회의록] 회의","description":wiki});
+        assert!(check_publish(&doc, &msg).is_err());
+        msg["quick"] = false.into();
+        assert!(check_publish(&doc, &msg).unwrap().contains("후속 작업"));
+        msg["description"] = "h2. 후속 작업 (확인 필요)\n* 자료 전달".into();
+        assert!(check_publish(&doc, &msg).is_err());
+    }
 }

@@ -656,6 +656,9 @@ impl Controller {
                         self.commit_session(next)?;
                         let mut event = json!({"type":"minutesSaved","id":m["id"],"minutes":value,
                             "sourceVersion":documents::version(&self.current),"minutesStale":documents::minutes_stale(&self.current)});
+                        if let Some(stats) = self.current.get("minutesStats") {
+                            event["minutesStats"] = stats.clone();
+                        }
                         if let Some(review) = self.current.get("minutesReview") {
                             event["minutesReview"] = review.clone();
                         }

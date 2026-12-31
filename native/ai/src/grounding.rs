@@ -11,7 +11,8 @@ pub(super) const CHECK: &str = "〔원문 대조 필요〕";
 
 pub(super) static ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?:[미불]\s*)?(?:재승인|승인|결재|결제|체결|합의|결정|의결|채택|배포|입금|출금|지급|송금|환불|이체|완료|반영|",
+        r"(?:[미불]\s*)?(?:재시작|재기동|재시동|재배포|재실행|재설치|제작|재작|롤백|복구|복원|중지|종료|삭제|재개|",
+        r"재승인|승인|결재|결제|체결|합의|결정|의결|채택|배포|입금|출금|지급|송금|환불|이체|완료|반영|",
         r"매수|매도|차단|해제|허용|실행|확정|집행|등록|증설|변경)|인상|인하|동결|거부|거절|반려|부결|가결|",
         r"취소|중단|금지|보류|유보|연기|철회|번복|폐기|반대|정정|불가|불허|실패|성공|필수|선택",
     ))
@@ -373,17 +374,46 @@ impl<'a> Evidence<'a> {
     }
 }
 
+fn candidate_text(text: &str) -> String {
+    static SPACE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([0-9])\s+(대|개|건|명|회|원|만원|억원|[kKmMgGtT]?[bB]|%)").unwrap()
+    });
+    static NEXT_WEEK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b다음\s*주(?:(까지|부터)|에|는|로)?\b").unwrap());
+    static LATIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9][A-Za-z]+|[A-Z]+").unwrap());
+    let text = text.replace('−', "-");
+    let text = SPACE.replace_all(&text, "$1$2");
+    let text = NEXT_WEEK.replace_all(&text, "차주$1");
+    // Technical names ignore case, but 1 Gb and 1 GB are different quantities.
+    LATIN
+        .replace_all(&text, |m: &regex::Captures<'_>| {
+            if m[0].as_bytes()[0].is_ascii_digit() {
+                m[0].to_owned()
+            } else {
+                m[0].to_ascii_lowercase()
+            }
+        })
+        .into_owned()
+}
+
 fn evidence_words(text: &str) -> Vec<&str> {
     static STEM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(.{2,}?)(?:에서는|에게는|으로는|에서|에게|으로|까지|부터|했습니다|하였습니다|",
-            r"합니다|하기로|해야|하지|됩니다|됐습니다|되었습니다|입니다|은|는|이|가|을|를|에|의|와|과)$"
+            r"^(.{2,}?)(?:에서는|에게는|으로는|에서|에게|으로|했습니다|하였습니다|",
+            r"하겠습니다|드리겠습니다|드릴게요|할게요|하자고|하는|해보고|했고|합니다|하기로|",
+            r"해야|하지|됩니다|됐습니다|되었습니다|입니다|은|는|이|가|을|를|에|의|와|과)$"
         ))
         .unwrap()
     });
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(|word| {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[+-]?[0-9]+(?:[.,][0-9]+)*[\p{L}\p{N}%]*|[\p{L}\p{N}]+").unwrap()
+    });
+    WORD.find_iter(text)
+        .map(|token| {
+            let word = token.as_str();
+            if matches!(word, "따로" | "별도로") {
+                return "별도";
+            }
             STEM.captures(word)
                 .map_or(word, |m| m.get(1).unwrap().as_str())
         })
@@ -396,7 +426,8 @@ pub(super) fn candidates(rows: &[Value], item: &str) -> Vec<usize> {
         "회의", "요청", "협의", "예정", "계획", "작업", "결과", "대상", "다음",
     ];
     let query = item.to_ascii_lowercase();
-    let phrase = evidence_words(&query);
+    let normalized = candidate_text(item);
+    let phrase = evidence_words(&normalized);
     let terms: std::collections::HashSet<_> = phrase
         .iter()
         .copied()
@@ -414,13 +445,16 @@ pub(super) fn candidates(rows: &[Value], item: &str) -> Vec<usize> {
         let Some(text) = row["text"].as_str() else {
             continue;
         };
-        let source = text.to_ascii_lowercase();
-        if !terms.iter().all(|term| source.contains(term)) {
+        let normalized = candidate_text(text);
+        if !terms
+            .iter()
+            .all(|term| *term == "별도" || normalized.contains(term))
+        {
             continue;
         }
-        let words = evidence_words(&source);
+        let words = evidence_words(&normalized);
         let rank = if words.windows(phrase.len()).any(|span| span == phrase) {
-            if source.contains(&query) {
+            if text.to_ascii_lowercase().contains(&query) {
                 3
             } else {
                 2
@@ -487,6 +521,61 @@ mod candidate_tests {
         assert_eq!(find(&lines, "B 지점 서버 증설 3 대"), vec![1]);
         let replies = ["계약은 철회하지 않습니다.", "계약은 철회했습니다."];
         assert_eq!(find(&replies, "계약은 철회했습니다."), vec![1]);
+    }
+
+    #[test]
+    fn inflected_summaries_preserve_the_subject_count_and_unit() {
+        let lines = [
+            "전달팀에서 다음 주에 인증서 발급을 테스트하겠습니다.",
+            "북부 서버 56대 증설을 재검토하자고 제안했습니다.",
+            "북부 서버 55대를 증설하는 방안을 재검토하자고 제안했습니다.",
+            "남부 서버 55대를 증설하는 방안을 재검토하자고 제안했습니다.",
+            "진행 상황은 따로 보고드리겠습니다.",
+            "북부 서버 0.55대 증설을 재검토하자고 제안했습니다.",
+        ];
+        assert_eq!(find(&lines, "차주 인증서 발급 테스트"), vec![0]);
+        assert_eq!(find(&lines, "북부 서버 55 대 증설 재검토 제안"), vec![2]);
+        assert_eq!(find(&lines, "진행 상황 별도 보고"), vec![4]);
+        for wrong in [
+            "북부 서버 150대 증설",
+            "북부 서버 55건 증설",
+            "북부 서버 55대 철회",
+        ] {
+            assert!(find(&lines, wrong).is_empty(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn evidence_preserves_bit_byte_sign_and_deadline_direction() {
+        let lines = [
+            "파일 전송 한도 1 Gb",
+            "서버 사용률 변화 −5%",
+            "차주부터 인증서를 발급하겠습니다.",
+        ];
+        for (summary, index) in [
+            ("파일 전송 한도 1Gb", 0),
+            ("서버 사용률 변화 -5 %", 1),
+            ("다음 주부터 인증서 발급", 2),
+        ] {
+            assert_eq!(find(&lines, summary), vec![index], "{summary}");
+        }
+        for wrong in [
+            "파일 전송 한도 1GB",
+            "서버 사용률 변화 5 %",
+            "서버 사용률 변화 +5%",
+            "다음주까지 인증서 발급",
+        ] {
+            assert!(find(&lines, wrong).is_empty(), "{wrong}");
+        }
+        assert_eq!(
+            find(&["파일 전송 한도 1 GB"], "파일 전송 한도 1GB"),
+            vec![0]
+        );
+        assert_eq!(
+            find(&["다음 주까지 인증서 발급"], "차주까지 인증서 발급"),
+            vec![0]
+        );
+        assert!(find(&["다음 주까지 인증서 발급"], "차주부터 인증서 발급").is_empty());
     }
 
     #[test]
@@ -593,14 +682,92 @@ fn confirmed(text: &str) -> bool {
     !MODIFIER.is_match(text) && !tentative(text) && DECISION.is_match(text)
 }
 
-// A quote may start after a dependent clause, or end just before a
-// qualification in another ASR segment. Check both boundaries before
-// promoting it, even when the model supplied an exact excerpt.
-pub(super) fn standalone(rows: &[Value], index: usize, clause: &str) -> bool {
+pub(super) fn historical_note(clause: &str) -> bool {
     static HISTORICAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"지난\s*(?:회의|번|[주달해월]|분기|[0-9]+[년월일])|이전\s*회의|작년|재작년|어제|그제|과거|당시|예시|예를\s*들|가령|가정하|라고\s*했|다고\s*했|[“”‘’「」]").unwrap()
+        Regex::new(r"지난\s*(?:회의|번|[주달해월]|분기|[0-9]+[년월일])|이전\s*회의|작년|재작년|어제|그제|과거|당시|그때|예전에|예시|예를\s*들|가령|가정하|라고\s*했|다고\s*했").unwrap()
     });
-    if HISTORICAL.is_match(clause) {
+    HISTORICAL.is_match(clause)
+}
+
+pub(super) fn substantive_promise(clause: &str) -> bool {
+    static VAGUE_SHARE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:그|이|저|요|그거|이거|그것|이것|그건|이건|부분|내용|건|거|것|제가|저희|한번|한|번|따로|별도로|나중에|다시|좀)(?:은|는|을|를)?\s*)*",
+            r"공유(?:하겠습니다|할게요|드리겠습니다|해\s*주세요|하기로\s*했습니다|\s*부탁드립니다)$"
+        )).unwrap()
+    });
+    static COURTESY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|\s)(?:(?:인사|양해|참고|감사|잘)(?:를|을)?\s*부탁드립니다|수고해\s*주세요)$",
+        )
+        .unwrap()
+    });
+    static FACILITATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(?:그럼|이제|먼저|우선|제가|오늘|다음으로)\s+)*",
+            r"(?:회의(?:를|는)?\s*(?:(?:시작|진행|마무리|종료)하겠습니다|마치겠습니다)|",
+            r"설명드리겠습니다|다음\s*안건으로\s*넘어가겠습니다)$"
+        ))
+        .unwrap()
+    });
+    clause.split_whitespace().count() >= 2
+        && !VAGUE_SHARE.is_match(clause)
+        && !COURTESY.is_match(clause)
+        && !FACILITATION.is_match(clause)
+}
+
+fn follows_past_prefix(rows: &[Value], index: usize, clause: &str) -> bool {
+    // ASR can end a row after a time phrase, before the reported agreement.
+    // Only carry the unfinished prefix into the first clause of the next row.
+    static PAST_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:회의(?:에|에서)(?:는|도)?|지난번에?|지난\s*[주달](?:에|에는)?|어제|당시|그때|예전에)$").unwrap()
+    });
+    if index > 0
+        && rows[index]["speakerChanged"] != true
+        && rows[index]["text"]
+            .as_str()
+            .is_some_and(|s| s.trim_start().starts_with(clause))
+    {
+        let prior = rows[index - 1]["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end()
+            .trim_end_matches([',', '，'])
+            .trim_end()
+            .rsplit(['.', '。', '?', '？', '!', '！', ';'])
+            .next()
+            .unwrap_or("");
+        if historical_note(prior) && PAST_PREFIX.is_match(prior) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn past_roster(rows: &[Value], index: usize, text: &str) -> bool {
+    if !text.contains("참석") && !text.contains("불참") && !text.contains("참여자") {
+        return false;
+    }
+    follows_past_prefix(rows, index, text.trim())
+        || (index > 0 && text.trim_start().starts_with("정정합니다")
+            && !text.contains("오늘") && !text.contains("이번 회의")
+            && rows[index - 1]["text"].as_str().is_some_and(|line| {
+                historical_note(line) && (line.contains("참석") || line.contains("불참"))
+            }))
+}
+
+pub(super) fn historical_attendee(rows: &[Value], name: &str) -> bool {
+    rows.iter().enumerate().any(|(i, row)| {
+        row["text"].as_str().is_some_and(|line| {
+            line.contains(name) && past_roster(rows, i, line)
+        })
+    })
+}
+
+pub(super) fn standalone(rows: &[Value], index: usize, clause: &str) -> bool {
+    if historical_note(clause)
+        || follows_past_prefix(rows, index, clause)
+        || clause.contains(['“', '”', '‘', '’', '「', '」']) {
         return false;
     }
     let start = index.saturating_sub(1);
@@ -660,8 +827,7 @@ fn changed_clause(topic: &str, later: &str) -> bool {
     if WITHDRAWAL.is_match(later)
         && (confirmed(topic)
             || topic.contains("승인")
-            || topic.ends_with("하겠습니다")
-            || topic.ends_with("할게요"))
+            || crate::minutes::COMMITMENT.is_match(topic))
     {
         return true;
     }
@@ -770,6 +936,14 @@ pub(super) fn identifies_owner(clause: &str, owner: &str, work: &str) -> bool {
     });
     static OTHER_ACTOR: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\S+(?:이|가|은|는|께서)(?:\s|$)").unwrap());
+    // In “운영팀이 전달받을 인증서를 보내겠습니다” the subject belongs
+    // to the relative clause. It gives no evidence about who sends the file.
+    static RECIPIENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|\s)(?:(?:(?:전달|공유|제공|발급)\s*)?받(?:을|는|도록|게|아\s*보도록|아\s*볼|아\s*보게)|",
+            r"(?:수신|수령)(?:할|하는|하도록|하게))\s.*(?:보내|발송|전달|공유|넘기|송부|제공)"
+        )).unwrap()
+    });
     let Some((head, _)) = clause.split_once(work) else {
         return false;
     };
@@ -782,11 +956,12 @@ pub(super) fn identifies_owner(clause: &str, owner: &str, work: &str) -> bool {
             && !prefix.trim_end().ends_with('게');
         !earlier_actor
             && !prefix.ends_with(char::is_alphanumeric)
-            && (ACTOR
-                .find(suffix)
-                .is_some_and(|m| !OTHER_ACTOR.is_match(&suffix[m.end()..]))
-                || (prefix.trim_end().ends_with("담당자")
-                    && (suffix.is_empty() || suffix.trim_start().starts_with(work))))
+            && (ACTOR.find(suffix).is_some_and(|m| {
+                let rest = &suffix[m.end()..];
+                !OTHER_ACTOR.is_match(rest)
+                    && !RECIPIENT.is_match(&clause[start + owner.len() + m.end()..])
+            }) || (prefix.trim_end().ends_with("담당자")
+                && (suffix.is_empty() || suffix.trim_start().starts_with(work))))
     })
 }
 
