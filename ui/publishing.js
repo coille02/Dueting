@@ -15,7 +15,35 @@ const Publishing = (() => {
   let wiki = null, published = false;
   let revision = '', opened = '', markdownError = '', minutesStale = false, savedStale = false;
   let review = MinutesReview.normalize(), savedReview = '', requesting = false;
+  let run = null, stats = null;
   const queue = el('minutesReview');
+  const runPanel = el('draftStats');
+  function showStats(record, failed=false) {
+    runPanel.hidden=!record?.attempts?.length;
+    runPanel.open=false;
+    if(runPanel.hidden) return;
+    const seconds=ms=>(ms/1000).toFixed(1)+'초';
+    const outcomes={ok:'응답',timeout:'시간 초과',busy:'혼잡',limit:'호출 한도',error:'오류',cancelled:'중단'};
+    let part=0, retries=0, switches=0, previousModel;
+    const lines=record.attempts.map(a=>{
+      if(a.attempt===1) part++;
+      else if(a.model===previousModel) retries++;
+      else switches++;
+      previousModel=a.model;
+      return part+'구간 '+a.attempt+'차 · '+a.model+' · '+outcomes[a.outcome]+' · '+seconds(a.elapsedMs);
+    });
+    const label=failed?'미완료':record.revision?'수정':'초안';
+    runPanel.querySelector('summary').textContent=label+' '+seconds(record.elapsedMs)+' · '+part+'구간 · 요청 '+lines.length+'회 · 재시도 '+retries+'회 · 모델 전환 '+switches+'회';
+    runPanel.querySelector('div').textContent=lines.join('\n');
+  }
+  function ready() {
+    if(!run)return;
+    if(run.stats===stats) {
+      stats.elapsedMs+=Math.max(0,Date.now()-run.readyAt);
+      showStats(stats);
+    } else showStats(run.stats,true);
+    run=null;
+  }
   const pendingCount = () => review.tasks.length + review.items.length;
   const custom = new Map();
   const evidence = new Map();
@@ -23,7 +51,7 @@ const Publishing = (() => {
   const canPublish = () => enabled() && (config.mode === 'n8n' ? config.hasHook : config.hasToken);
   const sourceNames = {minutes:'회의록',final:'전사문',a:'전사 원문 A',b:'전사 원문 B'};
   const selected = () => source.value === 'minutes';
-  const hasMinutes = () => !!docs.render({minutes:draft},'minutes','jira') &&
+  const hasMinutes = () => !!docs.render({minutes:draft},'minutes','md') &&
     draft.split('\n').some(line=>!/^\s*(?:#{1,3} .+|- (일시|참석자)[:：] *(?:미기재)?)?\s*$/.test(line));
   const dirty = () => original !== draft || savedReview !== JSON.stringify(review);
   const canSave = () => !!draft.trim() && (hasMinutes() || pendingCount()>0 || (original===draft && (dirty() || markdownError))) &&
@@ -80,6 +108,7 @@ const Publishing = (() => {
     if(selected() && minutesStale) items.push(pendingCount() ?
       '전사문 변경됨 · 초안을 다시 작성하거나 이전 후보를 제외하세요.' :
       '이 회의록이 현재 전사문과 일치하는지 확인하고 다시 저장하세요.');
+    if(selected() && docs.partitionTasks(draft).hidden) items.push('확인 필요 후속 작업은 Jira에서 제외됩니다. 확인한 행만 후속 작업으로 옮기세요.');
     if(selected() && pendingCount()) items.push('검토 중 '+pendingCount()+'건은 본문에서 제외됩니다.');
     if(selected() && (draft.includes('〔원문 대조 필요〕') ||
       draft.split('〔근거 ').slice(1).some(part=>!part.includes('〕') || evidence.get(part.split('〕',1)[0])?.length!==1))) {
@@ -134,7 +163,7 @@ const Publishing = (() => {
     button('minutesRevise').disabled = button('minutesDraft').disabled || !have;
     button('saveMinutes').hidden = !selected();
     button('saveMinutes').disabled = !canSave() || outdated();
-    button('previewWiki').disabled = !have || outdated();
+    button('previewWiki').disabled = !have || outdated() || (selected() && !docs.render({minutes:draft},'minutes','jira'));
     button('quickPublish').hidden = !quickAllowed();
     button('quickPublish').disabled = !have;
     button('previousDraft').hidden = previous === null;
@@ -195,6 +224,8 @@ const Publishing = (() => {
       evidence.get(stamp).push(row);
     }
     draft = original = doc.minutes || docs.template(doc);
+    stats=doc.minutesStats || null;
+    showStats(stats);
     review = MinutesReview.normalize(doc.minutesReview);
     savedReview = JSON.stringify(review);
     requesting=false;
@@ -219,6 +250,7 @@ const Publishing = (() => {
     savedReview='';
     draftError();
     text.value = el('previousText').value = el('instruction').value = summary.value = body.value = '';
+    run=stats=null;
     session = draft = original = ''; previous = wiki = null; custom.clear();
   }
   function leavePreview() {
@@ -335,12 +367,13 @@ const Publishing = (() => {
       case 'discardMinutes':closeEditor(true);break;
       case 'saveMinutes':
         if(!outdated() && selected() && canSave() && !requesting) {
-          post(action,{id:session,value:draft,sourceVersion:opened,...(pendingCount()?{minutesReview:review}:{})});
+          post(action,{id:session,value:draft,sourceVersion:opened,...(stats?{minutesStats:stats}:{}),...(pendingCount()?{minutesReview:review}:{})});
         }
         break;
       case 'minutesDraft':case 'minutesRevise':
         if(selected() && !outdated() && !requesting) {
           draftError();
+          run=null;
           requesting=true;
           refresh();
           post(action,{id:session,instruction:el('instruction').value,...(opened?{sourceVersion:opened}:{}),
@@ -349,9 +382,10 @@ const Publishing = (() => {
         break;
       case 'previousDraft':
         if(previous!==null && !requesting && !outdated()){
-          const current={draft,review,minutesStale};
-          ({draft,review,minutesStale}=previous);
+          const current={draft,review,minutesStale,stats};
+          ({draft,review,minutesStale,stats}=previous);
           previous=current;
+          showStats(stats);
           draftStatus('편집 내용과 검토 목록을 복원했습니다.');
           showSource();
         }
@@ -375,6 +409,7 @@ const Publishing = (() => {
         markdownError=e.markdownError || '';
         doc.minutes=e.minutes;
         doc.minutesReview=e.minutesReview;
+        doc.minutesStats=e.minutesStats;
         if(session===e.id) opened=revision;
       }
       if(editor.open && outdated()) {
@@ -399,6 +434,7 @@ const Publishing = (() => {
     }
     if(!editor.open || session!==e.id) return;
     if(!allowed()) return;
+    if(e.type==='minutesRun' && requesting) run=e;
     if(['minutesError','minutesCancelled','draft'].includes(e.type)) {
       requesting=false;
       editor.querySelector('.modalBody').scrollTop=0;
@@ -409,8 +445,10 @@ const Publishing = (() => {
       } else if(!e.minutes?.trim()) {
         draftError('빈 응답입니다. 기존 내용을 유지했습니다. 다시 작성해 주세요.');
       } else {
-        previous=(!pendingCount() && draft===docs.template(doc)) ? null : {draft,review,minutesStale};
+        previous=(!pendingCount() && draft===docs.template(doc)) ? null : {draft,review,minutesStale,stats};
         draft=e.minutes;
+        stats=run?.stats || null;
+        showStats(stats);
         review=MinutesReview.normalize(e.minutesReview);
         minutesStale=false;
         queue.replaceChildren();
@@ -430,5 +468,5 @@ const Publishing = (() => {
       refresh();
     }
   }
-  return {event,prefs,onClick};
+  return {event,prefs,onClick,ready};
 })();

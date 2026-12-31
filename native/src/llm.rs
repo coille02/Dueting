@@ -38,7 +38,7 @@ pub fn defaults() -> Value {
     })
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.len() <= 200
         && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -266,10 +266,13 @@ impl Controller {
                 request["instruction"] = s(m, "instruction").into();
                 // Local-only evidence. Never include original A/B, speaker identities or
                 // audio metadata in the model input, even when revising older notes.
-                request["sourceRows"] = Value::Array(rows.iter().map(|r| json!({
+                request["sourceRows"] = Value::Array(rows.iter().enumerate().map(|(i, r)| json!({
                     "text":s(r, "text"), "start":r["start"],
                     "pending":documents::pending(r) || r["speakerOverlap"] == true,
-                    "manual": r["status"] == "manual", "meaningCheck": r["meaningCheck"] == true,
+                    "speakerChanged":i > 0 && !s(r,"speaker").is_empty() && !s(&rows[i-1],"speaker").is_empty()
+                        && r["speaker"] != rows[i-1]["speaker"],
+                    "speakerOverlap":r["speakerOverlap"] == true,
+                    "manual": r["status"] == "manual", "meaningCheck": dueting_ai::needs_listening(r),
                 })).collect());
                 let (title, source) = if job == "minutesDraft" {
                     let lines: Vec<_> = rows.iter().map(|r| s(r, "text")).collect();
@@ -279,7 +282,7 @@ impl Controller {
                 } else {
                     crate::privacy::check_outbound(s(m, "value"))?;
                     request["minutes"] = s(m, "value").into();
-                    ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록")
+                    ("사내 AI로 회의록을 수정할까요?", "현재 작성 중인 회의록(확인 필요 후속 작업 제외)")
                 };
                 let alternates = dueting_ai::draft_alternates(&request["opts"]);
                 let fallback = if alternates.is_empty() {
@@ -288,7 +291,7 @@ impl Controller {
                     format!("\n계속 지연되면 같은 서버에서 아래 순서로 한 번씩 시도합니다. 재시도 중 호출 한도에 도달하면 중단합니다.\n{}", alternates.join(" → "))
                 };
                 let tasks = if job == "minutesDraft" {
-                    "근거가 명확한 후속 작업은 본문에 넣고 나머지는 검토 목록에 표시합니다. "
+                    "약속이 명확해도 담당자나 기한을 더 확인해야 하면 본문에 따로 표시하고 Jira에서 제외합니다. "
                 } else {
                     ""
                 };
@@ -302,6 +305,7 @@ impl Controller {
             }
             return Ok(());
         }
+        let confirmed = std::time::Instant::now();
         let key = environment_key(url)
             .or_else(|| platform::secret(&account))
             .filter(|v| !v.is_empty())
@@ -315,7 +319,21 @@ impl Controller {
             }
         }
         request["key"] = key.into();
-        let result = dueting_ai::run(&request, &|event| self.send(event), &self.cancel)?;
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let result = dueting_ai::run(&request, &|mut event| {
+            if event["type"] == "minutesAttempt" {
+                event.as_object_mut().unwrap().remove("type");
+                attempts.borrow_mut().push(event);
+            } else {
+                self.send(event);
+            }
+        }, &self.cancel);
+        if matches!(job, "minutesDraft" | "minutesRevise") {
+            self.send(json!({"type":"minutesRun", "id":m["id"], "readyAt":chrono::Utc::now().timestamp_millis(),
+                "stats":{"elapsedMs":confirmed.elapsed().as_millis(),"attempts":attempts.into_inner(),
+                         "revision":job=="minutesRevise"}}));
+        }
+        let result = result?;
         if matches!(job, "minutesDraft" | "minutesRevise") && self.cancel.load(Ordering::Acquire) {
             return Err("요청을 중단했습니다. 기존 내용을 유지합니다.".into());
         }

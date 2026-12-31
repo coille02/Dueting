@@ -209,7 +209,7 @@ function Settings() {
       <Updates />
      </div>
      <div className="footer">
-       <span>Dueting 2.0.0 · 빌드 14</span>
+       <span>Dueting 2.0.0 · 빌드 15</span>
        <button className="updateLink" onClick={() => document.getElementById('updates')?.focus()}>앱 업데이트</button>
        <button className="primary" data-go="prefsDone">완료</button>
      </div>
@@ -257,6 +257,7 @@ function MinutesDialog() {
          <button className="small" data-go="maskText" data-target="instruction">요청 가리기</button>
          <button className="small" data-go="minutesRevise">사내 AI로 수정</button>
         </div>
+        <details id="draftStats" hidden><summary></summary><div></div></details>
         <small id="draftHint">후속 작업은 한 줄에 ‘- 작업 | 담당자 | 기한’으로 적으면 Jira 표로 변환됩니다.</small>
       </div>
       <div id="sourceHint" hidden></div>

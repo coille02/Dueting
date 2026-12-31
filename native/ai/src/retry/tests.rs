@@ -75,7 +75,7 @@ fn retry_only_the_failed_chunk_and_stop_after_one_retry() {
             session,
             payload,
             &|e| {
-                if e["waitMs"] != 0 {
+                if e["type"] == "minutesRetry" && e["waitMs"] != 0 {
                     assert!(e["waitMs"].as_u64().unwrap() >= 5000);
                     assert_eq!(e["reason"], TIMEOUT);
                 }
@@ -113,8 +113,10 @@ fn cancellation_during_request_or_backoff_prevents_next_send() {
             &open(&req),
             Some(json!({"model":"DeepSeek-1"})),
             &|e| {
-                assert_eq!(e["reason"], LIMIT);
-                cancel.store(true, Ordering::Release);
+                if e["type"] == "minutesRetry" {
+                    assert_eq!(e["reason"], LIMIT);
+                    cancel.store(true, Ordering::Release);
+                }
             },
             &cancel,
             |_| async {
@@ -143,7 +145,7 @@ fn permanent_errors_and_non_minutes_requests_are_not_retried() {
         let error = run(request(
             &open(&req),
             Some(json!({"model":"DeepSeek-1"})),
-            &|_| panic!("unexpected retry"),
+            &|e| assert!(minutes && e["type"] == "minutesAttempt" && e["outcome"] == "error"),
             &cancel,
             |_| async {
                 Err(if minutes {
@@ -233,8 +235,20 @@ fn a_switch_sends_only_the_failed_part_and_keeps_the_selected_model() {
             ("DeepSeek-1", '다')
         ]
     );
-    assert_eq!(events.borrow()[2]["switching"], true);
-    assert_eq!(events.borrow()[2]["model"], "GLM-1");
+    let events = events.borrow();
+    let retries: Vec<_> = events.iter().filter(|e| e["type"] == "minutesRetry").collect();
+    assert_eq!(retries[2]["switching"], true);
+    assert_eq!(retries[2]["model"], "GLM-1");
+    let trace: Vec<_> = events.iter().filter(|e| e["type"] == "minutesAttempt").collect();
+    assert_eq!(trace.len(), 5);
+    for (i, event) in trace.iter().enumerate() {
+        assert_eq!(event["attempt"], [1, 1, 2, 3, 1][i]);
+        assert_eq!(event["model"], attempts[i].0);
+        assert_eq!(event["outcome"], ["ok","timeout","timeout","ok","ok"][i]);
+        assert!(event["elapsedMs"].is_u64());
+        assert_eq!(event.as_object().unwrap().len(), 5);
+        assert!(!event.to_string().contains("test-only"));
+    }
     assert_eq!(req["opts"]["model"], "DeepSeek-1");
 }
 

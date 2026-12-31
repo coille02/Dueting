@@ -147,6 +147,16 @@ def check(page):
     report = page.inner_text(".asrReport")
     assert all(x in report for x in ("2.3초", "발화 그대로", "1.8초", "1000 MiB", "건너뜀", "—", "용어집 일치 1구간", "이전 전사와 다름 1구간"))
     assert "용어집 일치" in page.inner_text("#rows") and "undefined" not in report
+    assert "선정 사유" not in report
+    selected = [models[0], dict(models[1], status="failed", selected=2, attempted=1,
+                                actual=1, missing=1, skipped=0,
+                                selectionReasons={"action": 1, "glossary": 1, "term": "<img>", "untrusted": 1})]
+    state(dict(doc, asrStats=dict(stats, models=selected)), ["microphone", "system"])
+    page.click(".asrReport summary")
+    report = page.inner_text(".asrReport")
+    for phrase in ("Qwen 처리 1/2구간 (50.0%)", "선정 사유", "동작·결정·담당 1", "용어집 추가 1"):
+        assert phrase in report, report
+    assert "untrusted" not in report and not page.locator(".asrReport img").count()
     assert page.locator("#listenTrack option").count() == 3
     fit()
     page.select_option("#listenTrack", "microphone")

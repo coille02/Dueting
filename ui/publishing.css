@@ -54,6 +54,8 @@
 .sourceLine{display:flex;align-items:baseline;gap:10px;padding-top:4px;color:var(--ink)}
 .sourceLine button{flex-shrink:0;font-variant-numeric:tabular-nums;color:var(--dark)}
 .sourceLine span{min-width:0;white-space:pre-wrap}
+#draftStats{margin-top:7px;font-size:12px;color:var(--dark)}
+#draftStats div{max-height:120px;overflow:auto;overflow-wrap:anywhere;white-space:pre-line;line-height:1.7}
 #draftHint[role]{border-radius:7px;padding:6px 10px;margin-top:7px;font-size:13px}
 #draftHint[role=status]{background:var(--light);color:var(--dark)}
 #minutesDialog .modalBody:has(#minutesReview:not([hidden])) .editorGrid textarea{height:clamp(155px,calc(60vh - 248px),350px)}

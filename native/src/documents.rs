@@ -146,6 +146,31 @@ fn review_for_save(message: &Value, row_count: usize) -> Res<Option<&Value>> {
     Ok((!tasks.is_empty() || !items.is_empty()).then_some(review))
 }
 
+fn valid_stats(stats: &Value) -> bool {
+    let Some(attempts) = stats["attempts"].as_array() else { return false };
+    if !(1..=160).contains(&attempts.len()) || !stats["revision"].is_boolean()
+        || !stats["elapsedMs"].is_u64() || stats.as_object().is_none_or(|v| v.len() != 3)
+    {
+        return false;
+    }
+    let mut next = 1;
+    let mut chunks = 0;
+    for row in attempts {
+        if row["attempt"] != next || next > 5 || !row["elapsedMs"].is_u64()
+            || row.as_object().is_none_or(|v| v.len() != 4)
+            || !llm::valid_id(s(row, "model"))
+        {
+            return false;
+        }
+        match s(row,"outcome") {
+            "ok" => { chunks += 1; next = 1; }
+            "limit" | "timeout" | "busy" => next += 1,
+            _ => return false,
+        }
+    }
+    chunks <= 32 && next == 1
+}
+
 pub(super) fn set_minutes(doc: &mut Value, message: &Value) -> Res<()> {
     if message["id"] != doc["id"] || message["sourceVersion"] != version(doc) {
         return Err(CHANGED.into());
@@ -156,6 +181,14 @@ pub(super) fn set_minutes(doc: &mut Value, message: &Value) -> Res<()> {
         "전사문이 변경됐거나 이전 버전의 회의록입니다. 결정 사항과 수치, 담당자를 확인한 경우에만 현재 전사문에 연결해 저장하세요.",
     ) {
         return Err("회의록을 저장하지 않았습니다. 현재 전사문을 확인해 주세요.".into());
+    }
+    if let Some(stats) = message.get("minutesStats") {
+        if !valid_stats(stats) {
+            return Err("초안 실행 기록을 확인하세요.".into());
+        }
+        doc["minutesStats"] = stats.clone();
+    } else if let Some(obj) = doc.as_object_mut() {
+        obj.remove("minutesStats");
     }
     doc["minutesSource"] = transcript_version(doc).into();
     doc["minutes"] = message["value"].clone();
@@ -342,6 +375,7 @@ pub fn export(doc: &Value, format: &str) -> Res<String> {
             if let Some(obj) = sorted.as_object_mut() {
                 obj.remove("minutesSource");
                 obj.remove("minutesReview");
+                obj.remove("minutesStats");
                 if minutes_stale(doc) {
                     obj.insert("minutesStale".into(), true.into());
                 }
@@ -802,5 +836,35 @@ mod tests {
         std::os::unix::fs::symlink(&backups[0], &file).unwrap();
         assert!(sync(&doc, dir.path()).is_err());
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "외부 변경");
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+
+    #[test]
+    fn minutes_stats_are_bounded_local_metadata_only() {
+        let mut doc = json!({"id":"a","rows":[]});
+        let stats = json!({"elapsedMs":15294,"revision":false,"attempts":[
+            {"attempt":1,"model":"Primary","elapsedMs":520,"outcome":"timeout"},
+            {"attempt":2,"model":"Primary","elapsedMs":155,"outcome":"busy"},
+            {"attempt":3,"model":"GLM-2","elapsedMs":600,"outcome":"ok"}]});
+        let mut msg = json!({"id":"a","sourceVersion":version(&doc),"value":"기록","minutesStats":stats});
+        set_minutes(&mut doc,&msg).unwrap();
+        assert_eq!(doc["minutesStats"],stats);
+        assert!(!export(&doc,"json").unwrap().contains("GLM-2"));
+        assert!(!markdown(&doc,"minutes").unwrap().contains("GLM-2"));
+        msg["sourceVersion"]=version(&doc).into();
+        for (field,value) in [("text",json!("private")),("model",json!("bad\nid")),
+                              ("attempt",json!(4)),("outcome",json!("ok"))] {
+            let mut bad=msg.clone();
+            bad["minutesStats"]["attempts"][0][field]=value;
+            assert!(set_minutes(&mut doc,&bad).is_err(),"{field}");
+            assert_eq!(doc["minutesStats"],stats);
+        }
+        msg.as_object_mut().unwrap().remove("minutesStats");
+        set_minutes(&mut doc,&msg).unwrap();
+        assert!(doc.get("minutesStats").is_none());
     }
 }

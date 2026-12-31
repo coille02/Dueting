@@ -544,3 +544,76 @@ fn two_sections_are_checked_locally_without_another_model_call() {
         "{out}"
     );
 }
+
+#[test]
+fn background_and_unspecified_sharing_do_not_hide_real_missing_requests() {
+    let lines = [
+        "운영 회의",
+        "그 부분은 따로 공유하겠습니다.",
+        "당시 계약 기간을 확정했습니다.",
+        "백업 일정을 공유해 주세요. 점검 목록도 전달해 주세요. 백업 일정을 공유해 주세요.",
+        "회의를 시작하겠습니다. 먼저 설명드리겠습니다. 다음 안건으로 넘어가겠습니다.",
+    ];
+    let mut req = transcript(&lines);
+    req["holdTasks"] = true.into();
+    for (row, start) in [0, 633, 2041, 2110].into_iter().enumerate() {
+        req["sourceRows"][row]["start"] = start.into();
+    }
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    let out = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+    let items = out["reviewItems"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{out}");
+    assert!(items.iter().all(|item| item["rows"] == json!([3])), "{out}");
+    assert_eq!(items[0]["text"], "백업 일정을 공유해 주세요");
+    assert_eq!(items[1]["text"], "점검 목록도 전달해 주세요");
+}
+
+#[test]
+fn disputed_operation_gets_just_one_transcript_notice() {
+    let line = "백업 서비스 제작 후 배포를 요청합니다.";
+    let mut req = transcript(&["운영 회의", line]);
+    req["holdTasks"] = true.into();
+    req["sourceRows"][1]["start"] = 1262.into();
+    req["sourceRows"][1]["meaningCheck"] = true.into();
+    let mut doc = empty();
+    doc["agenda"] = json!(["운영 회의"]);
+    doc["tasks"] = json!([{"work":line,"owner":"","due":""}]);
+    let out = dispatch(&req, &|_| {}, &|_, _| Ok(response(&doc.to_string()))).unwrap();
+    let notices = out["reviewItems"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{out}");
+    assert_eq!(notices[0]["section"], "전사 확인");
+    assert_eq!(notices[0]["rows"], json!([1]));
+    assert!(!out["minutes"].as_str().unwrap().contains("제작"));
+}
+
+#[test]
+fn duplicate_sections_keep_one_notice_per_distinct_amount() {
+    let out = checked_draft(
+        &["운영 회의", "서버 비용은 20만원입니다."],
+        json!({
+            "agenda": ["운영 회의", "서버 비용 30만원"],
+            "discussion": ["서버 비용 30만원.", "서버 비용 40만원"]
+        }),
+    );
+    let items = out["reviewItems"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{out}");
+    assert_eq!(items[0]["text"], "서버 비용 30만원");
+    assert_eq!(items[1]["text"], "서버 비용 40만원");
+}
+
+#[test]
+fn audit_and_hr_requests_are_not_polite_filler() {
+    let out = checked_draft(
+        &[
+            "운영 회의",
+            "감사 자료를 전달해 주세요.",
+            "인사팀에 “교육 일정”을 공지해 주세요.",
+        ],
+        json!({}),
+    );
+    let items = out["reviewItems"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{out}");
+    assert_eq!(items[0]["rows"], json!([1]));
+    assert_eq!(items[1]["rows"], json!([2]));
+}

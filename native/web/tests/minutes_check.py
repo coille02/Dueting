@@ -106,6 +106,63 @@ def check_review_position(page):
     assert not errors, errors
 
 
+def check_local_run(page):
+    errors = mount(page)
+
+    def emit(kind, **kw):
+        page.evaluate("event => window.emit(event)", dict(type=kind, **kw))
+
+    def go(action):
+        page.locator(f"[data-go={action}]").first.click()
+
+    row = dict(id=0, start=670, end=683, a="자료를 공유하겠습니다.", b="",
+               text="자료를 공유하겠습니다.", status="solo")
+    doc = dict(id="run", title="검증", state="done", created=1700000000,
+               quality="koasr", language="ko", duration=684, rows=[row], peaks=[.1])
+    opts = dict(quality="koasr", language="ko", model="primary", modelIDs="primary",
+                glossary="", baseURL="https://ai.example.test/v1")
+    emit("prefs", opts=opts, keySource="키체인", ready=dict(a=True, b=False), jira=dict(mode="off"))
+    emit("state", session=doc, history=[doc], sourceVersion="a")
+    go("minutes")
+    go("minutesDraft")
+    emit("busy", job="minutesDraft")
+    attempts = [dict(attempt=n, model=m, outcome=o, elapsedMs=200) for n, m, o in [
+        (1, "primary", "timeout"), (2, "primary", "busy"), (3, "GLM-X", "ok"), (1, "primary", "ok")]]
+    emit("minutesRun", id="run", readyAt=page.evaluate("Date.now()"),
+         stats=dict(attempts=attempts, elapsedMs=28500, revision=False))
+    local = "## 후속 작업 (확인 필요)\n- 자료를 공유하겠습니다 〔근거 00:11:10〕 | 미기재 | 차주\n"
+    content = "## 안건\n- 운영 검증\n" + local + "## 후속 작업\n"
+    emit("draft", id="run", sourceVersion="a", minutes=content)
+    emit("busy", job="")
+    panel = page.locator("#draftStats")
+    assert "2구간 · 요청 4회 · 재시도 1회 · 모델 전환 1회" in panel.inner_text()
+    panel.locator("summary").click()
+    assert "1구간 3차 · GLM-X" in panel.inner_text() and "2구간 1차 · primary" in panel.inner_text()
+    go("previewWiki")
+    body = page.input_value("#issueBody")
+    assert "운영 검증" in body and all(t not in body for t in ("자료", "GLM-X", "차주", "확인 필요"))
+    assert "Jira에서 제외" in page.inner_text("#issueHelp")
+    go("backEditor")
+    go("saveMinutes")
+    saved = page.evaluate("commands.at(-1)")
+    assert saved["value"] == content and saved["minutesStats"]["attempts"] == attempts
+    assert 28500 <= saved["minutesStats"]["elapsedMs"] < 40000
+    emit("minutesSaved", id="run", minutes=content, minutesStats=saved["minutesStats"],
+         sourceVersion="b", minutesStale=False)
+    go("leaveMinutes")
+    go("minutes")
+    assert "모델 전환 1회" in panel.inner_text()
+    edited = "##\t후속 작업 (확인 필요) ##\n### 운영팀\n- 내부 자료 | 미기재 | 차주\n"
+    page.fill("#documentText", "## 안건\n- 운영 검증\n" + edited + "## 후속 작업\n")
+    go("previewWiki")
+    assert "내부 자료" not in page.input_value("#issueBody")
+    assert "Jira에서 제외" in page.inner_text("#issueHelp")
+    go("backEditor")
+    page.fill("#documentText", local)
+    assert page.is_enabled("[data-go=saveMinutes]") and page.is_disabled("[data-go=previewWiki]")
+    assert not errors, errors
+
+
 def run():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROME_BIN"))
@@ -267,6 +324,7 @@ def run():
         assert not errors, errors
         for width, height in [(920, 575), (1300, 980)]:
             check_task_clicks(browser.new_page(offline=True, viewport={"width": width, "height": height}))
+        check_local_run(browser.new_page(offline=True, viewport={"width": 920, "height": 575}))
         check_summary_links(browser.new_page(offline=True, viewport={"width": 1120, "height": 740}))
         check_review_position(browser.new_page(offline=True, viewport={"width": 1120, "height": 740}))
         browser.close()

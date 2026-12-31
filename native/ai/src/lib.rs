@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use std::{cell::RefCell, sync::atomic::AtomicBool};
 
 pub use api::{draft_alternates, DEEPSEEK_1214, DEFAULT_MODELS, MAX_MODELS};
-pub use minutes::revision_text;
-pub use review::{compare, review_context};
+pub use minutes::{local_task_title, partition_tasks, revision_text};
+pub use review::{compare, needs_listening, review_context};
 
 // Errors use fixed messages and local chunk indices. Provider replies, URLs,
 // headers and underlying transport errors can contain credentials or transcripts.

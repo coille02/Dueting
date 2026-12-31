@@ -401,3 +401,76 @@ fn task_coverage_requires_the_right_utterance_and_actor() {
     );
     assert_eq!(out["reviewItems"][0]["rows"], json!([1]), "{out}");
 }
+
+#[test]
+fn completed_operation_cannot_change_in_the_summary() {
+    for (source, wrong) in [
+        ("검색 서버 재시작 완료", "검색 서버 제작 완료"),
+        ("수집 서버를 재시작했습니다", "수집 서버를 제작했습니다"),
+        ("작업 데몬 재기동 예정", "작업 데몬 재기동했습니다"),
+        ("서버 점검 후 재기동했습니다", "서버 점검 후 재배포했습니다"),
+        ("수집기 재시작 예정", "수집기 재시작 완료"),
+        ("장비 롤백을 보류했습니다", "장비 롤백을 완료했습니다"),
+    ] {
+        deferred(&["운영 회의", source], "discussion", wrong);
+        let valid = generate(&["운영 회의", source], json!({"discussion":[source]}));
+        assert!(
+            valid["minutes"].as_str().unwrap().contains(source),
+            "{valid}"
+        );
+    }
+}
+
+#[test]
+fn edited_private_sections_are_preserved_and_excluded_from_revision() {
+    let mut req = request("minutesRevise");
+    req["holdTasks"] = true.into();
+    req["sourceRows"] = json!([{"text":"운영 회의","start":0,"pending":false}]);
+    let data = json!({"when":"","attendees":[],"agenda":["운영 회의"],
+        "discussion":[],"decisions":[],"tasks":[]});
+    for heading in [
+        "##\t후속 작업 (확인 필요)",
+        "  ### 후속 작업 (확인 필요) ###",
+        "# 후속 작업 (확인 필요)",
+    ] {
+        let local = format!("{heading}\n#### 운영팀\n  - 내부 자료 | 미기재 | 차주\n\t상세 메모\n");
+        let prior = format!("## 안건\n- 운영 회의\n{local}# 공개\n- 공개 자료\n");
+        let expected = "## 안건\n- 운영 회의\n# 공개\n- 공개 자료\n";
+        assert_eq!(revision_text(&prior), expected);
+        req["minutes"] = prior.into();
+        let out = dispatch(&req, &|_| {}, &|_, payload| {
+            assert_eq!(submitted(payload)["source"], expected);
+            Ok(response(&data.to_string()))
+        })
+        .unwrap();
+        let minutes = out["minutes"].as_str().unwrap();
+        assert!(minutes.contains(&local), "{minutes}");
+        let public = revision_text(minutes);
+        assert!(!public.contains("내부 자료") && public.contains("## 후속 작업\n"));
+    }
+}
+
+#[test]
+fn previous_attendance_does_not_override_uncertainty_or_mark_current_attendance() {
+    let prior = "지난 회의에는 지원팀이 참석했습니다.";
+    let out = generate(&["운영 회의", prior], json!({}));
+    let text = out["minutes"].as_str().unwrap();
+    assert!(
+        text.contains("- 참석자: 미기재")
+            && text.contains("지원팀이 참석했습니다 〔근거 00:00:10〕"),
+        "{out}"
+    );
+    for turns in [
+        vec![prior, "정정합니다. 지원팀은 불참했습니다."],
+        vec![prior, prior],
+        vec!["지난 회의에는", "지원팀이 참석했습니다."],
+        vec!["지난 회의에는 지원팀이 참석했을 수도 있습니다."],
+        vec!["지난 회의에는 지원팀이 참석했습니다?"],
+    ] {
+        let out = generate(&turns, json!({"attendees":["지원팀"]}));
+        assert!(
+            !out["minutes"].as_str().unwrap().contains("지원팀"),
+            "{out}"
+        );
+    }
+}
